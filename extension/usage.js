@@ -595,9 +595,9 @@
     try {
       const init = args[1];
       const method = String((init && init.method) || (args[0] && typeof args[0] === 'object' && args[0].method) || 'GET').toUpperCase();
-      if (method !== 'POST' || !init || typeof init.body !== 'string' || init.body.length > 2_000_000) return;
+      if (method !== 'POST' || !init || typeof init.body !== 'string' || init.body.length > 2_000_000) return null;
       const url = new URL(typeof args[0] === 'string' ? args[0] : args[0] instanceof URL ? args[0].href : args[0].url, location.origin);
-      if (url.origin !== location.origin || !/^\/backend-api\/(?:f\/)?conversation$/.test(url.pathname)) return;
+      if (url.origin !== location.origin || !/^\/backend-api\/(?:f\/)?conversation$/.test(url.pathname)) return null;
       const body = JSON.parse(init.body);
       const model = typeof body?.model === 'string' && /^[a-z0-9][a-z0-9._-]{0,63}$/i.test(body.model) ? body.model : null;
       const users = (Array.isArray(body?.messages) ? body.messages : []).slice(0, 8)
@@ -607,8 +607,12 @@
       // The same request is the one record of a question that ChatGPT cannot redraw away: a new
       // chat's first question can leave the page before it is read once (#942). Its exact id lets
       // the isolated world confirm the Send it just clicked. Ids only: the prompt stays here.
-      if (messageIds.length === 1) post({ type: 'cos-send-request', messageIds, observedAt }, location.origin);
+      if (messageIds.length === 1) {
+        post({ type: 'cos-send-request', messageIds, observedAt }, location.origin);
+        return messageIds[0];
+      }
     } catch { /* A body this reader does not understand proves nothing. */ }
+    return null;
   }
   const inspectedResponses = new WeakSet();
   function resumeRequest(args) {
@@ -636,7 +640,7 @@
     observedFetch = function (...args) {
       // Request order fences late responses, not accounts. No account identity is inferred.
       const observedAt = Date.now(), order = ++requestOrder;
-      noteSendModel(args, observedAt);
+      const sendMessageId = noteSendModel(args, observedAt);
       const resume = active ? resumeRequest(args) : null;
       const sentTo = active ? sendConversation(args) : null;
       const result = downstreamFetch.apply(this, args);
@@ -655,6 +659,14 @@
         if (resume) post({ type: 'cos-resume-response', ...resume,
           status: inspectedResponses.has(response) ? null : status,
           ...(streamOpened && !inspectedResponses.has(response) ? { streamOpened: true } : {}) }, location.origin);
+        if (sendMessageId && !response.ok) {
+          post({
+            type: 'cos-send-response',
+            messageId: sendMessageId,
+            status: inspectedResponses.has(response) ? null : response.status,
+            observedAt
+          }, location.origin);
+        }
         if (inspectedResponses.has(response)) return;
         inspectedResponses.add(response);
         let method = 'GET';
@@ -670,8 +682,10 @@
         if (method === 'POST') void inspectRequestOrigins(response, observedAt).catch(() => {});
         void inspectOtherStreams(response).catch(() => {});
       }).catch(() => {
+        if (!active) return;
         // Network rejection only retires custody; it cannot prove that the stream is gone.
         if (resume) post({ type: 'cos-resume-response', ...resume, status: null }, location.origin);
+        if (sendMessageId) post({ type: 'cos-send-response', messageId: sendMessageId, status: 0, observedAt }, location.origin);
       });
       return result;
     };

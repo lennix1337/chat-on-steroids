@@ -1385,6 +1385,37 @@ async function pairOnce(intent = connectionEpoch, reconnect = false) {
  * The app answers 404 for a command that has been cancelled, superseded, or already
  * sent, so a stale marker types nothing.
  */
+const WORKER_SEND_PACE_MS = 1500;
+const freshWorkerCommands = new Set();
+const workerSendPaceWaiters = new Map();
+let workerSendPaceTail = Promise.resolve();
+
+function releaseWorkerSendPace(id) {
+  freshWorkerCommands.delete(id);
+  const done = workerSendPaceWaiters.get(id);
+  if (done) done();
+}
+
+async function paceFreshWorkerSend(id) {
+  if (!freshWorkerCommands.has(id) || workerSendPaceWaiters.has(id)) return;
+  const prev = workerSendPaceTail;
+  let releaseTail;
+  const tailGate = new Promise((resolve) => { releaseTail = resolve; });
+  workerSendPaceTail = prev.then(() => tailGate);
+  await prev;
+  if (!freshWorkerCommands.has(id)) {
+    releaseTail();
+    return;
+  }
+  const done = () => {
+    clearTimeout(timer);
+    if (workerSendPaceWaiters.get(id) === done) workerSendPaceWaiters.delete(id);
+    releaseTail();
+  };
+  const timer = setTimeout(done, WORKER_SEND_PACE_MS);
+  workerSendPaceWaiters.set(id, done);
+}
+
 async function redeemCommand(id, client, conversationId = null, projectEntry = false) {
   await load();
   if (!id || settled.includes(id)) return { ok: true, command: null };
@@ -1404,6 +1435,10 @@ async function redeemCommand(id, client, conversationId = null, projectEntry = f
     retryable: result.status === 0 || result.status === 429 || result.status >= 500
   };
   const command = result.data && result.data.command ? result.data.command : null;
+  if (command?.type === 'worker' && !command.conversationId && typeof command.id === 'string') {
+    freshWorkerCommands.add(command.id);
+    if (freshWorkerCommands.size > 64) freshWorkerCommands.delete(freshWorkerCommands.values().next().value);
+  }
   // A tab the app opened runs its command before its first status reply. Without this install's
   // names it would take the plain "Chat On Steroids Core" for its own, which on a computer with a
   // suffix is the other computer's, and mention that Core in the bootstrap.
@@ -1498,6 +1533,7 @@ async function drainCommandAcks(targetId = null) {
 async function ackCommand(id, status, error, conversationId, agent, client, source = null, turnId, detail) {
   await load();
   if (!id) return { ok: false, status: 400, error: 'bad_command_id' };
+  releaseWorkerSendPace(id);
   const payload = commandAckPayload(id, status, error, conversationId, agent, client, turnId, detail);
   const queued = {
     ...payload,
@@ -5480,6 +5516,7 @@ const HANDLERS = {
         ? { modelSelection: message.modelSelection } : {}) };
     if (step === 'model-diagnostic') return { ok: queueModelDiagnostic(body, source) };
     const result = await call('/commands/step', { method: 'POST', body: JSON.stringify(body) });
+    if (step === 'sending' && result.ok === true) await paceFreshWorkerSend(id);
     // A worker's later stage can move its deadline; the page needs the new one (older apps send none).
     const expiresAt = result.data?.expiresAt;
     return { ok: result.ok === true, ...(Number.isFinite(expiresAt) && expiresAt > 0 ? { expiresAt } : {}) };

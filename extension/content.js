@@ -947,8 +947,13 @@
     } catch { return false; }
   }
   function sentRequestSince(since, sendEpoch = epoch) {
-    const sent = sentRequests.find(entry => entry.epoch === sendEpoch && entry.at >= since);
+    const sent = sentRequests.find(entry => entry.epoch === sendEpoch && entry.at >= since && entry.failedStatus === undefined);
     return sent && sent.at - since <= SENT_REQUEST_MS ? { id: sent.id } : null;
+  }
+  function failedSentRequestSince(since, sendEpoch = epoch) {
+    const sent = [...sentRequests].reverse().find(entry => entry.epoch === sendEpoch && entry.at >= since);
+    if (!sent || sent.at - since > SENT_REQUEST_MS || typeof sent.failedStatus !== 'number') return null;
+    return { id: sent.id, status: sent.failedStatus };
   }
   /** Temporary-planner-only fallback for an accepted user row left on the immediately older Fiber scan. */
   function acceptedTemporaryDecisionUser(message, decision) {
@@ -7437,6 +7442,7 @@
     const current = () => alive && conversationId === forId && epoch === forEpoch;
     const approvalCard = currentApprovalCard();
     const sentResult = approvalResult;
+    let compactionFreed = false;
     try {
       const reply = await ask({
         type: 'activity',
@@ -7612,6 +7618,7 @@
       }
       const nextSince = Number(data.nextSince);
       if (Number.isFinite(nextSince) && nextSince > since) since = nextSince;
+      const compactionBusyBefore = Boolean(nativeBusy || job?.busy);
       job = data.job || null;
       operationProgress = data.progress || null;
       pendingTools = Number.isFinite(Number(data.pendingTools)) ? Number(data.pendingTools) : 0;
@@ -7682,6 +7689,8 @@
         nativePhase = '';
         if (!job || !job.busy) nativeBusy = false;
       }
+      const compactionBusyNow = Boolean(nativeBusy || job?.busy);
+      compactionFreed = compactionBusyBefore && !compactionBusyNow;
       // Before painting, not after: a row's fold count decides which call goes on it, and
       // painting first would label from a stale count and then have to move it.
       await refreshFiber();
@@ -7697,9 +7706,9 @@
       foldBootstrap();
       renderControl();
       injectStage();
-      // A pull that brought the Goal settings or this chat's resume role re-reads the transcript
-      // with them. A page settled before this pull (a hidden tab) has nothing else to wake it.
-      if (JSON.stringify([goalConfig?.enabled ?? null, goalConfig?.objective ?? null, bootstrap]) !== goalBefore) observe();
+      // A pull that brought the Goal settings, this chat's resume role, or released compaction
+      // re-reads the transcript with them. A page settled before this pull has nothing else to wake it.
+      if (compactionFreed || JSON.stringify([goalConfig?.enabled ?? null, goalConfig?.objective ?? null, bootstrap]) !== goalBefore) observe();
       // The activity snapshot is now authoritative and visible. Arm the next read before
       // compaction or Goal side effects below can wait on the page for tens of seconds.
       armNextActivityPull();
@@ -7712,6 +7721,7 @@
     // same endpoint while it works, so firing it with `pulling` still set would deadlock
     // the run against the poll that started it.
     if (current() && CLF_DOM.conversationId() === forId) await maybeResumePendingCompaction(forId, forEpoch);
+    if (compactionFreed && current() && CLF_DOM.conversationId() === forId) goalIdled();
     if (current() && CLF_DOM.conversationId() === forId) maybeRecoverResumeGoalTurn();
     if (current() && CLF_DOM.conversationId() === forId) maybeRecoverDurableGoalTurn();
     // Same reason, same place: this types into the composer and can wait on the page, and it
@@ -11241,9 +11251,17 @@
     // Only a finished, non-partial answer. See GOAL_CONTINUABLE for why every other outcome —
     // including `interrupted` — belongs to recovery rather than to this loop.
     if (!GOAL_CONTINUABLE.has(outcome)) return;
-    // A compaction owns this turn: its answer is the brief, not a message to reply to, and
-    // the chat is about to be replaced anyway.
-    if (nativeBusy || (job && job.busy)) return;
+    // A compaction owns this turn: its brief answer is never a Goal reply. If only a ticket
+    // (opening/pending) is busy while a non-compaction turn ends, retain it so aborting or
+    // cancelling the ticket wakes Goal instead of stranding the chat (#2283).
+    if (nativeBusy) {
+      goalOwedTurn = null;
+      return;
+    }
+    if (job && job.busy) {
+      goalOwedTurn = { ended, outcome, endedTurnId, forId: conversationId, forEpoch: epoch };
+      return;
+    }
     // One draft per generation, and this is the near half of that rule; the app holds the
     // other half against a retried request. See /goal/draft.
     if (goalTurnId === endedTurnId) return;
@@ -11427,7 +11445,15 @@
         if (!current()) return;
         // Somebody — the user, or a turn ChatGPT started on its own — is talking again.
         if (generating) return void setGoalPhase('');
-        if (nativeBusy || (job && job.busy)) return void setGoalPhase('');
+        if (nativeBusy) {
+          goalOwedTurn = null;
+          return void setGoalPhase('');
+        }
+        if (job && job.busy) {
+          goalOwedTurn = { ended, outcome: 'completed', endedTurnId: forTurn, forId, forEpoch };
+          if (goalTurnId === forTurn) goalTurnId = null;
+          return void setGoalPhase('');
+        }
         if (!goalUsable()) return void setGoalPhase('');
         const nextText = briefSoFar(ended, text);
         const nextActivity = briefActivityMark(ended);
@@ -12844,6 +12870,7 @@
       return true;
     };
     let acceptedBootstrap = null;
+    let sendClickedAt = 0;
     const bootstrapConversation = () => {
       const found = CLF_DOM.conversationId();
       if (!found || (conversationId && conversationId !== found) ||
@@ -12854,8 +12881,15 @@
       if (!acceptedBootstrap) {
         const message = CLF_DOM.messages().find(message => message.role === 'user' &&
           matchesSubmittedBootstrap(message, boot.text));
-        if (!message) return null;
-        acceptedBootstrap = { conversationId: found, epoch, messageId: message.id };
+        if (message) {
+          acceptedBootstrap = { conversationId: found, epoch, messageId: message.id };
+        } else if ((boot.type === 'worker' || boot.type === 'resume') && sendClickedAt) {
+          const sent = sentRequestSince(sendClickedAt, sendEpoch);
+          if (!sent?.id) return null;
+          acceptedBootstrap = { conversationId: found, epoch, messageId: sent.id };
+        } else {
+          return null;
+        }
       }
       // The command has proved the native user row it submitted. Spend that same
       // proof on its local turn instead of comparing escaped bootstrap text again
@@ -12898,6 +12932,7 @@
     // The bootstrap's own receipt, which allows for the composer's Markdown escaping — see
     // matchesSubmittedBootstrap. Every other caller keeps the exact comparison.
     const authorizeBootstrapSend = () => {
+      sendClickedAt = Date.now();
       if (attempt && boot.type === 'worker') attempt.phase = 'dispatching';
       return true;
     };
@@ -12926,6 +12961,14 @@
       return true;
     };
     step('sending');
+    if (boot.type === 'worker' && !target) {
+      let stepTimer = null;
+      await Promise.race([
+        lastStepReply,
+        new Promise(resolve => { stepTimer = setTimeout(resolve, 5_000); })
+      ]).finally(() => { if (stepTimer !== null) clearTimeout(stepTimer); });
+      if (!stillOnTarget() || !exactBootstrapDraft()) { await rejectChangedBootstrap(); return; }
+    }
     if (!(await sendSubmittedText(bootstrapReadyToSend, false, authorizeBootstrapSend,
                                   boot.type === 'resume' ? acceptResumeReceipt : null,
                                   matchesSubmittedBootstrap, boot.type === 'resume' ? 30_000 : null,
@@ -12976,10 +13019,40 @@
     // Keep an already proved receipt's Goal recovery hint even if reporting expires here.
     if (earlyResume) rememberResumeGoalPending(earlyResume, boot.id);
     let found = earlyResume;
+    let sendFailure = null;
+    const waitBootstrapResult = () => {
+      const matched = bootstrapConversation();
+      if (matched) return matched;
+      if (boot.type === 'worker' && !CLF_DOM.conversationId() && !CLF_DOM.generating() && !CLF_DOM.stopButton()) {
+        const err = CLF_DOM.errors().find(entry => entry.blocking === true ||
+          (entry.recoverable === true && sendClickedAt > 0 && Date.now() - sendClickedAt >= 2_000));
+        if (err) {
+          sendFailure = err;
+          return '__clf_worker_error__';
+        }
+        const failedRequest = sendClickedAt > 0 ? failedSentRequestSince(sendClickedAt, sendEpoch) : null;
+        if (failedRequest) {
+          sendFailure = {
+            text: failedRequest.status > 0
+              ? t('content_bootstrap_worker_http_error', 'ChatGPT refused the worker request (HTTP $1)', String(failedRequest.status))
+              : t('content_bootstrap_worker_network_error', 'ChatGPT could not reach the server to start the worker'),
+            blocking: failedRequest.status === 429
+          };
+          return '__clf_worker_error__';
+        }
+      }
+      return null;
+    };
     while (!found && reportingBootstrap()) {
-      found = await waitPageView(bootstrapConversation, reportingBootstrap,
+      found = await waitPageView(waitBootstrapResult, reportingBootstrap,
         boot.type === 'worker' ? 40000 : Math.min(40000, commandWaitMs(40000, 2_000)));
-      if (boot.type !== 'worker' || !alive || Date.now() >= reportBy) break;
+      if (found === '__clf_worker_error__' || boot.type !== 'worker' || !alive || Date.now() >= reportBy) break;
+    }
+    if (sendFailure) {
+      if (alive && !attempt?.cancelled) {
+        await fail(sendFailure.text, sendFailure.blocking === true ? 'rate-limit' : 'transient');
+      }
+      return;
     }
     if (!found || !reportingBootstrap()) return;
     if (boot.type === 'resume') {
@@ -13517,6 +13590,18 @@
     while (sentRequests.length > 8) sentRequests.shift();
     // A Send still waiting on its receipt re-checks now rather than on the next page mutation.
     for (const check of pageViewChecks) void check();
+  });
+  window.addEventListener('message', (event) => {
+    if (!alive || event.source !== window || event.origin !== location.origin || event.data?.type !== 'cos-send-response') return;
+    const id = typeof event.data.messageId === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(event.data.messageId)
+      ? event.data.messageId : '';
+    const status = event.data.status;
+    if (!id || typeof status !== 'number' || !Number.isFinite(status) || (status !== 0 && status < 400)) return;
+    const entry = [...sentRequests].reverse().find(item => item.id === id);
+    if (entry) {
+      entry.failedStatus = status;
+      for (const check of pageViewChecks) void check();
+    }
   });
   window.addEventListener('message', (event) => {
     if (!alive || event.source !== window || event.origin !== location.origin || event.data?.type !== 'cos-send-model') return;

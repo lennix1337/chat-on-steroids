@@ -870,7 +870,7 @@ var CLF_DOM = (() => {
     // Native rich-text normalization moves line breaks into paragraph structure.
     // Keep the same text comparison used by send receipts; editor identity and
     // trusted edits still revoke the lease even when a user only changes spacing.
-    const compact = text => String(text || '').replace(/\s+/g, '');
+    const compact = text => String(text || '').replace(/[\u200b-\u200d\u2060\ufeff\s]+/g, '');
     const insertedText = compact(editorText(box));
     let touched = false;
     let files = [];
@@ -886,6 +886,7 @@ var CLF_DOM = (() => {
     };
     return {
       attachments(nodes) { if (same()) files = [...nodes]; },
+      touched: () => touched,
       untouched: same,
       current: ownsAttachments,
       async clear() {
@@ -913,10 +914,10 @@ var CLF_DOM = (() => {
        * it: no trusted edit, no attachment on either side, the same compact text. Callers allow
        * this only before Send authorization, where a fresh press cannot deliver twice.
        */
-      rebind() {
+      rebind(allowAttachments = false) {
         if (rebound || touched || files.length || !stillCurrent() || same()) return false;
         const next = composer(), nextHost = composerBox() || composerActions()?.host;
-        if (!next?.isConnected || next === box || compact(editorText(next)) !== insertedText || hasComposerAttachments()) return false;
+        if (!next?.isConnected || next === box || compact(editorText(next)) !== insertedText || (!allowAttachments && hasComposerAttachments())) return false;
         for (const name of events) host?.removeEventListener(name, changed, true);
         box = next; host = nextHost; rebound = true;
         for (const name of events) host?.addEventListener(name, changed, true);
@@ -2090,10 +2091,10 @@ var CLF_DOM = (() => {
     return clearOwnResidue(OWN_RESIDUE, text => ownBrief(text), ownMentionFreeText);
   }
 
-  /** An app mention chip's app id ("app://asdk_app_…"), or null. */
+  /** An app mention chip's app/link id ("app://asdk_app_…" or "app://link_…"), or null. */
   function chipAppId(chip) {
     const href = chip.getAttribute('app-mention-path') || chip.getAttribute('data-prompt-link-href') || '';
-    const match = /^app:\/\/(asdk_app_[A-Za-z0-9_-]{1,160})$/.exec(href);
+    const match = /^app:\/\/((?:asdk_app|link)_[A-Za-z0-9_-]{1,160})(?:[/?#]|$)/.exec(href);
     return match ? match[1] : null;
   }
 
@@ -2104,15 +2105,26 @@ var CLF_DOM = (() => {
    */
   function ownMentionFreeText(box) {
     if (!box?.querySelector?.(APP_MENTION_CHIP) || typeof box.cloneNode !== 'function') return null;
-    const own = new Set(ownApps.map(app => app.appId));
+    const own = new Set(ownApps.flatMap(app => (app.linkId ? [app.appId, app.linkId] : [app.appId])));
     const clone = box.cloneNode(true);
     let removed = 0;
+    const danglingAt = [];
     for (const chip of clone.querySelectorAll(APP_MENTION_CHIP)) {
       const id = chipAppId(chip);
-      if (id && own.has(id)) { chip.remove(); removed++; }
+      if (id && own.has(id)) {
+        const prev = chip.previousSibling;
+        if (prev?.nodeType === 3 && prev.nodeValue?.endsWith('@')) danglingAt.push(prev);
+        chip.remove();
+        removed++;
+      }
     }
     // Another app's chip left in the text: its label must not pass for a connector name once ours is gone (CodeRabbit on #2185).
     if (!removed || clone.querySelector(APP_MENTION_CHIP)) return null;
+    const bare = compactDraft(editorLines(clone));
+    if (ownBrief(bare) || !danglingAt.length) return bare;
+    for (const node of danglingAt) {
+      if (node.nodeValue?.endsWith('@')) node.nodeValue = node.nodeValue.slice(0, -1);
+    }
     return compactDraft(editorLines(clone));
   }
 
@@ -2220,7 +2232,7 @@ var CLF_DOM = (() => {
    * line break's backslash too, CodeRabbit on #2069) and without whitespace.
    */
   function compactDraft(value) {
-    return String(value).replace(/\\(?=\r?\n)/g, '').replace(/\\(?=[!-/:-@[-`{-~])/g, '').replace(/\s+/g, '');
+    return String(value).replace(/\\(?=\r?\n)/g, '').replace(/\\(?=[!-/:-@[-`{-~])/g, '').replace(/&#x20;/gi, ' ').replace(/[\u200b-\u200d\u2060\ufeff]/g, '').replace(/\s+/g, '');
   }
 
   function clearOwnResidue(pattern, owned = () => true, withoutOwnMentions = () => null) {
@@ -3307,9 +3319,14 @@ var CLF_DOM = (() => {
     if (!tile || areas.length !== 1 || areas[0].querySelectorAll('button').length !== 1) return null;
     const previews = areas[0].querySelectorAll('img');
     if (previews.length !== 1 || !tile.contains(previews[0]) || previews[0].getAttribute('alt') !== name) return null;
-    const source = previews[0].getAttribute('src');
+    const source = previews[0].getAttribute('src') || '';
     const header = 'data:image/png;base64,';
-    return source?.startsWith(header) && source.length === header.length + Math.ceil(file.size / 3) * 4 ? source : null;
+    if (source.startsWith(header)) {
+      return source.length === header.length + Math.ceil(file.size / 3) * 4 ? { kind: 'data', source } : null;
+    }
+    if (/^blob:https?:\/\//i.test(source)) return { kind: 'blob', source };
+    if (/^https:\/\//i.test(source)) return { kind: 'https', source };
+    return null;
   }
 
   async function uploadImages(images, stillCurrent = () => true, draft = null, files = [], onFailure = () => {}) {
@@ -3344,6 +3361,7 @@ var CLF_DOM = (() => {
     } catch { return refuse('attachment-input-rejected'); }
     return new Promise((resolve) => {
       let observer, timer, reader;
+      let blobSource = null, blobMatch = null;
       let ownedTiles = null;
       let finished = false;
       let waitingFor = 'attachment-tile-unconfirmed';
@@ -3358,7 +3376,11 @@ var CLF_DOM = (() => {
       const check = () => {
         if (finished) return;
         if (!stillCurrent()) return finish(false, 'attachment-target-changed');
-        if (draft?.untouched && !draft.untouched()) return finish(false, 'attachment-draft-changed');
+        if (draft?.untouched && !draft.untouched()) {
+          const nextComposer = composer();
+          if (nextComposer?.isConnected ? !draft.rebind?.(true) : draft.touched?.()) return finish(false, 'attachment-draft-changed');
+          if (!nextComposer?.isConnected) { waitingFor = 'attachment-composer-unavailable'; return; }
+        }
         const host = composerBox() || composerActions()?.host;
         if (!host) { waitingFor = 'attachment-composer-unavailable'; return; }
         waitingFor = 'attachment-tile-unconfirmed';
@@ -3388,15 +3410,44 @@ var CLF_DOM = (() => {
         const ready = !host.querySelector('[aria-busy="true"], [role="progressbar"], [data-inline-file-uploading]') &&
           sendButtonEnabled(sendButton());
         if (!ownedTiles && ready) {
-          // ChatGPT can timestamp a pasted PNG before it exposes the first tile. The
-          // new tile must contain the original image bytes, even if its name looks right.
+          // ChatGPT can timestamp a pasted PNG before it exposes the first tile. Local previews
+          // (data:/blob:) must verify the original image bytes; an uploaded https: CDN preview on
+          // an untouched single-file form is already backed by ChatGPT's completed upload.
           const preview = renamedPngPreview(host, tiles[0], png);
-          if (preview && !reader) {
-            reader = new FileReader();
-            reader.addEventListener('load', check, { once: true });
-            reader.readAsDataURL(png);
+          if (preview?.kind === 'https' && (!draft || draft.untouched?.())) {
+            ownedTiles = tiles;
+          } else if (preview?.kind === 'data') {
+            if (!reader) {
+              reader = new FileReader();
+              reader.addEventListener('load', check, { once: true });
+              reader.readAsDataURL(png);
+            }
+            if (preview.source === reader?.result) ownedTiles = tiles;
+          } else if (preview?.kind === 'blob') {
+            if (blobSource !== preview.source) {
+              const targetSource = preview.source;
+              blobSource = targetSource;
+              blobMatch = null;
+              Promise.all([
+                fetch(targetSource).then(res => res.ok ? res.arrayBuffer() : null),
+                png.arrayBuffer()
+              ]).then(([actual, expected]) => {
+                if (finished || blobSource !== targetSource) return;
+                if (!actual || actual.byteLength !== expected.byteLength) {
+                  blobMatch = 'mismatch';
+                } else {
+                  const a = new Uint8Array(actual), b = new Uint8Array(expected);
+                  let equal = true;
+                  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) { equal = false; break; }
+                  blobMatch = equal ? targetSource : 'mismatch';
+                }
+                check();
+              }, () => {
+                if (!finished && blobSource === targetSource) { blobMatch = 'mismatch'; check(); }
+              });
+            }
+            if (blobMatch === preview.source) ownedTiles = tiles;
           }
-          if (preview && preview === reader?.result) ownedTiles = tiles;
         }
         if (!ownedTiles) return;
         // The provider can rename report.md to report(1).md during processing.
