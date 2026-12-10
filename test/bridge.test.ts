@@ -13352,6 +13352,13 @@ describe('unattributed activity recovery', () => {
       const late = (await maintenanceBatch()).find(row => row.conversationId === chat);
       expect(late).toMatchObject({ conversationId: chat, reason: 'silence', staleNativeCall: true });
       expect(getLog().some(entry => entry.message.includes(`${chat}'s page has shown a tool call running`))).toBe(true);
+      // A gap longer than the limit with no tool-running answer means that call ended: a new one restarts the clock.
+      await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=draft`);
+      await vi.advanceTimersByTimeAsync(STALE_TOOL_HOLD_MS + 60_000);
+      await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=tool-running`);
+      await vi.advanceTimersByTimeAsync(120_000);
+      const newCall = (await maintenanceBatch()).find(row => row.conversationId === chat);
+      expect(newCall).not.toHaveProperty('staleNativeCall');
     } finally { vi.useRealTimers(); await saveConfig(previous); }
   });
 

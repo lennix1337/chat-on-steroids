@@ -9718,6 +9718,7 @@ interface Repair {
   claimAskedAt?: number;
   /** When the page first held this repair because ChatGPT still shows a tool call running. */
   toolHeldSince?: number;
+  toolHeldLastAt?: number;
   /** Stable local owner; the browser action is valid only while this session is still here. */
   sessionId: string;
   endedTurns: number;
@@ -12808,8 +12809,14 @@ function noteRepairHeld(token: string, why: string | null): void {
   // The stale-call clock starts at the first tool-running answer. A page that alternates it with a
   // passing hold (draft, streaming, busy) still shows the same call, so only a page that moved to
   // another chat or turn restarts the clock.
-  if (reason === 'tool-running') held[1].toolHeldSince ??= Date.now();
-  else if (reason === 'page-changed' || reason === 'changed') delete held[1].toolHeldSince;
+  if (reason === 'tool-running') {
+    // A gap longer than the limit without a tool-running answer means that call ended: a new one starts a new clock.
+    const now = Date.now();
+    const lastAt = held[1].toolHeldLastAt;
+    if (lastAt !== undefined && now - lastAt > STALE_TOOL_HOLD_MS) delete held[1].toolHeldSince;
+    held[1].toolHeldSince ??= now;
+    held[1].toolHeldLastAt = now;
+  } else if (reason === 'page-changed' || reason === 'changed') delete held[1].toolHeldSince;
   const key = `${token}:${reason}`;
   if (repairHoldsLogged.has(key)) return;
   repairHoldsLogged.add(key);
