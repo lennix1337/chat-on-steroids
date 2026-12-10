@@ -12817,8 +12817,10 @@ function noteRepairHeld(token: string, why: string | null, call: string | null =
     const now = Date.now();
     const lastAt = held[1].toolHeldLastAt;
     if (lastAt !== undefined && now - lastAt > STALE_TOOL_HOLD_MS) delete held[1].toolHeldSince;
-    if (call !== null && held[1].toolHeldCall !== undefined && call !== held[1].toolHeldCall) delete held[1].toolHeldSince;
-    if (held[1].toolHeldSince === undefined || held[1].toolHeldCall === undefined) held[1].toolHeldCall = call ?? undefined;
+    // A missing id is its own value (''), so id -> none and none -> id both count as another call.
+    const callKey = call ?? '';
+    if (held[1].toolHeldSince !== undefined && callKey !== held[1].toolHeldCall) delete held[1].toolHeldSince;
+    held[1].toolHeldCall = callKey;
     held[1].toolHeldSince ??= now;
     held[1].toolHeldLastAt = now;
   } else if (reason === 'page-changed' || reason === 'changed') delete held[1].toolHeldSince;
