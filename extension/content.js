@@ -14225,7 +14225,8 @@
     const changed = !expected ? null : expected.turnId !== turnId ? 'turn' : expected.questionId !== questionId ? 'question'
       : expected.revision !== turnProgressRevision ? 'progress' : null;
     return verdict([[!current(), 'page-changed'], [stopRequestedAt, 'stop-requested'],
-      [pendingTools !== 0 || CLF_DOM.approvalWaiting() || nativeCallOutstanding(), 'tool-running'],
+      // The app may declare ChatGPT's unanswered call stale: it runs none for this chat.
+      [pendingTools !== 0 || CLF_DOM.approvalWaiting() || (message.staleNativeCall !== true && nativeCallOutstanding()), 'tool-running'],
       [message.preserveLive === true && CLF_DOM.generating() && !currentAssistantError(), 'streaming'],
       [message.preserveLive === true && !refreshed, 'page-unreadable'],
       [desktopInputBusy, 'sending'], [nativeBusy, 'page-busy'], [job?.busy, 'compaction'], [draft(), 'draft'],

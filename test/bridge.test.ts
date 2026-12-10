@@ -95,6 +95,7 @@ const {
   STALE_SWARM_MS,
   CHAT_SILENCE_MS,
   GOAL_QUIET_MS,
+  STALE_TOOL_HOLD_MS,
   PRO_SILENCE_MS,
   ACCESS_LIMIT_HOLD_MS,
   DELIBERATE_SILENCE_MS,
@@ -13305,6 +13306,60 @@ describe('unattributed activity recovery', () => {
       input.configureInputDelivery(null as never);
       await writeDurableNow('session-input', []); input.resetInputForTests(); vi.useRealTimers(); await saveConfig(previous);
     }
+  });
+
+  // 2026-12-10: a Goal chat's page answered "tool-running" to 770 silence repairs over six hours,
+  // for a ChatGPT call that nothing in this app was running.
+  it('tells the page to stop waiting on a tool call it has shown running too long while the app runs none', async () => {
+    const previous = getConfig();
+    vi.useFakeTimers();
+    try {
+      await pair();
+      const chat = randomUUID(), turnId = 'stuck-native-call';
+      await events(chat, [
+        { kind: 'user_message', messageId: 'question', text: 'Keep going', time: Date.now(), authoredNow: true },
+        { kind: 'model_selection', model: 'GPT-5.6 Sol', reasoningEffort: 'high', time: Date.now() },
+        openTurn(turnId)
+      ]);
+      await attributed(chat, false, Date.now());
+      await events(chat, [endTurn(turnId, 'failed')]);
+      let repair: { conversationId: string; token: string; reason: string } | null = null;
+      for (let pass = 0; pass < 4 && !repair; pass++) {
+        await vi.advanceTimersByTimeAsync(CHAT_SILENCE_MS);
+        await sweepStaleSwarm(Date.now());
+        repair = await maintenance();
+      }
+      expect(repair).toMatchObject({ conversationId: chat, reason: 'silence' });
+      expect(repair).not.toHaveProperty('staleNativeCall');
+      await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=tool-running`);
+      // Within the limit the page's word stands.
+      await vi.advanceTimersByTimeAsync(STALE_TOOL_HOLD_MS - 60_000);
+      const early = (await maintenanceBatch()).find(row => row.conversationId === chat);
+      expect(early).not.toHaveProperty('staleNativeCall');
+      // A passing hold in between keeps the clock: the page still shows the same call.
+      await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=draft`);
+      await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=tool-running`);
+      await vi.advanceTimersByTimeAsync(120_000);
+      const alternating = (await maintenanceBatch()).find(row => row.conversationId === chat);
+      expect(alternating).toMatchObject({ conversationId: chat, staleNativeCall: true });
+      // A page that moved to another chat restarts it: a later tool-running is a new call.
+      await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=page-changed`);
+      await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=tool-running`);
+      await vi.advanceTimersByTimeAsync(120_000);
+      const restarted = (await maintenanceBatch()).find(row => row.conversationId === chat);
+      expect(restarted).not.toHaveProperty('staleNativeCall');
+      await vi.advanceTimersByTimeAsync(STALE_TOOL_HOLD_MS);
+      const late = (await maintenanceBatch()).find(row => row.conversationId === chat);
+      expect(late).toMatchObject({ conversationId: chat, reason: 'silence', staleNativeCall: true });
+      expect(getLog().some(entry => entry.message.includes(`${chat}'s page has shown a tool call running`))).toBe(true);
+      // A gap longer than the limit with no tool-running answer means that call ended: a new one restarts the clock.
+      await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=draft`);
+      await vi.advanceTimersByTimeAsync(STALE_TOOL_HOLD_MS + 60_000);
+      await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=tool-running`);
+      await vi.advanceTimersByTimeAsync(120_000);
+      const newCall = (await maintenanceBatch()).find(row => row.conversationId === chat);
+      expect(newCall).not.toHaveProperty('staleNativeCall');
+    } finally { vi.useRealTimers(); await saveConfig(previous); }
   });
 
   it('lets calls of no known chat hold a silent chat only for a while, then recovers it anyway (#1086)', async () => {

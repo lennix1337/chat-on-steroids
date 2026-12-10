@@ -4643,7 +4643,7 @@ function repairChangeDetail(latest) {
 }
 
 async function performBrowserRepairs(repairs, policy, current = () => true) {
-  for (const { conversationId, token, reason, focus, requiresClaim, continueFollows, suspended, ownSent } of repairs) {
+  for (const { conversationId, token, reason, focus, requiresClaim, continueFollows, suspended, ownSent, staleNativeCall } of repairs) {
     if (!current()) return;
     // Re-scanned per repair rather than reused from above. Earlier entries in this same batch
     // may have created a tab, and the scan has to be the state immediately before the action or
@@ -4698,7 +4698,7 @@ async function performBrowserRepairs(repairs, policy, current = () => true) {
         const preserveLive = reason === 'silence' || reason === 'goal' || reason === 'assistant-error';
         // The exact texts the app sent into this chat by itself: one restored into the box is its own
         // leftover, not the person's draft (#2074).
-        const own = Array.isArray(ownSent) ? { ownSent } : {};
+        const own = { ...(Array.isArray(ownSent) ? { ownSent } : {}), ...(staleNativeCall === true ? { staleNativeCall: true } : {}) };
         const check = inspectTurn ? await tabReply(target.id,
           { type: 'clf-repair-check', conversationId, draftOnly, preserveLive, ...own }, documentId ? { documentId } : undefined) : null;
         if (check?.cleared === 'own-sent') await call(`/status?repairCleared=${encodeURIComponent(token)}`);
