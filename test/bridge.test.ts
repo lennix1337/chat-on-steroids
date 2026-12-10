@@ -13336,8 +13336,13 @@ describe('unattributed activity recovery', () => {
       await vi.advanceTimersByTimeAsync(STALE_TOOL_HOLD_MS - 60_000);
       const early = (await maintenanceBatch()).find(row => row.conversationId === chat);
       expect(early).not.toHaveProperty('staleNativeCall');
+      // Another answer in between restarts the clock: a later tool-running is a new call, not the old one.
+      await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=draft`);
       await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=tool-running`);
       await vi.advanceTimersByTimeAsync(120_000);
+      const restarted = (await maintenanceBatch()).find(row => row.conversationId === chat);
+      expect(restarted).not.toHaveProperty('staleNativeCall');
+      await vi.advanceTimersByTimeAsync(STALE_TOOL_HOLD_MS);
       const late = (await maintenanceBatch()).find(row => row.conversationId === chat);
       expect(late).toMatchObject({ conversationId: chat, reason: 'silence', staleNativeCall: true });
       expect(getLog().some(entry => entry.message.includes(`${chat}'s page has shown a tool call running`))).toBe(true);

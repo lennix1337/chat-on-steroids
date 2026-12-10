@@ -26585,6 +26585,12 @@ describe('ordinary Continue native recovery', () => {
     // The app may declare the unanswered call stale: it no longer holds, the live stream still does.
     expect(await live.runtimeMessage({ type: 'clf-repair-check', conversationId: chat, preserveLive: true, staleNativeCall: true }))
       .toMatchObject({ safe: false, why: 'streaming' });
+    // Without the live-stream guard, only the unanswered call was holding, and the stale mark drops it.
+    const noStream = { type: 'clf-repair-check', conversationId: chat, preserveLive: false };
+    if (kind === 'tool') {
+      expect(await live.runtimeMessage(noStream)).toMatchObject({ safe: false, why: 'tool-running' });
+      expect(await live.runtimeMessage({ ...noStream, staleNativeCall: true })).not.toMatchObject({ why: 'tool-running' });
+    }
     await live.runtimeMessage({ type: 'clf-desktop-input', id, conversationId: chat,
       silenceTurnId: 'source-turn', recovery: { questionId: 'm-source', stop: true } });
     expect(live.sent.filter(message => message.type === 'desktop_input')).toHaveLength(0);
