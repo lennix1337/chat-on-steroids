@@ -99,12 +99,18 @@ it('reads only an exact already-hydrated call revision without opening or scanni
     await expect(readHydratedActivityCall(a.id, 'owner-a', 'ordinary-a', ordinary.seq)).resolves.toEqual(ordinaryRecord);
     await expect(readHydratedActivityCall(a.id, 'owner-b', 'ordinary-a', ordinary.seq)).resolves.toBeNull();
     await expect(readHydratedActivityCall(a.id, 'owner-a', 'missing', ordinary.seq)).resolves.toBeNull();
+    expect(openFile).not.toHaveBeenCalled();
+    expect(readFile).not.toHaveBeenCalled();
 
     await completeProcessCall(a.id, 'process-a', { completedAt: 200, durationMs: 100, exitCode: 9 });
     const completed = (await readActivityEvents(a.id, processLaunch.seq + 1)).events
       .find(event => event.kind === 'tool_call' && event.call.callId === 'process-a')!;
     const completedRecord = { ...completed };
     delete completedRecord.turnOrigin;
+    // Completion is a write and its durable shard now opens a temp file to sync.
+    // Measure the hydrated reads separately from that intentional write.
+    openFile.mockClear();
+    readFile.mockClear();
     await expect(readHydratedActivityCall(a.id, 'owner-a', 'process-a', processLaunch.seq)).resolves.toBeNull();
     await expect(readHydratedActivityCall(a.id, 'owner-a', 'process-a', completed.seq)).resolves.toEqual(completedRecord);
     expect(openFile).not.toHaveBeenCalled();

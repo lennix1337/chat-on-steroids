@@ -77,6 +77,8 @@ vi.mock('electron', () => ({
 }));
 const warnings: string[] = [];
 vi.mock('../src/main/logger.js', () => ({ logInfo: () => undefined, logWarn: (message: string) => warnings.push(message) }));
+const reviewPolicy = vi.hoisted(() => ({ enabled: false }));
+vi.mock('../src/main/upstream-update-policy.js', () => ({ upstreamReviewOnly: () => reviewPolicy.enabled }));
 
 const { APP_VERSION } = await import('../src/main/version.js');
 const { isNewer } = await import('../src/shared/types.js');
@@ -168,6 +170,7 @@ async function asPlatform(platform: string, appImage: string | undefined, run: (
 }
 
 beforeEach(() => {
+  reviewPolicy.enabled = false;
   userData = mkdtempSync(path.join(tmpdir(), 'cos-update-'));
   packaged = true;
   spawned.length = 0;
@@ -187,6 +190,19 @@ afterEach(() => {
 });
 
 describe('the file Get update opens for an installation that cannot update itself', () => {
+  it('offers release notes in the local fork without downloading or arming an installer', async () => {
+    reviewPolicy.enabled = true;
+    const fetch = vi.fn(async () => new Response(JSON.stringify({ tag_name: `v${NEXT}`, body: 'Changes to review' }), { status: 200 }));
+    vi.stubGlobal('fetch', fetch);
+    await checkForUpdates();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(updateStatus()).toMatchObject({ latest: NEXT, reviewOnly: true, stage: 'idle', releaseNotes: 'Changes to review' });
+    expect(manualDownloadUrl(NEXT, WINDOWS_ASSET)).toContain(`/releases/tag/v${NEXT}`);
+    expect(markInstallOnQuit(NEXT)).toBe(false);
+    expect(installingVersion()).toBeNull();
+    await applyStagedUpdate();
+    expect(spawned).toHaveLength(0);
+  });
   it('names the exact macOS disk image or Linux package for this machine', () => {
     expect(manualDownloadName('darwin', 'arm64', undefined, true)).toBe('Chat-On-Steroids-macOS-arm64.dmg');
     expect(manualDownloadName('darwin', 'x64', undefined, true)).toBe('Chat-On-Steroids-macOS-x64.dmg');

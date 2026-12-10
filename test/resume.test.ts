@@ -250,6 +250,28 @@ describe('the whole move, when it works', () => {
     expect(opened).toHaveLength(0);
   });
 
+  it('keeps simultaneous handoff placements attached to their own source chats', async () => {
+    await connect();
+    await record(CHAT_A);
+    await record(CHAT_B);
+    const [a, b] = await Promise.all([press(CHAT_A), press(CHAT_B)]);
+    const [first, second] = await Promise.all([capture(a.token, BRIEF, CHAT_A), capture(b.token, BRIEF, CHAT_B)]);
+    expect(first.body.stored).toBe(true);
+    expect(second.body.stored).toBe(true);
+    expect(first.body.commandId).not.toBe(second.body.commandId);
+    // The shared durable command writer can defer one delivery until after its
+    // HTTP response. Either transport is valid, but neither may claim the other's chat.
+    for (const [reply, homeConversationId] of [[first, CHAT_A], [second, CHAT_B]] as const) {
+      if (reply.body.placement) expect(reply.body.placement).toMatchObject({ id: reply.body.commandId, homeConversationId });
+    }
+    expect(pendingCommands()).toHaveLength(2);
+    const placements = [first, second].filter(reply => reply.body.placement).length;
+    await vi.waitFor(() => expect(opened).toHaveLength(2 - placements));
+    for (const reply of [first, second]) {
+      expect(opened.filter(url => url.includes(reply.body.commandId))).toHaveLength(reply.body.placement ? 0 : 1);
+    }
+  });
+
   /**
    * The browser that was offered the chat and never opened it.
    *
@@ -260,7 +282,7 @@ describe('the whole move, when it works', () => {
    * chat itself and the handoff committed eight seconds later. One handoff in four that day; a
    * quarter of an hour of a run doing nothing, with no sign of why.
    */
-  it('opens the chat itself when the browser it was offered to never does', async () => {
+  it('does not open a second chat when the browser has collected the placement', async () => {
     vi.useFakeTimers();
     try {
       await connect();
@@ -276,10 +298,11 @@ describe('the whole move, when it works', () => {
       expect(opened).toHaveLength(0);
 
       await vi.advanceTimersByTimeAsync(10_000);
-      expect(opened, 'the offer was never taken back').toHaveLength(1);
-      // The same command, not a second one: its ticket, its lease and its identity are intact.
+      expect(opened, 'a missing redeem is not evidence that the first tab was never created').toHaveLength(0);
+      // The exact command remains available to the original slow browser document.
       expect(pendingCommands()).toHaveLength(1);
       expect(pendingCommands()[0]!.id).toBe(stored.body.commandId);
+      expect((await redeem(stored.body.commandId, 'slow-original-document')).status).toBe(200);
     } finally {
       vi.useRealTimers();
       // This case is the only one here that lets the app act on its own after the assertions.
@@ -480,7 +503,10 @@ describe('one press, one transaction', () => {
     expect((await sessionHandoffCount(sessionId)) - before).toBe(1);
     // And one replacement chat, not three.
     expect(pendingCommands()).toHaveLength(1);
-    expect(opened).toHaveLength(1);
+    const placements = [one, two, three].map(reply => reply.body.placement).filter(Boolean);
+    expect(placements).toHaveLength(1);
+    expect(placements[0]).toMatchObject({ id: pendingCommands()[0]!.id, homeConversationId: CHAT_A });
+    expect(opened).toHaveLength(0);
   });
 
   it('reports a rejected handoff WAL write as retryable while the continuation still awaits its brief', async () => {

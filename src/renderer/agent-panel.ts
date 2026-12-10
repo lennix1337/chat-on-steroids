@@ -27,6 +27,7 @@ export function workerName(id: string, label: string | undefined): string {
 export const AGENT_STATE_WORDS: Readonly<Record<string, string>> = {
   active: 'Working', invited: 'Opening', waking: 'Waking', detached: 'No tab', sleeping: 'Idle', failed: 'Failed', finished: 'Finished'
 };
+const holdsSlot = (state: AgentInfo['state']): boolean => ['invited', 'active', 'detached', 'waking'].includes(state);
 
 /**
  * How many workers one chat may have holding a slot at once: Settings' per-chat maximum, or the
@@ -55,7 +56,7 @@ export function createAgentPanel(options: {
   loadActivity?: (id: string) => Promise<SessionEvent[] | null>;
   openMain: (id: string) => void;
   working: (summary: SessionSummary) => boolean;
-  agent?: (summary: SessionSummary) => (Pick<AgentInfo, 'state' | 'task'> & Partial<Pick<AgentInfo, 'label'>> & { conversationId?: string | null }) | null;
+  agent?: (summary: SessionSummary) => (Pick<AgentInfo, 'state' | 'task'> & Partial<Pick<AgentInfo, 'label' | 'result'>> & { conversationId?: string | null }) | null;
   /** The model as the composer names it ("GPT-6 Sol · Instant"); the raw id without a catalog. */
   modelLabel?: (model: string, reasoningEffort: string | undefined) => string;
   /** The Active heading's slot count ("Active · 2 / 3"), from `workerSlotLimit`; none without it. */
@@ -98,8 +99,11 @@ export function createAgentPanel(options: {
       tab.classList.toggle('is-selected', key === view);
     }
   };
-  let parent: string | null = null, workers: SessionSummary[] = [], selected: string | null = null;
+  let parent: string | null = null, workers: SessionSummary[] = [], unrecorded: AgentInfo[] = [], selected: string | null = null;
   let generation = 0;
+  let renderedGeneration = 0;
+  let loading: { generation: number; dirty: boolean } | null = null;
+  let rosterSignature = '';
   let highlighted = new Set<string>();
   // The round's workers glow once as the panel opens on them, not on every repaint after.
   let arriving = false;
@@ -115,28 +119,69 @@ export function createAgentPanel(options: {
     options.toggle?.setAttribute('aria-expanded', 'true');
   }
   /** Who a worker is and its own task: the run's shared context, the same for every worker, left out. */
-  function describe(worker: SessionSummary): { identity: string; task: string; name: string } {
-    const owner = options.agent?.(worker);
+  function describe(worker: SessionSummary, owner = options.agent?.(worker) ?? null): { identity: string; task: string; name: string } {
     const identity = worker.origin?.agentId ?? worker.title.split(' · ')[0] ?? worker.title;
     const saved = worker.workerAssignment?.agentId === identity && worker.workerAssignment.conversationId === worker.conversationId
       ? worker.workerAssignment : null;
     const task = workerOwnTask(owner?.task?.trim() || saved?.task || worker.origin?.task || worker.title);
     return { identity, task, name: workerName(identity, owner?.label ?? saved?.label) };
   }
-  function list(): void {
+  function list(force = true): void {
+    const now = Date.now();
+    const limit = options.slotLimit?.() ?? null;
+    const roster = workers.map(worker => {
+      const owner = options.agent?.(worker) ?? null;
+      const working = options.working(worker);
+      const active = owner?.state ? holdsSlot(owner.state) : working;
+      const description = describe(worker, owner);
+      const elapsed = elapsedDurationText(Math.max(0, (active ? now : worker.endedAt ?? worker.updatedAt) - worker.startedAt) / 1000, 1);
+      const observed = worker.selectedModel && worker.conversationId && worker.selectedModel.conversationId === worker.conversationId
+        ? worker.selectedModel : null;
+      const model = observed ? options.modelLabel?.(observed.model, observed.reasoningEffort) : undefined;
+      return { worker, owner, working, active, description, elapsed, observed, model };
+    });
+    const pending = unrecorded.map(agent => ({ agent, elapsed: elapsedDurationText(Math.max(0, (holdsSlot(agent.state) ? now : agent.finishedAt ?? now) - agent.createdAt) / 1000, 1) }));
+    const signature = JSON.stringify([limit, [...highlighted], pending.map(({ agent, elapsed }) => [agent.runId, agent.id, agent.state, agent.label, agent.task, agent.result, elapsed]), roster.map(({ worker, owner, working, active, description, elapsed, observed, model }) => [
+      worker.id, worker.conversationId, owner?.state, owner?.conversationId, owner?.result, working, active, description, elapsed,
+      observed?.model, observed?.reasoningEffort, model, workerReportedFinish(worker), worker.activeTurnId, worker.toolCalls,
+      worker.lastFinishReportAt, worker.lastTurnEndAt, worker.lastToolCallAt, worker.finishTurn?.startedAt,
+      worker.lastToolActivity, worker.lastAnswerLine, worker.lastAssistantFinalAt, worker.approvalWaitingAt
+    ])]);
+    if (!force && !selected && signature === rosterSignature) return;
+    rosterSignature = signature;
+    const focused = body.contains(document.activeElement) ? (document.activeElement as HTMLElement).dataset.workerSession : undefined;
+    const position = head.hidden ? body.scrollTop : 0;
     generation++; selected = null; head.hidden = true; body.replaceChildren();
-    const isActive = (worker: SessionSummary): boolean => {
-      const state = options.agent?.(worker)?.state;
-      return state ? ['invited', 'active', 'detached', 'waking'].includes(state) : options.working(worker);
-    };
     for (const active of [true, false]) {
-      const group = workers.filter(worker => isActive(worker) === active);
-      const failed = active ? 0 : group.filter(worker => options.agent?.(worker)?.state === 'failed').length;
-      const limit = active ? options.slotLimit?.() ?? null : null;
+      const group = roster.filter(entry => entry.active === active);
+      const missing = pending.filter(({ agent }) => holdsSlot(agent.state) === active);
+      const count = group.length + missing.length;
+      const failed = active ? 0 : group.filter(entry => entry.owner?.state === 'failed').length + missing.filter(({ agent }) => agent.state === 'failed').length;
+      const groupLimit = active ? limit : null;
       body.append(el('h3', '', () =>
-        `${active ? t("Active") : t("History")} · ${group.length}${limit === null ? '' : ` / ${limit}`}${failed ? ` · ${tn('{0} failed', '{0} failed', failed)}` : ''}`));
-      if (!group.length) { body.append(el('p', 'meta', () => active ? t("No active sub-agents") : t("No recorded sub-agents"))); continue; }
-      for (const worker of group) {
+        `${active ? t("Active") : t("History")} · ${count}${groupLimit === null ? '' : ` / ${groupLimit}`}${failed ? ` · ${tn('{0} failed', '{0} failed', failed)}` : ''}`));
+      if (!count) { body.append(el('p', 'meta', () => active ? t("No active sub-agents") : t("No recorded sub-agents"))); continue; }
+      for (const { agent, elapsed } of missing) {
+        // An admitted slot can exist before the recorder has a session. Show its actual
+        // lifecycle and failure, but never invent a session id or offer a dead link.
+        const row = el('div', 'agent-panel-row is-unrecorded'); row.dataset.state = agent.state;
+        const portrait = el('span', 'agent-card-avatar');
+        portrait.append(workerAvatar(agent.id), el('span', 'agent-card-presence'));
+        const content = el('span', 'agent-card-content');
+        const heading = el('span', 'agent-card-heading');
+        const task = workerOwnTask(agent.task);
+        heading.append(el('strong', 'agent-card-name', () => workerName(agent.id, agent.label)), el('span', 'agent-card-time', elapsed));
+        content.append(heading, el('span', 'agent-card-task', task));
+        if (agent.state === 'failed' && agent.result) {
+          const reason = el('span', 'agent-card-line agent-card-last', agent.result); reason.dataset.tone = 'bad';
+          content.append(reason);
+        }
+        const meta = el('span', 'agent-card-meta'); meta.append(el('span', 'agent-card-state', () => t(AGENT_STATE_WORDS[agent.state] ?? agent.state)));
+        content.append(meta); row.append(portrait, content);
+        row.title = [agent.id, task, agent.state === 'failed' ? agent.result : null].filter(Boolean).join(' · ');
+        body.append(row);
+      }
+      for (const { worker, owner, working: sessionWorking, description, elapsed, observed } of group) {
         const row = el('button', 'agent-panel-row'); row.setAttribute('type', 'button');
         row.dataset.workerSession = worker.id;
         row.classList.toggle('is-round-worker', highlighted.has(worker.id));
@@ -149,24 +194,17 @@ export function createAgentPanel(options: {
           row.addEventListener('animationend', settle, { once: true });
           setTimeout(settle, ARRIVAL_MS);
         }
-        const owner = options.agent?.(worker);
         const state = owner?.state ?? (workerReportedFinish(worker) ? 'sleeping' : active ? 'working' : 'history');
         row.dataset.state = state;
         const health = evaluateWorkerOverviewHealth({
           state: owner?.state ?? null,
           exactIdentity: Boolean(owner?.conversationId && worker.conversationId &&
             owner.conversationId === worker.conversationId),
-          working: options.working(worker),
+          working: sessionWorking,
           activeTurn: worker.activeTurnId !== null && worker.activeTurnId !== undefined
         });
         row.dataset.health = health.health;
-        const { identity, task, name } = describe(worker);
-        // A worker still opening has no conversation yet; undefined === undefined must not read a model.
-        const observed = worker.selectedModel && worker.conversationId && worker.selectedModel.conversationId === worker.conversationId
-          ? worker.selectedModel : null;
-        const elapsedMs = Math.max(0, (active ? Date.now() : worker.endedAt ?? worker.updatedAt) - worker.startedAt);
-        // One unit, up to days: a worker running since yesterday reads "1d", not "26h".
-        const elapsed = elapsedDurationText(elapsedMs / 1000, 1);
+        const { identity, task, name } = description;
         const working = state === 'working' || state === 'active';
         // The avatar carries the state: a dot of presence, and while working the app's traveling
         // light around it (the connection capsule's). Its phase follows the clock, so the many
@@ -205,6 +243,9 @@ export function createAgentPanel(options: {
         if (!done && worker.approvalWaitingAt != null) {
           line = el('span', 'agent-card-line agent-card-approval', () => t('Needs your answer in ChatGPT'));
           line.dataset.tone = 'warn';
+        } else if (state === 'failed' && owner?.result) {
+          line = el('span', 'agent-card-line agent-card-last', owner.result);
+          line.dataset.tone = 'bad';
         } else if (state === 'failed' && worker.lastToolActivity) {
           line = el('span', 'agent-card-line agent-card-last', () => t('Last action: {0}', [localToolTitle(worker.lastToolActivity!.title)]));
         } else if (working && currentActivity && worker.lastToolActivity && !answered) {
@@ -226,40 +267,64 @@ export function createAgentPanel(options: {
         else row.title = `${identity} · ${task}`;
         row.onclick = () => void open(worker.id);
         body.append(row);
+        if (worker.id === focused) row.focus({ preventScroll: true });
       }
     }
+    body.scrollTop = position;
     arriving = false;
   }
   async function open(id: string, refresh = false): Promise<void> {
     const worker = workers.find(row => row.id === id);
     if (!worker) return;
     const preserve = refresh && selected === id && !pane.hidden;
-    if (!refresh) show();
-    selected = id; const request = ++generation;
+    if (preserve && loading?.generation === generation) {
+      loading.dirty = true;
+      return;
+    }
+    if (!preserve) { show(); generation++; }
+    selected = id; const request = generation;
     head.hidden = false; title.textContent = worker.title; paintViews();
     const shown = view;
     if (!preserve) body.replaceChildren(el('p', 'meta', () => shown === 'activity' ? t("Loading activity…") : t("Loading conversation…")));
     const current = () => request === generation && selected === id && view === shown && !pane.hidden;
-    const openMain = el('button', 'btn', () => t("Open full chat")); openMain.setAttribute('type', 'button');
-    openMain.onclick = () => { if (current()) { hide(); options.openMain(id); } };
-    const position = body.scrollTop;
-    if (shown === 'activity' && options.loadActivity) {
-      const events = await options.loadActivity(id);
-      if (!current()) return;
-      if (!events) { body.replaceChildren(el('p', 'meta', () => t("Activity unavailable"))); return; }
-      const follow = !preserve || position + body.clientHeight >= body.scrollHeight - 40;
-      body.replaceChildren(openMain, ...renderWorkerActivity(events, describe(worker).task));
-      body.scrollTop = follow ? body.scrollHeight : position;
-      return;
+    const flight = { generation: request, dirty: false };
+    loading = flight;
+    let keep = preserve;
+    try {
+      do {
+        flight.dirty = false;
+        const activity = shown === 'activity' && options.loadActivity;
+        let detail: Awaited<ReturnType<typeof options.load>> = null;
+        try {
+          if (activity) {
+            const events = await activity(id);
+            if (events) detail = { events };
+          } else detail = await options.load(id);
+        } catch { /* The last good view remains usable if a refresh fails. */ }
+        if (!current()) return;
+        if (!detail) {
+          if (!keep) body.replaceChildren(el('p', 'meta', () => t(activity ? 'Activity unavailable' : 'Conversation unavailable')));
+          continue;
+        }
+        // Read scroll at publication: the person may have moved during the IPC read.
+        const position = body.scrollTop;
+        const follow = !keep || position + body.clientHeight >= body.scrollHeight - 40;
+        const version = ++renderedGeneration;
+        const rendered = () => current() && version === renderedGeneration;
+        const openMain = el('button', 'btn', () => t("Open full chat")); openMain.setAttribute('type', 'button');
+        openMain.onclick = () => { if (rendered()) { hide(); options.openMain(id); } };
+        const latest = workers.find(row => row.id === id) ?? worker;
+        title.textContent = latest.title;
+        body.replaceChildren(openMain, ...(activity ? renderWorkerActivity(detail.events, describe(latest).task)
+          : options.render(detail.events, id, rendered, detail.traces ?? {})));
+        body.scrollTop = follow ? body.scrollHeight : position;
+        keep = true;
+      } while (flight.dirty && current());
+    } finally {
+      if (loading === flight) loading = null;
     }
-    const detail = await options.load(id);
-    if (!current()) return;
-    if (!detail) { body.replaceChildren(el('p', 'meta', () => t("Conversation unavailable"))); return; }
-    const follow = !preserve || position + body.clientHeight >= body.scrollHeight - 40;
-    body.replaceChildren(openMain, ...options.render(detail.events, id, current, detail.traces ?? {}));
-    body.scrollTop = follow ? body.scrollHeight : position;
   }
-  back.onclick = list;
+  back.onclick = () => list();
   pane.addEventListener('keydown', event => {
     if (event.key !== 'Escape') return;
     event.preventDefault(); hide();
@@ -280,10 +345,11 @@ export function createAgentPanel(options: {
     open,
     /** Repaints the overview after a Settings change to the slot limit; an open worker stays open. */
     refreshSlots(): void { if (!pane.hidden && !selected) list(); },
-    update(id: string | null, next: SessionSummary[]): void {
+    update(id: string | null, next: SessionSummary[], pending: AgentInfo[] = []): void {
       if (parent !== id) { hide(); parent = id; }
       const previous = workers.find(worker => worker.id === selected);
       workers = next;
+      unrecorded = pending;
       highlighted = new Set([...highlighted].filter(id => workers.some(worker => worker.id === id)));
       if (options.toggle) {
         options.toggle.hidden = id === null;
@@ -291,8 +357,8 @@ export function createAgentPanel(options: {
       }
       if (pane.hidden) return;
       const latest = workers.find(worker => worker.id === selected);
-      if (!selected || !latest) list();
-      else if (latest.updatedAt !== previous?.updatedAt) void open(latest.id, true);
+      if (!selected || !latest) list(false);
+      else if (latest.updatedAt !== previous?.updatedAt || latest.events !== previous?.events || latest.workerAssignment?.task !== previous?.workerAssignment?.task) void open(latest.id, true);
     }
   };
 }

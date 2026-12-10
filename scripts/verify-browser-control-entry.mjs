@@ -10,6 +10,7 @@ import {WebSocket,WebSocketServer} from 'ws';
 import {build} from 'esbuild';
 
 const expectUnavailable=process.argv.includes('--expect-unavailable');
+const exerciseFaults=process.argv.includes('--faults');
 const extensionSource=path.resolve(process.env.COS_TEST_EXTENSION||'extension');
 const output=path.resolve('outputs/browser-control-entry'),run=path.join(output,randomUUID());
 await fs.mkdir(run,{recursive:true});
@@ -28,6 +29,7 @@ if(messageKey)for(const locale of await fs.readdir(path.join(extensionSource,'_l
 const source=await fs.readFile(path.join(extensionSource,'background.js'),'utf8');
 const protocol=Number(/const BRIDGE_PROTOCOL = (\d+)/.exec(source)[1]);
 const alarm=/const RETRY_ALARM = '([^']+)'/.exec(source)[1];
+let stallStatus=false,stalledResponse=null,stalledClosed=false,healthyStatuses=0;
 const server=http.createServer(async(req,res)=>{
   const route=req.url;requests.set(route,(requests.get(route)||0)+1);
   const chunks=[];for await(const chunk of req)chunks.push(chunk);
@@ -37,7 +39,16 @@ const server=http.createServer(async(req,res)=>{
   if(route==='/pair')return reply(200,{token});
   if(route.startsWith('/fixture')){res.writeHead(200,{'content-type':'text/html'});res.end('<title>Production entry fixture</title><h1>Existing tab from actual background worker</h1><button>Fixture action</button>');return;}
   if(req.headers.authorization!==`Bearer ${token}`)return reply(401,{error:'fixture_auth_required'});
-  if(route==='/status')return reply(200,{repairs:[],policy:{},agents:[],inputs:[]});
+  if(route==='/status'){
+    if(stallStatus){
+      stallStatus=false;stalledResponse=res;
+      res.on('close',()=>{stalledClosed=true;});
+      res.writeHead(200,{'content-type':'application/json'});res.flushHeaders();res.write('{"repairs":');
+      return;
+    }
+    healthyStatuses++;
+    return reply(200,{repairs:[],policy:{},agents:[],inputs:[]});
+  }
   if(route==='/browser-control'){
     if(body.action==='poll')return reply(200,{...broker.poll(body.browserId,body.name,body.enabled),policy:{read:true,write:true}});
     if(body.action==='claim'){const command=await broker.claim(body.browserId,body.id,body.epoch);return reply(command?200:409,{command});}
@@ -88,6 +99,20 @@ try {
     report.reproduced='Connected extension with no browser registration';
   } else {
     await until(()=>broker.browsers().length===1,'Production browser registration');report.checks.push('production import graph registered one browser incarnation');
+    if(exerciseFaults){
+      await until(()=>clients.size===1,'Authenticated wake connection');
+      const old=[...clients][0];
+      stallStatus=true;old.send('wake');
+      await until(()=>stalledResponse,'Partial status response');
+      const disconnectedAt=Date.now();
+      old.terminate();
+      await until(()=>[...clients].some(ws=>ws!==old),'Wake reconnection during stalled HTTP response',8000);
+      report.wakeRecoveryMs=Date.now()-disconnectedAt;
+      const healthyBefore=healthyStatuses;
+      await until(()=>stalledClosed,'Response body deadline aborts the stalled HTTP response',15000);
+      await until(()=>healthyStatuses>healthyBefore,'Fresh authenticated status after response body failure',15000);
+      report.checks.push('real WebSocket reconnects independently of stalled HTTP; incomplete body aborts and status recovers');
+    }
     await evaluate(sessionId,`Promise.all([0,1].map(window=>chrome.windows.create({focused:false,url:Array.from({length:5},(_,tab)=>${JSON.stringify(base+'/fixture')}+'?window='+window+'&tab='+tab)})))`);
     const listed=await until(async()=>{
       const r=await broker.execute('browser_tabs',{action:'list'},'session:entry-fixture',null,async()=>true);
@@ -109,4 +134,4 @@ try {
   }
   report.requests=Object.fromEntries(requests);await fs.writeFile(path.join(output,expectUnavailable?'before.json':'verification.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));
 } catch(error){await fs.writeFile(path.join(output,'failure.json'),JSON.stringify({...report,error:error.stack,stderr,requests:Object.fromEntries(requests)},null,2));throw error;}
-finally {broker.reset();for(const ws of clients)ws.terminate();connection?.close();chrome.kill();await new Promise(resolve=>wss.close(resolve));await new Promise(resolve=>server.close(resolve));}
+finally {broker.reset();stalledResponse?.destroy();for(const ws of clients)ws.terminate();connection?.close();chrome.kill();await new Promise(resolve=>wss.close(resolve));await new Promise(resolve=>server.close(resolve));}

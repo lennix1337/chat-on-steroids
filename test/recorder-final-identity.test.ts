@@ -112,6 +112,26 @@ it.each(['missing', 'replaced', 'matching', 'restart'])('closes the canonical re
   expect(await readEvents(sessionId, { kinds: ['turn_end'] })).toHaveLength(1);
 });
 
+it.each([false, true])('preserves the Goal obligation when an unowned native final closes the recorded turn (handoff=%s)', async handoff => {
+  const conversationId = `goal-recovered-native-${handoff}`;
+  const turnId = 'active-turn';
+  const opened = await recordChatObservations(conversationId, [
+    { kind: 'user_message', time: 10, messageId: 'question', text: handoff ? '[[CLF-HANDOFF:abcdefghijklmnop]]\nSummarize the work.' : 'Keep working until the goal is met.', authoredNow: true },
+    { kind: 'turn_start', time: 11, turnId },
+    { kind: 'assistant_message', time: 12, turnId, messageId: 'stable-final', providerMessageId: 'native-final', text: 'Still working', state: 'streaming', activeNow: true }
+  ]);
+  const final = { kind: 'assistant_message' as const, time: 20, messageId: 'stable-final', providerMessageId: 'native-final',
+    text: 'The goal has not been reached.', state: 'final' as const, final: true };
+  const recovered = await recordChatObservations(conversationId, [final]);
+  expect(recovered.activity).toMatchObject({ terminal: true, endedTurnId: turnId });
+  const candidates = handoff ? [] : [{ replyId: 'stable-final', turnId, eventSeq: expect.any(Number) }];
+  expect(recovered.goalCandidates).toEqual(candidates);
+  await flushSessions(); resetRecorderForTests(); resetSessionStoreForTests();
+  const replay = await recordChatObservations(conversationId, [final]);
+  expect(replay.goalCandidates).toEqual(recovered.goalCandidates);
+  expect(await readEvents(opened.sessionId!, { kinds: ['turn_end'] })).toHaveLength(1);
+});
+
 it.each(['missing', 'current-page-id', 'original-page-id'])('never closes newer work from an old canonical answer with %s identity', async mode => {
   const conversationId = `historical-final-${mode}`;
   const opened = await recordChatObservations(conversationId, [

@@ -1,9 +1,16 @@
 import nodePath from 'node:path';
-import { getConfig } from './config.js';
-import { noteAgentContextTokens, persistCriticalSwarmNow, stageSpawn, markStagedWorkerWorktree, swarmStateForCaller, type Caller, type SpawnInput } from './agents.js';
+import { effectiveCapabilities, getConfig } from './config.js';
+import { noteAgentContextTokens, persistCriticalSwarmNow, stageSpawn, markStagedWorkerWorktree, swarmStateForCaller,
+  stageDependentSpawn, pendingDependentSpawnInputs, failDependentSpawn, requestWorkerBootstraps,
+  beginDependentSpawnRequest,
+  type Caller, type SpawnInput, type SpawnResult } from './agents.js';
 import { logWarn } from './logger.js';
-import { setWorkspaceFor } from './workspace.js';
+import { primeWorkspace, setWorkspaceFor } from './workspace.js';
 import { findSessionByConversation } from './session/store.js';
+import { getSessionProject } from './projects.js';
+import { conversationAccessRefusal } from './session/conversation-access.js';
+import { isChatBlocked } from './session/blocked-chats.js';
+import { resolvePath } from './sandbox.js';
 import { isGitRepository } from './toolchain.js';
 import { allocWorkerWorkspace, validateWorkerWorkspaceLease, WorkerWorktreeError, type WorkerWorktreeLease, type WorkerWorkspace } from './worktrees/index.js';
 
@@ -21,10 +28,16 @@ import { allocWorkerWorkspace, validateWorkerWorkspaceLease, WorkerWorktreeError
 export async function measureSleepingWorkers(caller: Caller): Promise<void> {
   const state = swarmStateForCaller(caller);
   if (state.agents.length === 0) return;
-  for (const info of state.agents) {
-    if (info.role !== 'worker' || info.state !== 'sleeping' || !info.conversationId) continue;
-    const summary = await findSessionByConversation(info.conversationId, { requireUnique: true }).catch(() => null);
-    if (summary) noteAgentContextTokens(info.conversationId, summary.contextTokens);
+  const chats = [...new Set(state.agents.flatMap(info =>
+    info.role === 'worker' && info.state === 'sleeping' && info.conversationId ? [info.conversationId] : []))];
+  // Read independent sessions concurrently, but bound disk work when several retained
+  // families are visible. Apply the measurements in their original order.
+  for (let offset = 0; offset < chats.length; offset += 8) {
+    const batch = chats.slice(offset, offset + 8);
+    const summaries = await Promise.all(batch.map(chat => findSessionByConversation(chat, { requireUnique: true }).catch(() => null)));
+    for (const [index, summary] of summaries.entries()) {
+      if (summary) noteAgentContextTokens(batch[index]!, summary.contextTokens);
+    }
   }
   // Measurement is usually telemetry, but crossing the worker ceiling revokes durable revival
   // authority and can terminalize a parked worker. `status` also calls this helper, so there is
@@ -87,8 +100,23 @@ export async function spawnAgentWorkers(
   workspace: () => Promise<WorkerWorkspace | null>,
   canIsolate: () => boolean,
   admission?: { validate(): Promise<void>; assertCurrent(): void; workspace?: WorkerWorkspace | null }
-) {
+): Promise<SpawnResult & { isolationNotes: string[] }> {
   admission?.assertCurrent();
+  if (input.queue_dependencies) {
+    const request = beginDependentSpawnRequest(input.caller.conversationId);
+    try {
+      const source = await workspace();
+      request.assertCurrent();
+      admission?.assertCurrent();
+      if (isChatBlocked(input.caller.conversationId)) throw new Error('DEPENDENCY_CANCELLED: prime chat blocked.');
+      const queued = stageDependentSpawn({ ...input, dependentWorkspace: source });
+      await acceptAgentMutation(queued, 'The queued dependency batch could not cross its durable acceptance barrier.', undefined, {
+        validate: async () => { await admission?.validate(); },
+        assertCurrent: () => { request.assertCurrent(); admission?.assertCurrent(); }
+      });
+      return { created: [], becamePrime: false, runId: queued.runId, queued: queued.queued, isolationNotes: [] };
+    } finally { request.release(); }
+  }
   const staged = stageSpawn(input);
   // Newly staged admissions alone may own Git branches. A repeated spawn may show
   // existing workers in `created`, but must never reallocate their checkouts.
@@ -150,7 +178,7 @@ export async function spawnAgentWorkers(
     await acceptAgentMutation(staged,
       'The worker run could not cross its durable acceptance barrier. The spawn was rolled back; retry this same request.',
       undefined,
-      admittedLeases.length || admission ? {
+      admittedLeases.length || admission || input.depends_on?.length ? {
         validate: async () => {
           await admission?.validate();
           for (const lease of admittedLeases) {
@@ -158,6 +186,7 @@ export async function spawnAgentWorkers(
           }
         },
         assertCurrent: () => {
+          staged.assertDependencies();
           admission?.assertCurrent();
           if (!admittedLeases.length) return;
           const liveConfig = getConfig();
@@ -210,4 +239,61 @@ export async function spawnAgentWorkers(
   }
   const { created, becamePrime, runId, defaultNotes } = staged;
   return { created, becamePrime, runId, defaultNotes, isolationNotes };
+}
+
+let dependencyDrain: Promise<void> | null = null;
+
+/** Called by the existing bridge change/maintenance lane, including startup after restore. */
+export function drainDependentSpawns(): Promise<void> {
+  if (dependencyDrain) return dependencyDrain;
+  // Defer entry so synchronous broker notifications cannot open a recursive drain.
+  dependencyDrain = Promise.resolve().then(async () => {
+    for (const { input, ready, reason } of pendingDependentSpawnInputs()) {
+      // Feature Off is a pause of retained families, not an implicit Clear or Stop.
+      if (!getConfig().multiAgent.enabled) return;
+      const id = input.caller.conversationId;
+      const failure = reason ?? (!id || isChatBlocked(id) ? 'DEPENDENCY_CANCELLED: the prime conversation is unavailable or blocked.' : undefined);
+      if (failure) {
+        await failDependentSpawn(input, failure);
+        continue;
+      }
+      if (!ready) continue;
+      try {
+        const source = input.dependentWorkspace ?? null;
+        const validate = async () => {
+          if (!getConfig().multiAgent.enabled) throw new Error('DEPENDENCY_PAUSED: multi-agent mode is disabled.');
+          if (await conversationAccessRefusal(id)) throw new Error('DEPENDENCY_CANCELLED: prime chat access was revoked.');
+          const summary = await findSessionByConversation(id!, { requireUnique: true });
+          const current = (summary ? await getSessionProject(summary.id) : null) ?? primeWorkspace(id!);
+          // A restart can forget a learned cwd, but it cannot change the frozen task's root.
+          if (current && (!source || current.virtual !== source.virtual || current.real !== source.real))
+            throw new Error('DEPENDENCY_WORKSPACE_CHANGED: the prime workspace changed since this batch was queued.');
+          if (source) {
+            const resolved = await resolvePath(getConfig().roots, source.virtual, { remote: true });
+            if (resolved.virtual !== source.virtual || resolved.real !== source.real)
+              throw new Error('DEPENDENCY_WORKSPACE_CHANGED: the queued workspace no longer resolves to the approved folder.');
+          }
+        };
+        const assertCurrent = () => {
+          if (!getConfig().multiAgent.enabled) throw new Error('DEPENDENCY_PAUSED: multi-agent mode is disabled.');
+          if (isChatBlocked(id)) throw new Error('DEPENDENCY_CANCELLED: prime chat access was revoked.');
+        };
+        await validate();
+        const result = await spawnAgentWorkers(input, async () => source, () => {
+          const caps = effectiveCapabilities(getConfig());
+          return caps.command && caps.create && caps.edit;
+        }, { validate, assertCurrent, workspace: source });
+        requestWorkerBootstraps(result.created.map(worker => worker.id), result.runId);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        // The normal broker checks both quotas, the global chat cap, competing staged
+        // mutations and the exact predecessor again. Capacity refusals are not failures.
+        if (!getConfig().multiAgent.enabled || /^(GLOBAL_WORKER_LIMIT|CHATS_AT_ONCE|SPAWN_IN_PROGRESS|PRIME_TRANSFER_IN_PROGRESS|DEPENDENCY_NOT_READY|DEPENDENCY_PAUSED):|^That would make \d+ live workers;/.test(message)) continue;
+        logWarn(`dependent worker admission failed: ${message}`);
+        const code = /^([A-Z][A-Z_]+):/.exec(message)?.[1];
+        await failDependentSpawn(input, `${code ?? 'DEPENDENCY_ADMISSION_FAILED'}: queued worker admission could not proceed. See the app logs for details.`);
+      }
+    }
+  }).finally(() => { dependencyDrain = null; });
+  return dependencyDrain;
 }

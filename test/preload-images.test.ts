@@ -35,3 +35,13 @@ it('keeps disk paths batched while transporting pathless clipboard bytes one at 
     sessionId: 'session-id', callId: '00000000-0000-4000-8000-000000000000', changeIndex: 1
   });
 });
+it('releases the previously staged part of a mixed drop if a later clipboard read fails', async () => {
+  vi.resetModules();
+  await import('../src/preload/index.js');
+  const api = expose.mock.calls[0]![1];
+  invoke.mockClear();
+  const failing = vi.fn(async () => { throw new Error('clipboard unavailable'); });
+  expect(await api.dropFiles([{ name: 'disk.png', size: 3, path: '/disk.png' }, { name: 'clipboard.png', size: 3, arrayBuffer: failing }])).toMatchObject({ ok: false });
+  expect(invoke).toHaveBeenNthCalledWith(1, 'sessions:dropFiles', { files: ['/disk.png'] });
+  expect(invoke).toHaveBeenNthCalledWith(2, 'sessions:discardStagedAttachments', { ids: ['0'] });
+});

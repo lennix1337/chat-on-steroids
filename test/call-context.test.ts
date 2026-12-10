@@ -77,6 +77,8 @@ describe('what a chat’s calls are doing', () => {
       expect(runningToolProgress('conversation-a')).toEqual({ count: 1, since: proven.startedAt });
       expect(runningToolProgress('conversation-b')).toEqual({ count: 1, since: elsewhere.startedAt });
       expect(runningToolProgress('conversation-c')).toBeNull();
+      expect(runningToolCalls('conversation-a')).toBe(3);
+      expect(runningToolCalls('conversation-c')).toBe(2);
     } finally {
       setRequestOwner(() => null);
       release();

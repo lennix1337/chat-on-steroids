@@ -80,6 +80,12 @@
   "content_bootstrap_worker": {
     "message": "This is $1 — the instruction this app gave the worker, not something you typed"
   },
+  "content_bootstrap_worker_http_error": {
+    "message": "ChatGPT refused the worker request (HTTP $1)"
+  },
+  "content_bootstrap_worker_network_error": {
+    "message": "ChatGPT could not reach the server to start the worker"
+  },
   "content_bootstrap_wrong_conversation": {
     "message": "the page that was opened for it was showing a different conversation"
   },
@@ -1144,6 +1150,12 @@
   },
   "content_goal_error_goal_browser_send_unconfirmed": {
     "message": "The app could not confirm whether ChatGPT received the helper prompt. Check the helper chat before retrying to avoid sending it twice."
+  },
+  "content_goal_error_goal_continuation_send_failed": {
+    "message": "The continuation was not sent. Check the composer in this chat, then turn Goal or Loop off and on to retry."
+  },
+  "content_goal_error_goal_continuation_send_unconfirmed": {
+    "message": "The app could not confirm that ChatGPT received the continuation. Check this chat before turning Goal or Loop off and on to avoid sending it twice."
   },
   "content_goal_error_goal_owned_elsewhere": {
     "message": "Another browser tab is handling this continuation. Check that tab for progress."

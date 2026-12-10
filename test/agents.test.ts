@@ -111,7 +111,9 @@ const {
   swarmState,
   swarmStateForCaller,
   statusForCaller,
+  waitForPrimeReport,
   waitingForSubAgents,
+  primeHasWorkingWorkers,
   REVIEW_MAX_MS,
   REVIEW_TEXT_CHARS,
   isReviewerConversation,
@@ -172,6 +174,198 @@ beforeEach(() => {
 
 const PRIME_CHAT = 'c-prime';
 const prime: Caller = { conversationId: PRIME_CHAT };
+
+describe('exact worker assignment dependencies', () => {
+  const task = { task: 'dependent implementation' };
+
+  it('gates admission on a committed success and retains the proof through report acknowledgment and restart', async () => {
+    const first = spawn({ caller: prime, workers: [{ task: 'prepare input' }] });
+    const assignment_id = first.created[0]!.assignmentId!;
+    const dependency = { worker_id: 'worker-1', assignment_id };
+    const request = { caller: prime, workers: [task], depends_on: [dependency] };
+    const worker = startWorker('worker-1');
+    expect(() => spawn(request)).toThrow(/DEPENDENCY_NOT_READY/);
+    const unaccepted = stageFinishAgent(worker.caller, 'prepared', { assignment_id, outcome: 'success' });
+    expect(() => spawn(request)).toThrow(/DEPENDENCY_NOT_READY/);
+    unaccepted.rollback();
+    expect(() => spawn(request)).toThrow(/DEPENDENCY_NOT_READY/);
+    const completed = stageFinishAgent(worker.caller, 'prepared', { assignment_id, outcome: 'success' });
+    expect(await persistCriticalSwarmNow()).toBe(true);
+    completed.commit();
+    expect(completed.report?.text).toContain(assignment_id);
+    expect(stageFinishAgent(worker.caller, 'retry', { assignment_id, outcome: 'success' }).repeat).toBe(true);
+    offerMessages(PRIME_ID);
+    acknowledgeOffers(PRIME_ID);
+    const saved = structuredClone(snapshotSwarm());
+    resetAgentsForTests();
+    onSwarmPersistNow(async () => undefined);
+    restoreSwarm(saved);
+    expect(statusForCaller(prime).state.agents.find(info => info.id === 'worker-1')?.completion).toEqual({ assignment_id, outcome: 'success' });
+    const { spawnAgentWorkers } = await import('../src/main/agent-admission.js');
+    const admitted = await spawnAgentWorkers(request, async () => null, () => false);
+    expect(admitted.created[0]).toMatchObject({ id: 'worker-2', dependencies: [dependency] });
+    expect(pendingWorkerSpawns().map(info => info.id)).toEqual(['worker-2']);
+  });
+
+  it.each(['failed', 'cancelled'] as const)('refuses a predecessor that reported %s', async (outcome) => {
+    const first = spawn({ caller: prime, workers: [{ task: 'prepare' }] });
+    const assignment_id = first.created[0]!.assignmentId!;
+    const worker = startWorker('worker-1');
+    const completed = stageFinishAgent(worker.caller, 'did not complete', { assignment_id, outcome });
+    expect(await persistCriticalSwarmNow()).toBe(true);
+    completed.commit();
+    expect(() => spawn({ caller: prime, workers: [task], depends_on: [{ worker_id: 'worker-1', assignment_id }] })).toThrow(/DEPENDENCY_UNSUCCESSFUL/);
+    expect(pendingWorkerSpawns()).toEqual([]);
+  });
+
+  it('rechecks exact predecessor authority after the durable admission write and compensates a revoked spawn', async () => {
+    const first = spawn({ caller: prime, workers: [{ task: 'prepare' }] });
+    const assignment_id = first.created[0]!.assignmentId!;
+    const worker = startWorker('worker-1');
+    const completed = stageFinishAgent(worker.caller, 'prepared', { assignment_id, outcome: 'success' });
+    expect(await persistCriticalSwarmNow()).toBe(true);
+    completed.commit();
+    let invalidated = false;
+    let saved: ReturnType<typeof snapshotSwarm> = null;
+    onSwarmPersistNow(async snapshot => {
+      saved = structuredClone(snapshot);
+      if (!invalidated && snapshot?.agents.some(row => row.info.id === 'worker-2')) {
+        invalidated = true;
+        expect(noteAgentAlive('c-worker-1', 'call')?.revived).toBe(true);
+      }
+    });
+    const { spawnAgentWorkers } = await import('../src/main/agent-admission.js');
+    await expect(spawnAgentWorkers({ caller: prime, workers: [task], depends_on: [{ worker_id: 'worker-1', assignment_id }] }, async () => null, () => false)).rejects.toThrow(/DEPENDENCY_ASSIGNMENT_UNAVAILABLE/);
+    expect(invalidated).toBe(true);
+    expect(pendingWorkerSpawns()).toEqual([]);
+    expect(saved).toMatchObject({ agents: [expect.objectContaining({ info: expect.objectContaining({ id: PRIME_ID }) }), expect.objectContaining({ info: expect.objectContaining({ id: 'worker-1', state: 'active' }) })] });
+  });
+
+  it('rejects other families, stale assignments after reuse, and legacy reports', async () => {
+    const first = spawn({ caller: prime, workers: [{ task: 'prepare' }] });
+    const assignment_id = first.created[0]!.assignmentId!;
+    const worker = startWorker('worker-1');
+    const dependency = { worker_id: 'worker-1', assignment_id };
+    const request = { caller: prime, workers: [task], depends_on: [dependency] };
+    const other = { conversationId: 'other-prime-dependency' };
+    spawn({ caller: other, workers: [{ task: 'other work' }] });
+    expect(() => spawn({ ...request, caller: other })).toThrow(/DEPENDENCY_ASSIGNMENT_UNAVAILABLE/);
+    expect(() => stageFinishAgent(worker.caller, 'wrong', { assignment_id: 'wrong', outcome: 'success' })).toThrow(/ASSIGNMENT_MISMATCH/);
+    finishAgent(worker.caller, 'legacy report');
+    expect(() => spawn(request)).toThrow(/DEPENDENCY_NOT_READY/);
+    sendMessage(prime, 'worker-1', 'next assignment');
+    expect(statusForCaller(prime).state.agents.find(info => info.id === 'worker-1')?.assignmentId).not.toBe(assignment_id);
+    expect(() => spawn(request)).toThrow(/DEPENDENCY_ASSIGNMENT_UNAVAILABLE/);
+    expect(() => stageFinishAgent(worker.caller, 'old retry', { assignment_id, outcome: 'success' })).toThrow(/ASSIGNMENT_MISMATCH/);
+  });
+});
+
+describe('structured worker reports', () => {
+  it('keeps staged reports private, retrieves the committed report after ACK and restart, and scopes history to its assignment', async () => {
+    const { workerReportForCaller } = await import('../src/main/agents.js');
+    const created = spawn({ caller: prime, workers: [{ task: 'first' }, { task: 'second' }] });
+    const assignment_id = created.created[0]!.assignmentId!;
+    const worker = startWorker('worker-1');
+    const other = startWorker('worker-2');
+    const ref = { worker_id: 'worker-1', assignment_id };
+    const completion = { assignment_id, outcome: 'success' as const, details: { changes: ['one file'], validation: ['tests pass'], blockers: ['none'], next_steps: ['review'] } };
+    const refused = stageFinishAgent(worker.caller, 'first done', completion);
+    expect(workerReportForCaller(prime, ref)).toBeNull();
+    refused.rollback();
+    expect(workerReportForCaller(prime, ref)).toBeNull();
+    const staged = stageFinishAgent(worker.caller, 'first done', completion);
+    let durable: ReturnType<typeof snapshotSwarm> = null;
+    onSwarmPersistNow(async snapshot => { durable = structuredClone(snapshot); });
+    expect(await persistCriticalSwarmNow()).toBe(true);
+    expect(workerReportForCaller(prime, ref)).toBeNull();
+    staged.commit();
+    expect(workerReportForCaller(prime, ref)).toMatchObject({ ...completion, worker_id: 'worker-1', result: 'first done', current: true });
+    expect(workerReportForCaller(worker.caller, ref)?.current).toBe(true);
+    expect(workerReportForCaller(other.caller, ref)).toBeNull();
+    expect(workerReportForCaller({ conversationId: 'unrelated-report-reader' }, ref)).toBeNull();
+    expect(statusForCaller(prime).state.agents.find(info => info.id === 'worker-1')?.completion).toEqual({ assignment_id, outcome: 'success' });
+    resetAgentsForTests();
+    onSwarmPersistNow(async () => undefined);
+    restoreSwarm(durable);
+    expect(workerReportForCaller(prime, ref)?.details).toEqual(completion.details);
+    offerMessages(PRIME_ID);
+    acknowledgeOffers(PRIME_ID);
+    sendMessage(prime, 'worker-1', 'new assignment');
+    expect(workerReportForCaller(prime, ref)).toMatchObject({ current: false, details: completion.details });
+    const saved = snapshotSwarm();
+    resetAgentsForTests();
+    restoreSwarm(saved);
+    expect(workerReportForCaller(prime, ref)).toMatchObject({ current: false, result: 'first done' });
+  });
+
+  it('refuses oversized report details and bounds retained assignment reports', async () => {
+    const { workerReportForCaller } = await import('../src/main/agents.js');
+    spawn({ caller: prime, workers: [{ task: 'first' }] });
+    const worker = startWorker('worker-1');
+    const ids: string[] = [];
+    for (let i = 0; i < 5; i++) {
+      const assignment_id = statusForCaller(prime).state.agents.find(info => info.id === 'worker-1')!.assignmentId!;
+      ids.push(assignment_id);
+      expect(() => stageFinishAgent(worker.caller, 'report', { assignment_id, outcome: 'success', details: { changes: ['x'.repeat(501)] } })).toThrow(/REPORT_DETAILS_INVALID/);
+      const staged = stageFinishAgent(worker.caller, `report ${i}`, { assignment_id, outcome: 'success', details: { validation: ['tested'] } });
+      expect(await persistCriticalSwarmNow()).toBe(true);
+      staged.commit();
+      if (i < 4) {
+        sendMessage(prime, 'worker-1', 'next');
+        expect(noteAgentAlive('c-worker-1', 'call')?.revived).toBe(true);
+      }
+    }
+    expect(workerReportForCaller(prime, { worker_id: 'worker-1', assignment_id: ids[0]! })).toBeNull();
+    expect(workerReportForCaller(prime, { worker_id: 'worker-1', assignment_id: ids[1]! })?.current).toBe(false);
+    expect(workerReportForCaller(prime, { worker_id: 'worker-1', assignment_id: ids[4]! })?.current).toBe(true);
+  });
+});
+
+describe('worker reports during prime transfer', () => {
+  it('accepts only bound worker-to-prime messages across freeze and commit and restores the new owner inbox', async () => {
+    const { beginPrimeTransfer, freezePrimeTransfer, commitPrimeTransfer, offerMessagesForCaller } = await import('../src/main/agents.js');
+    startSwarm(2);
+    const worker = startWorker('worker-1');
+    startWorker('worker-2');
+    const before = stageMessages(worker.caller, [{ to: PRIME_ID, text: 'before freeze' }]);
+    expect(beginPrimeTransfer(PRIME_CHAT)).toBe(true);
+    expect(freezePrimeTransfer(PRIME_CHAT)).toBe('frozen');
+    expect(() => stageMessages(prime, [{ to: 'worker-1', text: 'prime send' }])).toThrow(/OWNER_TRANSITION_IN_PROGRESS/);
+    expect(() => stageMessages(worker.caller, [{ to: 'worker-2', text: 'peer send' }])).toThrow(/OWNER_TRANSITION_IN_PROGRESS/);
+    const during = stageMessages(worker.caller, [{ to: PRIME_ID, text: 'during freeze' }]);
+    expect(offerMessagesForCaller(prime)?.messages).toEqual([]);
+    let durable: ReturnType<typeof snapshotSwarm> = null;
+    onSwarmPersistNow(async snapshot => { durable = structuredClone(snapshot); });
+    expect(await persistCriticalSwarmNow()).toBe(true);
+    expect(commitPrimeTransfer(PRIME_CHAT, 'resumed-prime-inbox')).toBe(true);
+    before.commit(); during.commit();
+    const resumed = { conversationId: 'resumed-prime-inbox' };
+    expect(offerMessagesForCaller(prime)?.messages ?? []).toEqual([]);
+    expect(offerMessagesForCaller(resumed)?.messages.map(message => message.text)).toEqual(['before freeze', 'during freeze']);
+    expect(await persistCriticalSwarmNow()).toBe(true);
+    resetAgentsForTests();
+    restoreSwarm(durable);
+    expect(offerMessagesForCaller(resumed)?.messages.map(message => message.text)).toEqual(['before freeze', 'during freeze']);
+  });
+
+  it('keeps accepted reports with the original prime after cancellation and drops rejected staged messages', async () => {
+    const { beginPrimeTransfer, freezePrimeTransfer, cancelPrimeTransfer, offerMessagesForCaller } = await import('../src/main/agents.js');
+    startSwarm(1);
+    const worker = startWorker('worker-1');
+    expect(beginPrimeTransfer(PRIME_CHAT)).toBe(true);
+    expect(freezePrimeTransfer(PRIME_CHAT)).toBe('frozen');
+    const rejected = stageMessages(worker.caller, [{ to: PRIME_ID, text: 'reject' }]);
+    rejected.rollback();
+    const accepted = stageMessages(worker.caller, [{ to: PRIME_ID, text: 'accepted' }]);
+    expect(await persistCriticalSwarmNow()).toBe(true);
+    cancelPrimeTransfer(PRIME_CHAT);
+    accepted.commit();
+    expect(offerMessagesForCaller(prime)?.messages.map(message => message.text)).toEqual(['accepted']);
+    const saved = snapshotSwarm();
+    resetAgentsForTests(); restoreSwarm(saved);
+    expect(offerMessagesForCaller(prime)?.messages.map(message => message.text)).toEqual(['accepted']);
+  });
+});
 
 it('returns an empty exact-caller status without creating a family or exposing another prime', () => {
   const empty = { self: null, runId: null, state: { running: false, retainedHistory: false, agents: [] } };
@@ -1682,6 +1876,26 @@ describe('a worker that is sleeping', () => {
     expect(offerMessages('worker-1').map((message) => message.text)).toEqual(['second piece']);
   });
 
+  it('does not let delayed previous-answer output consume a new worker wake before or after delivery', () => {
+    startSwarm(1);
+    const worker = startWorker('worker-1');
+    finishAgent(worker.caller, 'first piece done');
+    const sleptAt = swarmState().agents.find((agent) => agent.id === 'worker-1')!.sleptAt!;
+    stageMessages(prime, [{ to: 'worker-1', text: 'second piece' }]).commit();
+    const revival = pendingWorkerRevivals()[0]!;
+
+    expect(noteAgentAlive('c-worker-1', 'output', sleptAt + 1)?.revived).toBe(false);
+    expect(pendingWorkerRevivals()[0]?.messageIds).toEqual(revival.messageIds);
+    expect(claimWorkerRevival('worker-1', 'c-worker-1')).toBe(true);
+    expect(noteAgentAlive('c-worker-1', 'output', sleptAt + 2)?.revived).toBe(false);
+    expect(noteWorkerRevived('worker-1', 'c-worker-1', revival.messageIds)).toBe(true);
+    expect(noteAgentAlive('c-worker-1', 'output', sleptAt + 3)?.revived).toBe(false);
+    expect(swarmState().agents.find((agent) => agent.id === 'worker-1')?.state).toBe('waking');
+
+    expect(noteAgentAlive('c-worker-1', 'turn', sleptAt + 4)?.revived).toBe(true);
+    expect(swarmState().agents.find((agent) => agent.id === 'worker-1')?.state).toBe('active');
+  });
+
   it('lets fresh output revive a silence-based sleep without reviving an explicit finish', () => {
     startSwarm(1);
     const worker = startWorker('worker-1');
@@ -1974,7 +2188,7 @@ describe('a worker that is sleeping', () => {
     expect(releaseQuiescentRun()).toBe(true);
 
     const saved = snapshotSwarm()!;
-    expect(saved.version).toBe(7);
+    expect(saved.version).toBe(8);
     expect(saved.runId).toBeNull();
     expect(saved.dormantRuns).toHaveLength(2);
 
@@ -3647,9 +3861,9 @@ describe('through the MCP endpoint', () => {
     await endpoint.stop();
   });
 
-  // One flat tool with five actions. The names it replaced are gone outright, not aliased,
+  // One flat tool with six actions. The names it replaced are gone outright, not aliased,
   // so a chat still holding the old instructions gets an honest unknown-tool error.
-  it('publishes one agents tool with exactly four actions', async () => {
+  it('publishes one agents tool including assignment reports and explicit prime waits', async () => {
     const reply = await post({ jsonrpc: '2.0', id: nextId++, method: 'tools/list', params: {} });
     const names = (reply.result.tools as Array<{ name: string }>).map((tool) => tool.name);
     expect(names).toContain('agents');
@@ -3668,7 +3882,7 @@ describe('through the MCP endpoint', () => {
     const schema = (reply.result.tools as Array<{ name: string; inputSchema: any }>).find(
       (tool) => tool.name === 'agents'
     )!.inputSchema;
-    expect(schema.properties.action.enum.slice().sort()).toEqual(['finish', 'message', 'spawn', 'status']);
+    expect(schema.properties.action.enum.slice().sort()).toEqual(['finish', 'message', 'park', 'report', 'spawn', 'status']);
     expect(schema.properties.target_run_id).toBeDefined();
     // Revive is gone from the wire as well as from the broker: no field survives for it.
     expect(Object.keys(schema.properties)).not.toContain('agent');
@@ -4426,6 +4640,42 @@ describe('through the MCP endpoint', () => {
     expect(bDelivered).toHaveLength(0);
   });
 
+  it('delivers worker reports without reading sleeping siblings, but reads sleepers concurrently for status', async () => {
+    startSwarm(3);
+    const active = startWorker('worker-1', 'report-active');
+    const sleeperA = startWorker('worker-2', 'report-sleeper-a');
+    const sleeperB = startWorker('worker-3', 'report-sleeper-b');
+    finishAgent(sleeperA.caller, 'A done');
+    finishAgent(sleeperB.caller, 'B done');
+    const store = await import('../src/main/session/store.js');
+    const original = store.findSessionByConversation;
+    const reads: string[] = [];
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const lookup = vi.spyOn(store, 'findSessionByConversation').mockImplementation(async (chat, options) => {
+      if (chat === 'report-sleeper-a' || chat === 'report-sleeper-b') {
+        reads.push(chat);
+        await held;
+        return null;
+      }
+      return original(chat, options);
+    });
+    let status: Promise<string> | undefined;
+    try {
+      const result = await asChat(active.caller.conversationId!, 'message', { to: 'prime', text: 'Progress from active worker' });
+      expect(result).toMatch(/queued/i);
+      expect(reads).toEqual([]);
+      status = asChat(PRIME_CHAT, 'status');
+      await vi.waitFor(() => expect(reads).toEqual(['report-sleeper-a', 'report-sleeper-b']));
+      release();
+      expect(await status).toContain('worker-2');
+    } finally {
+      release();
+      await status?.catch(() => undefined);
+      lookup.mockRestore();
+    }
+  });
+
   it('makes a pending context-ceiling authority change durable before status publishes it', async () => {
     startSwarm(1);
     const worker = startWorker('worker-1');
@@ -4604,6 +4854,24 @@ describe('through the MCP endpoint', () => {
     expect(finished).toMatch(/reported and is now asleep/i);
     expect(swarmRunning()).toBe(false);
     expect(swarmStateForCaller(prime).agents.find((agent) => agent.id === 'worker-1')?.state).toBe('sleeping');
+  });
+
+  it('delivers the completed report on an outstanding prime MCP wait', async () => {
+    startSwarm(1);
+    expect(bindConversation('worker-1', 'c-worker-1')).toBe(true);
+    let returned = false;
+    const pending = asChat(PRIME_CHAT, 'status', { wait_for_report_ms: 20000 }).then(text => {
+      returned = true;
+      return text;
+    });
+    await waitForRunningToolCall();
+    expect(returned).toBe(false);
+    const finished = await asChat('c-worker-1', 'finish', { result: 'worker audit completed while prime waits' });
+    expect(finished).toMatch(/reported and is now asleep/i);
+    const reply = await pending;
+    expect(reply).toContain('worker audit completed while prime waits');
+    expect(reply).toContain('sleeping (reusable');
+    expect(reply).toContain('A new inbox message is ready');
   });
 
   it('does not tell the prime a worker missed a message that the finish call itself confirms', async () => {
@@ -5119,6 +5387,41 @@ describe('waiting for a chat own sub-agents', () => {
 
   afterEach(async () => { await setEnabled(true); });
 
+  it('wakes only for a published report belonging to the waiting prime', async () => {
+    startSwarm(1);
+    const worker = startWorker('worker-1');
+    const other = { conversationId: 'wait-unrelated-prime' };
+    const otherRun = spawn({ caller: other, workers: [{ task: 'other' }] });
+    expect(bindConversation('worker-1', 'wait-unrelated-worker', otherRun.runId)).toBe(true);
+    let settled = false;
+    const pending = waitForPrimeReport(prime, Date.now(), 20000).then(reason => {
+      settled = true;
+      return reason;
+    });
+    finishAgent({ conversationId: 'wait-unrelated-worker' }, 'unrelated completion');
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    const staged = stageFinishAgent(worker.caller, 'own report');
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    staged.commit();
+    expect(await pending).toBe('message');
+    expect(offerMessagesForConversation(PRIME_CHAT)?.messages.map(m => m.text).join('')).toContain('own report');
+  });
+
+  it('does not spin on an already offered report and returns at the bounded deadline', async () => {
+    startSwarm(2);
+    const worker = startWorker('worker-1');
+    startWorker('worker-2');
+    finishAgent(worker.caller, 'earlier report');
+    const offered = offerMessagesForConversation(PRIME_CHAT)!.messages;
+    expect(offered).toHaveLength(1);
+    const startedAt = offered[0]!.offeredAt! + 1;
+    expect(await waitForPrimeReport(prime, startedAt, 10)).toBe('timeout');
+    expect(await waitForPrimeReport(worker.caller, startedAt, 10)).toBe('not-prime');
+    expect(await waitForPrimeReport({ conversationId: 'unknown-prime' }, startedAt, 10)).toBe('not-prime');
+  });
+
   it('holds only while a worker of this chat is occupying a slot, and releases on its report', async () => {
     await setWaitForSubAgents(true);
     expect(waitingForSubAgents(PRIME_CHAT)).toBe(false);
@@ -5127,8 +5430,12 @@ describe('waiting for a chat own sub-agents', () => {
     expect(waitingForSubAgents(PRIME_CHAT)).toBe(true);
     const worker = startWorker('worker-1');
     expect(waitingForSubAgents(PRIME_CHAT)).toBe(true);
+    expect(primeHasWorkingWorkers(PRIME_CHAT)).toBe(true);
+    expect(waitingForSubAgents(worker.caller.conversationId)).toBe(false);
+    expect(primeHasWorkingWorkers(worker.caller.conversationId)).toBe(false);
     finishAgent(worker.caller, 'the piece I was given is done');
     expect(waitingForSubAgents(PRIME_CHAT)).toBe(false);
+    expect(primeHasWorkingWorkers(PRIME_CHAT)).toBe(false);
     // A sleeping worker is revivable, which is not the same as working.
     expect(freeWorkerSlots()).toBe(3);
   });
@@ -5137,6 +5444,7 @@ describe('waiting for a chat own sub-agents', () => {
     await setWaitForSubAgents(false);
     startSwarm(1);
     expect(waitingForSubAgents(PRIME_CHAT)).toBe(false);
+    expect(primeHasWorkingWorkers(PRIME_CHAT)).toBe(true);
     await setWaitForSubAgents(true);
     expect(waitingForSubAgents(PRIME_CHAT)).toBe(true);
   });

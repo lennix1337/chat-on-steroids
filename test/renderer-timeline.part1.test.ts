@@ -1900,6 +1900,70 @@ it('restores the image draft after rejected injection and removes native-only de
   expect(retained.mock.calls).toEqual([[[image.id, txt.id]], [[image.id]]]);
 });
 
+it('keeps a refused send and its attachment separate from a newer draft until Retry', async () => {
+  const { w, live } = await boot([]);
+  const api = (w as any).api;
+  const first = { id: '11111111-2222-4333-8444-555555555555', name: 'first.txt', mimeType: 'text/plain', size: 42 };
+  const second = { ...first, id: '22222222-2222-4333-8444-555555555555', name: 'second.txt' };
+  const retained = vi.fn(async (_ids: string[]) => ({ ok: true }));
+  api.retainDraftAttachments = retained;
+  let refuse!: (value: unknown) => void;
+  const send = api.sendInput;
+  api.sendInput = vi.fn(() => new Promise(resolve => { refuse = resolve; }));
+  const input = w.document.getElementById('chatInput') as HTMLTextAreaElement;
+  const form = w.document.getElementById('composer')!;
+  const attach = w.document.getElementById('attachImages')!;
+  api.chooseFiles = async () => ({ ok: true, data: [first] });
+  attach.click(); await settle();
+  input.value = 'First message'; input.dispatchEvent(new w.Event('input'));
+  form.dispatchEvent(new w.Event('submit', { bubbles: true, cancelable: true }));
+  await waitFor(() => expect(api.sendInput).toHaveBeenCalledTimes(1));
+  input.value = 'Independent draft'; input.dispatchEvent(new w.Event('input'));
+  api.chooseFiles = async () => ({ ok: true, data: [second] });
+  attach.click(); await settle();
+  refuse({ ok: false, error: 'Queue full' }); await settle();
+  expect(input.value).toBe('Independent draft');
+  expect(w.document.querySelector('#composerImages [aria-label="Remove first.txt"]')).toBeNull();
+  expect(w.document.querySelector('#composerImages [aria-label="Remove second.txt"]')).not.toBeNull();
+  expect(retained).toHaveBeenLastCalledWith([first.id, second.id]);
+  const notice = w.document.querySelector('.pending-message')!;
+  expect(notice.textContent).toContain('First message');
+  expect(notice.textContent).toContain('Queue full');
+  notice.querySelector<HTMLButtonElement>('.delivery-retry')!.click();
+  expect(input.value).toBe('Independent draft');
+  api.sendInput = send;
+  form.dispatchEvent(new w.Event('submit', { bubbles: true, cancelable: true })); await settle();
+  expect(live.sent.at(-1)).toMatchObject({ text: 'Independent draft', attachments: [second] });
+  w.document.querySelector<HTMLButtonElement>('.delivery-retry')!.click(); await settle();
+  expect(input.value).toBe('First message');
+  expect(w.document.querySelector('#composerImages [aria-label="Remove first.txt"]')).not.toBeNull();
+  expect(w.document.querySelector('#composerImages [aria-label="Remove second.txt"]')).toBeNull();
+  expect(w.document.querySelector('.delivery-retry')).toBeNull();
+});
+
+it('transfers a durable failed attachment notice only after restoring its draft references', async () => {
+  const { w, live, append } = await boot([]);
+  const api = (w as any).api;
+  const file = { id: '11111111-2222-4333-8444-555555555555', name: 'retry.png', mimeType: 'image/png', size: 42 };
+  api.chooseFiles = async () => ({ ok: true, data: [file] });
+  const retain = vi.fn(async (_ids: string[], retryId?: string) => {
+    if (retryId) live.inputs[0] = { ...live.inputs[0]!, retryRestored: true };
+    return { ok: true };
+  });
+  api.retainDraftAttachments = retain;
+  w.document.getElementById('attachImages')!.click(); await settle();
+  w.document.getElementById('composer')!.dispatchEvent(new w.Event('submit', { bubbles: true, cancelable: true }));
+  await settle();
+  const id = live.inputs[0]!.id;
+  live.inputs[0] = { ...live.inputs[0]!, state: 'failed', error: 'Upload failed' };
+  await append([]);
+  w.document.querySelector<HTMLButtonElement>('.delivery-retry')!.click();
+  await settle();
+  expect(retain).toHaveBeenLastCalledWith([file.id], id);
+  expect(w.document.querySelector('#composerImages [aria-label="Remove retry.png"]')).not.toBeNull();
+  expect(w.document.querySelector('.delivery-retry')).toBeNull();
+});
+
 it.each([7, 10, 11])('uses the same visible delivery choice and payload for %s attached images', async count => {
   const { w, live } = await boot([]);
   const files = Array.from({ length: count }, (_, index) => ({
@@ -1914,7 +1978,8 @@ it.each([7, 10, 11])('uses the same visible delivery choice and payload for %s a
   await settle();
   expect(live.sent).toHaveLength(1);
   expect(live.sent[0]?.attachments).toEqual(files);
-  expect(live.sent[0]?.delivery).toBe(count > 10 ? undefined : 'tool');
+  expect(live.sent[0]?.delivery).toBeUndefined();
+  expect(live.sent[0]?.attachmentDelivery).toBe(count > 10 ? undefined : 'tool');
 });
 
 // 2026-10-31: a chat whose next step was not picked up offers one click to go on, in words.

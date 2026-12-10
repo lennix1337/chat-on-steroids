@@ -30,7 +30,7 @@ const { defaultConfig, getConfig, initConfigPath, saveConfig } = await import('.
 const { initSecretsPath, setSecret } = await import('../src/main/secrets.js');
 const { initDurableStore } = await import('../src/main/durable.js');
 const { takeAutomaticReply } = await import('../src/main/session/automatic-replies.js');
-const { appendEvent, createSession, observeSessionModel, initSessionStore, resetSessionStoreForTests, readRecentEvents } = await import(
+const { appendEvent, createSession, getSession, observeSessionModel, initSessionStore, resetSessionStoreForTests, readRecentEvents } = await import(
   '../src/main/session/store.js'
 );
 const goal = await import('../src/main/goal.js');
@@ -2605,7 +2605,7 @@ describe('a chat driven towards a specific goal', () => {
     }
   });
 
-  it('discharges the reply obligation only once the page acknowledges a real decision', async () => {
+  it.each([undefined, 'goal_continuation_send_failed', 'goal_continuation_send_unconfirmed'] as const)('discharges the reply obligation only once the page acknowledges a real decision (%s)', async failure => {
     const session = await createSession({ title: 'goal', conversationId: 'c-owed-until-typed' });
     await appendEvent(session.id, {
       time: 1_000,
@@ -2616,9 +2616,9 @@ describe('a chat driven towards a specific goal', () => {
     await goal.acceptGoalReplyNow({
       conversationId: 'c-owed-until-typed',
       sessionId: session.id,
-      replyId: 'assistant-owed-until-typed',
+      replyId: failure ? 'turn:g-owed-typed' : 'assistant-owed-until-typed',
       turnId: 'g-owed-typed',
-      eventSeq: 11,
+      eventSeq: failure ? 0 : 11,
       blocked: false
     });
     globalThis.fetch = (async () => stream([delta('one last correction'), 'data: [DONE]\n'])) as never;
@@ -2628,9 +2628,107 @@ describe('a chat driven towards a specific goal', () => {
     expect(ready.stage).toBe('ready');
     // Still owed while the page holds the message but has not written it.
     expect(goal.goalPendingReplyFor('c-owed-until-typed')).toMatchObject({ turnId: 'g-owed-typed' });
+    expect(await goal.authorizeGoalSendNow('c-owed-until-typed', ready.token, '', () => true)).toBe(true);
+    expect(await goal.authorizeGoalSendNow('c-owed-until-typed', ready.token, '', () => true)).toBe(false);
+    expect(goal.goalViewFor('c-owed-until-typed')).toMatchObject({ reply: '', error: 'goal_continuation_send_unconfirmed' });
 
-    expect(goal.ackGoalDraft('c-owed-until-typed', ready.token)).toBe(true);
-    expect(goal.goalPendingReplyFor('c-owed-until-typed')).toBeNull();
+    expect(await goal.ackGoalDraftNow('c-owed-until-typed', ready.token, undefined, failure)).toBe(true);
+    if (failure) {
+      await goal.acceptGoalReplyNow({ conversationId: 'c-owed-until-typed', sessionId: session.id,
+        turnId: 'g-owed-typed', replyId: 'assistant-owed-until-typed', eventSeq: 11, blocked: false });
+      expect(goal.goalPendingReplyFor('c-owed-until-typed')).toMatchObject({ turnId: 'g-owed-typed' });
+      expect(goal.goalViewFor('c-owed-until-typed')).toMatchObject({ stage: 'failed', error: failure, retryable: false });
+      expect(goal.goalDraftNeedsIntervention('c-owed-until-typed')).toBe(true);
+      const saved = goal.snapshotGoalReplies();
+      goal.resetGoalStateForTests();
+      goal.restoreGoalReplies(saved);
+      expect(goal.goalViewFor('c-owed-until-typed')).toMatchObject({ stage: 'failed', error: failure, retryable: false });
+      expect(goal.goalDraftNeedsIntervention('c-owed-until-typed')).toBe(true);
+      expect(goal.goalDeliveryFailureFor('c-owed-until-typed', 'g-owed-typed')).toBe(failure);
+      await goal.setGoalReplyActiveNow('c-owed-until-typed', true);
+      expect(goal.goalDeliveryFailureFor('c-owed-until-typed')).toBeUndefined();
+    } else expect(goal.goalPendingReplyFor('c-owed-until-typed')).toBeNull();
+  });
+
+  it('keeps only the exact receipt identity across a Goal send reservation and restart', async () => {
+    const conversationId = 'c-goal-reserved-receipt';
+    const session = await createSession({ title: 'goal', conversationId });
+    await appendEvent(session.id, { time: 1000, source: 'extension', kind: 'user_message',
+      message: { text: 'keep going', chars: 10, truncated: false } });
+    await goal.acceptGoalReplyNow({ conversationId, sessionId: session.id, replyId: 'turn:g-reserved-receipt',
+      turnId: 'g-reserved-receipt', eventSeq: 0, blocked: false });
+    globalThis.fetch = (async () => stream([delta('one last correction'), 'data: [DONE]\n'])) as never;
+    goal.startGoalDraft({ sessionId: session.id, conversationId, turnId: 'g-reserved-receipt', clientId: 'page' });
+    const ready = await settled(conversationId);
+    // The provisional assistant identity can be upgraded while the permit is being checked.
+    expect(await goal.authorizeGoalSendNow(conversationId, ready.token, 'page', () => true, async () => {
+      await goal.acceptGoalReplyNow({ conversationId, sessionId: session.id, replyId: 'canonical-final',
+        turnId: 'g-reserved-receipt', eventSeq: 11, blocked: false });
+      return true;
+    })).toBe(true);
+    const checkReceiptView = () => {
+      expect(goal.goalViewFor(conversationId, 'page')).toMatchObject({ token: ready.token, stage: 'failed', reply: '' });
+      expect(goal.goalViewFor(conversationId, 'other-page')).toMatchObject({ token: '', stage: 'failed', reply: '' });
+      expect(goal.goalViewFor(conversationId)).toMatchObject({ token: '', stage: 'failed', reply: '' });
+    };
+    checkReceiptView();
+    const saved = goal.snapshotGoalReplies();
+    goal.resetGoalStateForTests();
+    goal.restoreGoalReplies(saved);
+    checkReceiptView();
+    expect(await goal.authorizeGoalSendNow(conversationId, ready.token, 'page', () => true)).toBe(false);
+    expect(await goal.ackGoalDraftNow(conversationId, ready.token, 'other-page')).toBe(false);
+    expect(await goal.ackGoalDraftNow(conversationId, 'wrong-token', 'page')).toBe(false);
+    expect(goal.goalPendingReplyFor(conversationId)).not.toBeNull();
+    expect(await goal.ackGoalDraftNow(conversationId, ready.token, 'page')).toBe(true);
+    expect(await goal.ackGoalDraftNow(conversationId, ready.token, 'page')).toBe(true);
+    expect(goal.goalPendingReplyFor(conversationId)).toBeNull();
+  });
+
+  it.each(['local', 'queue', 'error'] as const)('withdraws a Goal permit that never reached the browser (%s)', async scenario => {
+    const conversationId = 'c-goal-reservation-refused';
+    const session = await createSession({ title: 'goal', conversationId });
+    await appendEvent(session.id, { time: 1000, source: 'extension', kind: 'user_message',
+      message: { text: 'keep going', chars: 10, truncated: false } });
+    await goal.acceptGoalReplyNow({ conversationId, sessionId: session.id, replyId: 'canonical-final',
+      turnId: 'g-refused', eventSeq: 11, blocked: false });
+    globalThis.fetch = (async () => stream([delta('one last correction'), 'data: [DONE]\n'])) as never;
+    goal.startGoalDraft({ sessionId: session.id, conversationId, turnId: 'g-refused', clientId: 'page' });
+    const ready = await settled(conversationId);
+    let checks = 0;
+    const attempt = goal.authorizeGoalSendNow(conversationId, ready.token, 'page',
+      () => scenario !== 'local' || ++checks === 1, async () => {
+        if (scenario === 'error') throw new Error('queue unavailable');
+        return scenario !== 'queue';
+      });
+    if (scenario === 'error') await expect(attempt).rejects.toThrow('queue unavailable');
+    else expect(await attempt).toBe(false);
+    expect(goal.goalDeliveryFailureFor(conversationId)).toBeUndefined();
+    expect(goal.goalViewFor(conversationId, 'page')).toMatchObject({ stage: 'ready', token: ready.token });
+    expect(goal.snapshotGoalReplies().replies.find(row => row.conversationId === conversationId)).not.toHaveProperty('sendReservation');
+    expect(await goal.authorizeGoalSendNow(conversationId, ready.token, 'page', () => true)).toBe(true);
+  });
+
+  it.each(['repair', 'off', 'new-question', 'ordinary-end', 'revoked'] as const)('repairs only a still-owned missing reload completion (%s)', async scenario => {
+    const conversationId = `legacy-recovered-goal-${scenario}`;
+    const session = await createSession({ conversationId });
+    await goal.setGoalSwitchNow(conversationId, 'goal', true);
+    await goal.acceptGoalReplyNow({ conversationId, sessionId: session.id, turnId: 'previous-turn', replyId: 'previous-final', eventSeq: 1, blocked: false });
+    await goal.setGoalReplyActiveNow(conversationId, false);
+    const at = Date.now() + 20;
+    await appendEvent(session.id, { time: at, source: 'extension', kind: 'user_message', messageId: 'next-question', message: { text: 'Keep working', chars: 12, truncated: false } });
+    await appendEvent(session.id, { time: at + 1, source: 'extension', kind: 'turn_start', turnId: 'new-turn' });
+    await appendEvent(session.id, { time: at + 2, source: 'extension', kind: 'assistant_message', turnId: 'new-turn', messageId: 'new-final', providerMessageId: 'native-final', state: 'final', final: true, message: { text: 'Goal not reached.', chars: 17, truncated: false } });
+    await appendEvent(session.id, { time: at + 3, source: 'extension', kind: 'turn_end', turnId: 'new-turn', outcome: 'completed', ...(scenario === 'ordinary-end' ? {} : { detail: 'recovered from a final assistant message after the ChatGPT page reloaded' }) });
+    if (scenario === 'off') await goal.setGoalSwitchNow(conversationId, 'goal', false);
+    if (scenario === 'new-question') await appendEvent(session.id, { time: at + 4, source: 'extension', kind: 'user_message', messageId: 'newer-question', message: { text: 'Stop here', chars: 9, truncated: false } });
+    await goal.repairRecoveredGoalReplyNow((await getSession(session.id))!, () => scenario !== 'revoked');
+    if (scenario === 'repair') {
+      expect(goal.goalPendingReplyFor(conversationId)).toMatchObject({ replyId: 'new-final', turnId: 'new-turn' });
+      const before = goal.snapshotGoalReplies();
+      await goal.repairRecoveredGoalReplyNow((await getSession(session.id))!, () => true);
+      expect(goal.snapshotGoalReplies().replies).toEqual(before.replies);
+    } else expect(goal.goalPendingReplyFor(conversationId)).toBeNull();
   });
 
   /**

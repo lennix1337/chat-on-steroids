@@ -79,6 +79,15 @@ describe('timeline rounds from the turn outline', () => {
     ]);
   });
 
+  it('keeps each recorded sentence between its own calls when the outline lags', () => {
+    const rows = [user(), call('First'), say('Second step'), call('Second'), say('Third step'), call('Third')];
+    const trace: TurnTrace = [{ kind: 'call', id: 'first', tool: 'apply_patch', done: true }];
+    expect(shape(structureTimeline(rows, { [TURN]: trace }, true))).toEqual([
+      `row ${rows[0]!.key}`, `work[${rows[1]!.key}]`, `say ${rows[2]!.key}`,
+      `work[${rows[3]!.key}]`, `say ${rows[4]!.key}`, `work[${rows[5]!.key}] live`
+    ]);
+  });
+
   it('uses a recorded interim message for its sentence instead of repeating it', () => {
     const rows = [user(), say('Vou criar os três arquivos em sequência.', 'm-1'), call('Created a.txt'), answer()];
     const parts = structureTimeline(rows, { [TURN]: gpt6.slice(0, 4) }, false);

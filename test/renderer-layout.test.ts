@@ -439,7 +439,8 @@ describe('a session row', () => {
     // identity, so both have to match before an old recorded session can show the current
     // swarm's `active` / `finished` badge. This pins the screenshot regression where several
     // old worker-2 rows all suddenly said `active` when one new worker-2 was active.
-    expect(chatSource).toMatch(/entry\.id === origin\.agentId[\s\S]{0,220}entry\.conversationId === summary\.conversationId/);
+    expect(chatSource).toContain("activeAgentByChat.get(agentChatKey(origin?.agentId ?? 'prime', summary.conversationId))");
+    expect(chatSource).toContain('const key = agentChatKey(agent.id, agent.conversationId)');
   });
 
   it('does not call an idle prime active merely because it still owns the run', () => {

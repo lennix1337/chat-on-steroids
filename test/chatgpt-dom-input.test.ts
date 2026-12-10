@@ -7,7 +7,8 @@ interface DomApi {
   insertPrompt(text: string, mode?: boolean | 'append', failure?: (reason: string) => void): boolean;
   clearResumeResidue(): boolean;
   enterProject(entry: { id: string; sourceConversationId: string }, current?: () => boolean,
-    failure?: (reason: string) => void): Promise<boolean>;
+    failure?: (reason: string) => void, corePath?: string | null, directHome?: boolean): Promise<boolean>;
+  projectHomeFromSource(entry: { id: string; sourceConversationId: string }, pathname?: string): string | null;
   setConnectorApps(value: { core?: Array<{ appId: string; linkId: string | null; name: string | null }> } | null): boolean;
   composer(): HTMLElement | null;
   composerText(box?: Element | null): string;
@@ -17,7 +18,7 @@ interface DomApi {
   temporaryChatReady(): boolean;
   confirmTemporaryChatIntroduction(): void;
   errors(): Array<{ text: string; recoverable: boolean; blocking?: boolean }>;
-  captureComposerDraft(text: string, current?: () => boolean): { current(): boolean; clear(): Promise<boolean>; withdraw(): boolean; dispose(): void; attachments(nodes: Element[]): void };
+  captureComposerDraft(text: string, current?: () => boolean, beforeUpload?: boolean, replaceable?: boolean): { current(): boolean; clear(): Promise<boolean>; withdraw(): boolean; dispose(): void; attachments(nodes: Element[]): void; insertAfterUpload(text: string, mode: boolean, failure?: (reason: string) => void): boolean };
   visibleModelSelection(): { model: string; reasoningEffort?: string } | null;
   hasComposerAttachments(): boolean;
   stopGeneration(current: () => boolean): boolean;
@@ -25,7 +26,7 @@ interface DomApi {
   send(options?: { acceptanceTimeoutMs?: number; stillCurrent?: () => boolean; beforeSend?: () => Promise<boolean>;
     mention?: { path: string; name: string } | null; explain?: (why: string) => void }): Promise<boolean>;
   selectModelSettings(model: string | null, effort: string | null, current?: () => boolean): Promise<boolean>;
-  uploadImages(images: Array<{ name: string; dataUrl: string }>, current?: () => boolean, draft?: ReturnType<DomApi['captureComposerDraft']>, files?: File[], onFailure?: (reason: string) => void): Promise<boolean>;
+  uploadImages(images: Array<{ name: string; dataUrl: string }>, current?: () => boolean, draft?: ReturnType<DomApi['captureComposerDraft']>, files?: File[], onFailure?: (reason: string) => void, beforeText?: boolean): Promise<boolean>;
   messages(): Array<{ id: string; role: 'user' | 'assistant'; text: string; turnId: string | null }>;
   turns(): Array<{ id: string | null; role: string; node: HTMLElement; nodes: HTMLElement[] }>;
   toolBlocks(turn: ReturnType<DomApi['turns']>[number]): HTMLElement[];
@@ -314,6 +315,25 @@ describe('a workspace page kept mounted behind the current one', () => {
 describe('native Project entry readiness', () => {
   const entry = { id: 'g-p-11111111222233334444555555555555', sourceConversationId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee' };
   const projectUrl = `https://chatgpt.com/g/${entry.id}-example/project`;
+  it('derives a direct Project home only from the matching scoped source route', () => {
+    expect(api.projectHomeFromSource(entry, `/g/${entry.id}-example/c/${entry.sourceConversationId}`)).toBe(`/g/${entry.id}-example/project`);
+    expect(api.projectHomeFromSource(entry, `/c/${entry.sourceConversationId}`)).toBeNull();
+    expect(api.projectHomeFromSource(entry, `/g/${entry.id}/c/ffffffff-bbbb-4ccc-8ddd-eeeeeeeeeeee`)).toBeNull();
+    expect(api.projectHomeFromSource(entry, `/g/g-p-00000000000000000000000000000000/c/${entry.sourceConversationId}`)).toBeNull();
+  });
+
+  it.each(['empty', 'draft', 'turn', 'foreign', 'retarget'] as const)('proves a directly loaded Project home before bootstrap: %s', async variant => {
+    dom.reconfigure({ url: variant === 'foreign' ? 'https://chatgpt.com/g/g-p-00000000000000000000000000000000/project' : projectUrl });
+    box.textContent = variant === 'draft' || variant === 'retarget' ? 'Personal draft' : '';
+    if (variant === 'turn') user('A conversation still shown');
+    const failure = vi.fn();
+    const entered = api.enterProject(entry, undefined, failure, null, true);
+    if (variant === 'retarget') dom.reconfigure({ url: `https://chatgpt.com/g/${entry.id}/c/${entry.sourceConversationId}` });
+    await vi.advanceTimersByTimeAsync(12_500);
+    expect(await entered).toBe(variant === 'empty');
+    if (variant !== 'empty') expect(failure).toHaveBeenCalledTimes(1);
+    if (variant === 'draft' || variant === 'retarget') expect(box.textContent).toBe('Personal draft');
+  });
   function sourceLink(markup = `<a href="${projectUrl}"><span data-testid="project-folder-icon"></span>Project</a>`) {
     dom.reconfigure({ url: `https://chatgpt.com/c/${entry.sourceConversationId}` });
     const header = document.createElement('header');
@@ -321,6 +341,186 @@ describe('native Project entry readiness', () => {
     document.body.prepend(header);
     return header.querySelector('a')!;
   }
+
+  it.each(['focus', 'caret', 'navigation', 'typing', 'paste'] as const)('distinguishes passive Project inspection from actual takeover (%s)', async action => {
+    const link = sourceLink();
+    box.textContent = '';
+    const listeners = vi.spyOn(document, 'addEventListener');
+    link.addEventListener('click', event => event.preventDefault());
+    const failure = vi.fn();
+    const entered = api.enterProject(entry, undefined, failure);
+    const type = action === 'paste' ? 'paste' : action === 'caret' || action === 'typing' ? 'keydown' : 'pointerdown';
+    const handle = listeners.mock.calls.find(([name]) => name === type)?.[1] as EventListener;
+    try {
+      handle({ isTrusted: true, type, target: action === 'navigation' ? link : box,
+        key: action === 'caret' ? 'ArrowLeft' : 'x' } as unknown as Event);
+      dom.reconfigure({ url: projectUrl });
+      await vi.advanceTimersByTimeAsync(300);
+      const passive = action === 'focus' || action === 'caret';
+      expect(await entered).toBe(passive);
+      if (passive) expect(failure).not.toHaveBeenCalled();
+      else expect(failure).toHaveBeenCalledExactlyOnceWith('user-interrupted');
+    } finally { listeners.mockRestore(); }
+  });
+
+  it('reveals the native sidebar and expands only the exact Project when its header link is absent', async () => {
+    dom.reconfigure({ url: `https://chatgpt.com/c/${entry.sourceConversationId}` });
+    box.textContent = '';
+    const toggle = document.createElement('button');
+    toggle.setAttribute('data-testid', 'open-sidebar-button');
+    toggle.setAttribute('aria-expanded', 'false');
+    document.body.append(toggle);
+    const other = document.createElement('div');
+    other.setAttribute('data-app-action-sidebar-project-id', 'g-p-00000000000000000000000000000000');
+    other.setAttribute('data-app-action-sidebar-project-collapsed', 'true');
+    other.setAttribute('role', 'button');
+    const wrongClick = vi.fn(); other.addEventListener('click', wrongClick);
+    const row = other.cloneNode() as HTMLElement;
+    row.setAttribute('data-app-action-sidebar-project-id', entry.id);
+    const opened = vi.fn();
+    row.addEventListener('click', event => {
+      if (event.target !== row) return;
+      opened();
+      row.setAttribute('data-app-action-sidebar-project-collapsed', 'false');
+      const link = document.createElement('a'); link.href = projectUrl;
+      link.addEventListener('click', event => { event.preventDefault(); dom.reconfigure({ url: projectUrl }); });
+      row.append(link);
+    });
+    toggle.addEventListener('click', () => { toggle.setAttribute('aria-expanded', 'true'); document.body.append(other, row); });
+    const entered = api.enterProject(entry);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(await entered).toBe(true);
+    expect(opened).toHaveBeenCalledTimes(1);
+    expect(wrongClick).not.toHaveBeenCalled();
+  });
+
+  it.each(['exact', 'foreign', 'occupied'] as const)('handles a native Project row that navigates directly (%s)', async variant => {
+    dom.reconfigure({ url: `https://chatgpt.com/g/${entry.id}-example/c/${entry.sourceConversationId}` });
+    box.textContent = '';
+    const row = document.createElement('div');
+    row.setAttribute('data-app-action-sidebar-project-id', entry.id);
+    row.setAttribute('data-app-action-sidebar-project-collapsed', 'true');
+    row.setAttribute('role', 'button');
+    document.body.prepend(row);
+    const clicked = vi.fn(() => {
+      row.setAttribute('data-app-action-sidebar-project-collapsed', 'false');
+      dom.reconfigure({ url: variant === 'foreign' ? 'https://chatgpt.com/g/g-p-00000000000000000000000000000000/project' : projectUrl });
+      if (variant === 'occupied') box.textContent = 'A draft belonging to the person';
+    });
+    row.addEventListener('click', clicked);
+    const failure = vi.fn();
+    const entered = api.enterProject(entry, undefined, failure);
+    await vi.advanceTimersByTimeAsync(13_000);
+    expect(await entered).toBe(variant === 'exact');
+    expect(clicked).toHaveBeenCalledTimes(1);
+    if (variant === 'foreign') expect(failure).toHaveBeenCalledWith('wrong-route-before-click');
+    if (variant === 'occupied') {
+      expect(failure).toHaveBeenCalledWith(expect.stringMatching(/^transition-timeout:last=composer-not-ready/));
+      expect(box.textContent).toBe('A draft belonging to the person');
+    }
+  });
+
+  it('gives a late native Project row click its own navigation time', async () => {
+    dom.reconfigure({ url: `https://chatgpt.com/g/${entry.id}-example/c/${entry.sourceConversationId}` });
+    box.textContent = '';
+    const row = document.createElement('div');
+    row.setAttribute('data-app-action-sidebar-project-id', entry.id);
+    row.setAttribute('data-app-action-sidebar-project-collapsed', 'true');
+    row.setAttribute('role', 'button');
+    const clicked = vi.fn(() => dom.window.setTimeout(() => dom.reconfigure({ url: projectUrl }), 2000));
+    row.addEventListener('click', clicked);
+    const entered = api.enterProject(entry);
+    await vi.advanceTimersByTimeAsync(59_000);
+    document.body.prepend(row);
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(await entered).toBe(true);
+    expect(clicked).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['unique', 'ambiguous', 'hidden', 'foreign-section', 'aria-disabled', 'unrelated-control'] as const)('opens only the provable Projects section (%s)', async variant => {
+    dom.reconfigure({ url: `https://chatgpt.com/c/${entry.sourceConversationId}` });
+    box.textContent = '';
+    const nav = document.createElement('nav');
+    nav.innerHTML = `<div data-app-action-sidebar-section data-app-action-sidebar-section-collapsed="true">
+      <button aria-expanded="false" aria-controls="project-list">Projects</button>
+      <div id="project-list" hidden><button data-app-action-sidebar-project-create>New project</button></div>
+      </div><div data-app-action-sidebar-section data-app-action-sidebar-section-collapsed="true">
+      <button aria-expanded="false" aria-controls="other-list">Other</button><div id="other-list"></div></div>`;
+    document.body.append(nav);
+    const section = nav.firstElementChild!;
+    const toggle = section.querySelector('button')!;
+    const list = section.querySelector('#project-list') as HTMLElement;
+    const open = vi.fn();
+    const wrong = vi.fn();
+    nav.lastElementChild!.querySelector('button')!.addEventListener('click', wrong);
+    if (variant === 'ambiguous') {
+      const extra = toggle.cloneNode(true); section.prepend(extra); extra.addEventListener('click', wrong);
+    } else if (variant === 'hidden') toggle.hidden = true;
+    else if (variant === 'foreign-section') toggle.setAttribute('aria-controls', 'other-list');
+    else if (variant === 'aria-disabled') toggle.setAttribute('aria-disabled', 'true');
+    else if (variant === 'unrelated-control') {
+      const unrelated = document.createElement('div'); unrelated.id = 'unrelated-list'; section.append(unrelated);
+      toggle.setAttribute('aria-controls', unrelated.id);
+    }
+    toggle.addEventListener('click', () => {
+      open(); section.setAttribute('data-app-action-sidebar-section-collapsed', 'false');
+      list.hidden = false;
+      list.insertAdjacentHTML('beforeend', `<a href="${projectUrl}">Project</a>`);
+      list.querySelector('a')!.addEventListener('click', event => { event.preventDefault(); dom.reconfigure({ url: projectUrl }); });
+    });
+    const entered = api.enterProject(entry);
+    await vi.advanceTimersByTimeAsync(60_100);
+    expect(await entered).toBe(variant === 'unique');
+    expect(open).toHaveBeenCalledTimes(variant === 'unique' ? 1 : 0);
+    expect(wrong).not.toHaveBeenCalled();
+  });
+
+  it('ignores hidden and inert exact Project links before choosing the visible native entry', async () => {
+    box.textContent = '';
+    const link = sourceLink();
+    const decoys = document.createElement('aside');
+    decoys.innerHTML = `<div aria-hidden="true"><a href="${projectUrl}">Hidden</a></div><div inert><a href="${projectUrl}">Inert</a></div>`;
+    document.body.append(decoys);
+    const wrong = vi.fn();
+    decoys.querySelectorAll('a').forEach(a => a.addEventListener('click', wrong));
+    link.addEventListener('click', event => { event.preventDefault(); dom.reconfigure({ url: projectUrl }); });
+    expect(await api.enterProject(entry)).toBe(true);
+    expect(wrong).not.toHaveBeenCalled();
+  });
+
+  it('retains a verified old Project draft after more than 48 other app prompts', async () => {
+    document.execCommand = (command: string, _ui?: boolean, value?: string) => {
+      const range = document.getSelection()?.getRangeAt(0);
+      if (!range) return false;
+      if (command === 'delete') { range.deleteContents(); return true; }
+      if (command !== 'insertHTML') return false;
+      range.deleteContents();
+      const template = document.createElement('template'); template.innerHTML = value || '';
+      range.insertNode(template.content); return true;
+    };
+    const brief = '[[CLF-RESUME:1234567890abcdef]]Continuing a Chat On Steroids session that was compacted. Original brief.';
+    box.textContent = '';
+    expect(api.insertPrompt(brief, true)).toBe(true);
+    for (let i = 0; i < 60; i++) {
+      box.textContent = '';
+      expect(api.insertPrompt(`[[COS_CONTEXT:${i}]]A different task`, true)).toBe(true);
+    }
+    box.textContent = '';
+    dom.window.eval(source);
+    api = (dom.window as unknown as { CLF_DOM: DomApi }).CLF_DOM;
+    const link = sourceLink();
+    const corePath = 'app://asdk_app_1234567890abcdef1234567890abcdef';
+    link.addEventListener('click', event => {
+      event.preventDefault(); dom.reconfigure({ url: projectUrl });
+      box.textContent = brief;
+      const chip = document.createElement('span'); chip.setAttribute('app-mention-path', corePath);
+      chip.textContent = 'Renamed Core'; box.append(chip);
+    });
+    const entered = api.enterProject(entry, undefined, undefined, corePath);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(await entered).toBe(true);
+    expect(box.textContent).toBe('');
+  });
 
   it('waits for the mounted source editor before spending its one native click', async () => {
     const link = sourceLink();
@@ -814,7 +1014,7 @@ describe('native Project entry readiness', () => {
       const chip = document.createElement('span');
       chip.setAttribute('app-mention-path', `app://${chipId}`);
       chip.setAttribute('data-prompt-link-href', `app://${chipId}`);
-      chip.innerHTML = '<span class="Label">Handoff Helper</span>';
+      chip.innerHTML = `<span class="Label">${chipId === 'asdk_app_00000000000000000000000000000000' ? 'Chat On Steroids Core' : 'Handoff Helper'}</span>`;
       paragraphs.at(-1)!.append(chip);
       if (foreignLabel) {
         const foreign = document.createElement('span');
@@ -1479,6 +1679,101 @@ function upload() {
   return input;
 }
 describe('native image readiness', () => {
+  it.each(['ready', 'wrapper-focus', 'foreign-draft', 'extra-file', 'navigation'] as const)('uploads into the empty composer before inserting authored text: %s', async variant => {
+    box.replaceChildren();
+    const input = upload(); input.accept = '';
+    button.disabled = true;
+    let current = true;
+    const listeners = vi.spyOn(document, 'addEventListener');
+    const lease = api.captureComposerDraft('', () => current, true, true);
+    const file = new dom.window.File(['image bytes'], 'capture.png', { type: 'image/png' });
+    const tile = document.createElement('button'); tile.type = 'button'; tile.setAttribute('aria-label', 'Remove file: capture.png');
+    input.addEventListener('change', () => {
+      box.replaceWith(box.cloneNode(false));
+      if (variant === 'wrapper-focus') {
+        const pointer = listeners.mock.calls.find(([type]) => type === 'pointerdown')?.[1] as EventListener;
+        pointer({ isTrusted: true, type: 'pointerdown', target: input.form } as unknown as Event);
+      }
+      input.form!.append(tile);
+    });
+    document.execCommand = (command, _ui, value) => {
+      if (command === 'insertHTML') { api.composer()!.innerHTML = value!; button.disabled = false; }
+      return true;
+    };
+    const clicked = vi.fn(() => user('Exact app prompt'));
+    button.addEventListener('click', clicked);
+    const authorize = vi.fn(async () => true);
+    try {
+      expect(await api.uploadImages([], () => current, lease, [file], undefined, true)).toBe(true);
+      expect(api.composerText()).toBe('');
+      if (variant === 'foreign-draft') api.composer()!.textContent = 'Personal draft';
+      if (variant === 'extra-file') { const extra = tile.cloneNode() as HTMLElement; extra.setAttribute('aria-label', 'Remove file: other.png'); input.form!.append(extra); }
+      if (variant === 'navigation') current = false;
+      const inserted = lease.insertAfterUpload('Exact app prompt', false);
+      const success = variant === 'ready' || variant === 'wrapper-focus';
+      expect(inserted).toBe(success);
+      if (inserted) expect(await api.send({ beforeSend: authorize })).toBe(true);
+      expect(clicked).toHaveBeenCalledTimes(success ? 1 : 0);
+      expect(authorize).toHaveBeenCalledTimes(success ? 1 : 0);
+      if (variant === 'foreign-draft') expect(api.composerText()).toBe('Personal draft');
+    } finally { lease.dispose(); listeners.mockRestore(); }
+  });
+
+  it.each(['restored', 'focus only', 'wrapper focus', 'caret only', 'attachment click', 'different draft', 'trusted edit', 'cancelled', 'never restored'])(
+    'waits for first-upload editor hydration and sends only the original draft (%s)', async scenario => {
+      const input = upload(); input.accept = '';
+      const listeners = vi.spyOn(document, 'addEventListener');
+      let current = true;
+      const stillCurrent = () => current;
+      const draft = api.captureComposerDraft('Exact app prompt', stillCurrent);
+      const onEdit = listeners.mock.calls.find(([type]) => type === 'input')?.[1] as EventListener;
+      const authorize = vi.fn(async () => true);
+      const click = vi.fn(() => user('Exact app prompt'));
+      const refusal = vi.fn();
+      const tile = document.createElement('button');
+      tile.type = 'button'; tile.setAttribute('aria-label', 'Remove file: capture.png');
+      button.addEventListener('click', click);
+      input.addEventListener('change', () => {
+        box.replaceWith(box.cloneNode(false));
+        input.form!.append(tile);
+        button.disabled = true;
+      });
+      const file = new dom.window.File(['original bytes'], 'capture.png', { type: 'image/png' });
+      try {
+        const delivery = api.uploadImages([], stillCurrent, draft, [file], refusal)
+          .then(ready => ready && draft.current() && api.send({ beforeSend: authorize }));
+        const settled = vi.fn(); void delivery.then(settled);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(settled).not.toHaveBeenCalled();
+        expect(authorize).not.toHaveBeenCalled();
+        const replacement = api.composer()!;
+        // A second native render is allowed before the exact upload becomes ready.
+        const hydrated = replacement.cloneNode(false) as HTMLElement;
+        replacement.replaceWith(hydrated);
+        if (scenario === 'trusted edit') onEdit({ isTrusted: true, target: hydrated } as unknown as Event);
+        if (scenario === 'focus only' || scenario === 'wrapper focus' || scenario === 'attachment click') {
+          const onPointer = listeners.mock.calls.find(([type]) => type === 'pointerdown')?.[1] as EventListener;
+          onPointer({ isTrusted: true, type: 'pointerdown', target: scenario === 'focus only' ? hydrated : scenario === 'wrapper focus' ? hydrated.parentElement : tile } as unknown as Event);
+        }
+        if (scenario === 'caret only') {
+          const onKey = listeners.mock.calls.find(([type]) => type === 'keydown')?.[1] as EventListener;
+          onKey({ isTrusted: true, type: 'keydown', target: hydrated, key: 'ArrowLeft' } as unknown as Event);
+        }
+        if (scenario === 'cancelled') current = false;
+        if (scenario !== 'never restored') hydrated.textContent = scenario === 'different draft' ? 'A different draft' : 'Exact app prompt';
+        button.disabled = false;
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(600000);
+        const success = ['restored', 'focus only', 'wrapper focus', 'caret only'].includes(scenario);
+        expect(await delivery).toBe(success);
+        expect(authorize).toHaveBeenCalledTimes(success ? 1 : 0);
+        expect(click).toHaveBeenCalledTimes(success ? 1 : 0);
+        if (success) expect(refusal).not.toHaveBeenCalled();
+        else expect(refusal).toHaveBeenCalledExactlyOnceWith(scenario === 'cancelled' ? 'attachment-target-changed' : scenario === 'never restored' ? 'attachment-draft-unrestored' : ['trusted edit', 'attachment click'].includes(scenario) ? 'attachment-draft-changed-trusted-interaction' : 'attachment-draft-changed-editor-replaced');
+        expect(input.files?.[0]).toBe(file);
+      } finally { draft.dispose(); listeners.mockRestore(); }
+    });
+
   it.each(['wrong filename', 'multiple actions', 'outside attachments'])('rejects a shell attachment lookalike: %s', variant => {
     const holder = document.createElement('div'); holder.setAttribute('data-composer-attachments', '');
     holder.innerHTML = '<div role="button" aria-label="app.webp"><img alt="app.webp"><button aria-label="Remover app.webp"></button></div>';
@@ -1584,6 +1879,23 @@ describe('native image readiness', () => {
     else expect(refusal).toHaveBeenCalledExactlyOnceWith('attachment-tile-unconfirmed');
     draft.dispose();
   });
+  it('accepts two clipboard images with the same filename after native collision renaming', async () => {
+    const input = upload(); input.accept = '';
+    const draft = api.captureComposerDraft('Exact app prompt');
+    input.addEventListener('change', () => {
+      const host = document.createElement('div'); host.setAttribute('data-composer-attachments', '');
+      host.innerHTML = ['image.png', 'image(1).png'].map(name => `<div role="button" aria-label="${name}"><img alt="${name}"><button aria-label="Remover ${name}"></button></div>`).join('');
+      input.form!.append(host);
+    });
+    const files = ['first', 'second'].map(bytes => new dom.window.File([bytes], 'image.png', { type: 'image/png' }));
+    try {
+      const delivery = api.uploadImages([], () => true, draft, files);
+      await vi.advanceTimersByTimeAsync(600000);
+      expect(await delivery).toBe(true);
+      expect(draft.current()).toBe(true);
+      expect(input.files?.length).toBe(2);
+    } finally { draft.dispose(); }
+  });
   it.each([
     { scenario: 'competing collision matches', names: ['report.txt', 'report(1).txt'], tiles: ['report(1).txt', 'report(2).txt'] },
     { scenario: 'two files sharing one candidate', names: ['report.txt', 'report.txt'], tiles: ['report(1).txt', 'other.txt'] },
@@ -1635,12 +1947,46 @@ describe('native image readiness', () => {
       await vi.advanceTimersByTimeAsync(0);
       expect(settled).toHaveBeenCalledExactlyOnceWith(false);
       await expect(delivery).resolves.toBe(false);
-      expect(refusal).toHaveBeenCalledExactlyOnceWith('attachment-draft-changed');
+      expect(refusal).toHaveBeenCalledExactlyOnceWith('attachment-draft-changed-text');
       expect(record).not.toHaveBeenCalled();
       expect(authorize).not.toHaveBeenCalled();
       expect(click).not.toHaveBeenCalled();
       expect(box.textContent).toBe('New user draft');
     } finally { draft.dispose(); }
+  });
+  it.each(['editor-replaced', 'editor-missing', 'target-revoked', 'trusted-interaction'])('reports attachment draft refusal (%s) without submitting', async reason => {
+    const input = upload(); input.accept = '';
+    const host = input.form!;
+    const listen = vi.spyOn(document, 'addEventListener');
+    let current = true;
+    const draft = api.captureComposerDraft('Exact app prompt', () => current);
+    const refusal = vi.fn();
+    const authorize = vi.fn(async () => true);
+    const click = vi.fn(); button.addEventListener('click', click);
+    try {
+      const file = new dom.window.File(['image bytes'], 'capture.png', { type: 'image/png' });
+      const uploadResult = api.uploadImages([], () => true, draft, [file], refusal);
+      const delivery = uploadResult.then(ready => ready && draft.current() && api.send({ beforeSend: authorize }));
+      await vi.advanceTimersByTimeAsync(0);
+      if (reason === 'editor-replaced') { const replacement = box.cloneNode(true) as HTMLElement; replacement.textContent = 'Different draft'; box.replaceWith(replacement); }
+      if (reason === 'editor-missing') box.remove();
+      if (reason === 'target-revoked') current = false;
+      if (reason === 'trusted-interaction') {
+        // JSDOM cannot synthesize trusted browser events. Exercise the captured listener's predicate.
+        const handler = listen.mock.calls.find(([type]) => type === 'pointerdown')?.[1] as EventListener;
+        expect(handler).toBeTypeOf('function');
+        handler.call(document, { isTrusted: true, type: 'pointerdown', target: button } as unknown as Event);
+      }
+      host.insertAdjacentHTML('beforeend', '<button type="button" aria-label="Remove file: capture.png"></button>');
+      await vi.advanceTimersByTimeAsync(0);
+      if (reason === 'editor-missing') await vi.advanceTimersByTimeAsync(600000);
+      await expect(delivery).resolves.toBe(false);
+      expect(refusal).toHaveBeenCalledExactlyOnceWith(`attachment-draft-changed-${reason}`);
+      expect(authorize).not.toHaveBeenCalled();
+      expect(click).not.toHaveBeenCalled();
+      // With the editor gone there is no composer text left to preserve.
+      expect(api.composerText()).toBe(reason === 'editor-missing' ? '' : reason === 'editor-replaced' ? 'Different draft' : 'Exact app prompt');
+    } finally { draft.dispose(); listen.mockRestore(); }
   });
   it.each([['a different name repeated', 'other.zipother.zip'], ['the name and more', 'notes.zip (copy)'], ['the name three times', 'notes.zipnotes.zipnotes.zip']])(
     'still refuses an open label that is not the shown name or exactly it twice (%s)', (_case, label) => {
@@ -1766,9 +2112,68 @@ describe('native image readiness', () => {
     if (reason === 'disabled') input.disabled = true;
     if (reason === 'foreign') document.body.append(input);
     const report = vi.fn();
-    expect(await api.uploadImages([{ name: 'app.webp', dataUrl: 'data:image/webp;base64,YQ==' }], undefined, undefined, [], report)).toBe(false);
+    const result = api.uploadImages([{ name: 'app.webp', dataUrl: 'data:image/webp;base64,YQ==' }], undefined, undefined, [], report);
+    await vi.advanceTimersByTimeAsync(15000);
+    expect(await result).toBe(false);
     expect(report).toHaveBeenCalledExactlyOnceWith('attachment-input-unavailable');
     expect(changed).not.toHaveBeenCalled();
+  });
+  it.each(['late-control', 'disabled-control', 'image-only', 'generic-only', 'wrong-type', 'draft-edited', 'navigation'] as const)(
+    'waits for one compatible upload control in the unchanged composer (%s)', async scenario => {
+      box.replaceChildren();
+      const input = upload();
+      input.accept = scenario === 'generic-only' ? '' : 'image/*';
+      const form = input.form!;
+      if (scenario === 'late-control' || scenario === 'draft-edited' || scenario === 'navigation') input.remove();
+      if (scenario === 'disabled-control') input.disabled = true;
+      let current = true;
+      const draft = api.captureComposerDraft('', () => current, true);
+      const changed = vi.fn(() => {
+        const tile = document.createElement('button'); tile.type = 'button'; tile.setAttribute('aria-label', 'Remove file: original.png');
+        form.append(tile);
+      });
+      input.addEventListener('change', changed);
+      const file = new dom.window.File(['exact bytes'], 'original.png', { type: scenario === 'wrong-type' ? 'text/plain' : 'image/png' });
+      const report = vi.fn();
+      try {
+        const delivery = api.uploadImages([], () => current, draft, [file], report, true);
+        if (scenario === 'late-control' || scenario === 'draft-edited' || scenario === 'navigation') {
+          expect(changed).not.toHaveBeenCalled();
+          if (scenario === 'draft-edited') box.textContent = 'Personal draft';
+          if (scenario === 'navigation') current = false;
+          form.append(input);
+        }
+        if (scenario === 'disabled-control') { expect(changed).not.toHaveBeenCalled(); input.disabled = false; }
+        await vi.advanceTimersByTimeAsync(15000);
+        const success = !['wrong-type', 'draft-edited', 'navigation'].includes(scenario);
+        expect(await delivery).toBe(success);
+        expect(changed).toHaveBeenCalledTimes(success ? 1 : 0);
+        if (scenario === 'draft-edited') expect(box.textContent).toBe('Personal draft');
+      } finally { draft.dispose(); }
+    });
+  it.each(['reset', 'restored', 'foreign', 'failed'] as const)('does not erase pre-upload text and tolerates an exact owned draft reset (%s)', async scenario => {
+    const input = upload(); input.accept = '';
+    box.textContent = 'Restored home draft';
+    const draft = api.captureComposerDraft('Restored home draft', () => true, true, true);
+    const tile = document.createElement('button'); tile.type = 'button'; tile.setAttribute('aria-label', 'Remove file: capture.png');
+    tile.addEventListener('click', () => tile.remove());
+    input.addEventListener('change', () => {
+      if (scenario === 'failed') return;
+      box.textContent = scenario === 'foreign' ? 'Personal draft' : '';
+      if (scenario === 'restored') box.textContent = 'Restored home draft';
+      input.form!.append(tile);
+    });
+    const file = new dom.window.File(['original bytes'], 'capture.png', { type: 'image/png' });
+    document.execCommand = vi.fn(() => { throw new Error('An upload-only lease must not edit existing text'); });
+    try {
+      const delivery = api.uploadImages([], () => true, draft, [file], undefined, true);
+      await vi.advanceTimersByTimeAsync(600000);
+      expect(await delivery).toBe(scenario === 'reset' || scenario === 'restored');
+      await draft.clear();
+      expect(document.execCommand).not.toHaveBeenCalled();
+      expect(box.textContent).toBe(scenario === 'reset' ? '' : scenario === 'foreign' ? 'Personal draft' : 'Restored home draft');
+      if (scenario === 'reset' || scenario === 'restored') expect(tile.isConnected).toBe(false);
+    } finally { draft.dispose(); }
   });
   it.each(['rename', 'replacement', 'extra file', 'cancel'])('retains exact image upload nodes across %s while processing', async change => {
     const input = upload();

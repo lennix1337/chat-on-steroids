@@ -19,7 +19,7 @@ type InputIntent = {
 /** A native upload may wait for a browser boundary while retaining immediate intent.
  * Admission and presentation must classify that same durable row identically. */
 export function manualInput(row: InputIntent): boolean {
-  return (row.requestedMode ?? row.mode) === 'auto' && !row.finishOwner && row.purpose !== 'decision' && row.purpose !== 'rotation' &&
+  return (row.requestedMode ?? row.mode) === 'auto' && !row.finishOwner && row.purpose !== 'decision' && row.purpose !== 'rotation' && row.purpose !== 'prime-wait' &&
     row.attachmentDelivery !== 'tool';
 }
 export function queuedFollowup(row: InputIntent): boolean {

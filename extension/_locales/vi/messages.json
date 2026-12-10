@@ -80,6 +80,12 @@
   "content_bootstrap_worker": {
     "message": "Đây là $1 — chỉ dẫn ứng dụng này đưa cho worker, không phải nội dung bạn nhập"
   },
+  "content_bootstrap_worker_http_error": {
+    "message": "ChatGPT đã từ chối yêu cầu của tác nhân (HTTP $1)"
+  },
+  "content_bootstrap_worker_network_error": {
+    "message": "ChatGPT không thể kết nối với máy chủ để khởi động tác nhân"
+  },
   "content_bootstrap_wrong_conversation": {
     "message": "trang được mở cho nội dung này đang hiển thị một cuộc trò chuyện khác"
   },
@@ -1111,6 +1117,12 @@
   },
   "content_goal_error_goal_browser_send_unconfirmed": {
     "message": "Ứng dụng không thể xác nhận ChatGPT đã nhận prompt trợ lý hay chưa. Hãy kiểm tra cuộc trò chuyện trợ lý trước khi thử lại để tránh gửi hai lần."
+  },
+  "content_goal_error_goal_continuation_send_failed": {
+    "message": "Tin nhắn tiếp tục chưa được gửi. Kiểm tra ô nhập của cuộc trò chuyện này, sau đó tắt và bật lại Goal hoặc Loop để thử lại."
+  },
+  "content_goal_error_goal_continuation_send_unconfirmed": {
+    "message": "Ứng dụng không thể xác nhận ChatGPT đã nhận tin nhắn tiếp tục. Kiểm tra cuộc trò chuyện này trước khi tắt và bật lại Goal hoặc Loop để tránh gửi hai lần."
   },
   "content_goal_error_goal_owned_elsewhere": {
     "message": "Một tab trình duyệt khác đang xử lý nội dung tiếp tục này. Hãy kiểm tra tab đó để xem tiến trình."

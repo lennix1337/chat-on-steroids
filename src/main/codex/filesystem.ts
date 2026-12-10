@@ -20,8 +20,9 @@
  * as the virtual directory Electron would otherwise present.
  */
 
-import type { Stats } from 'node:fs';
+import { constants, type Stats } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import nodePath from 'node:path';
 
 import { rawPromises } from '../rawfs.js';
@@ -248,9 +249,40 @@ export function decodeFileText(bytes: Buffer): string {
   }
 }
 
-/** `DirectFileSystem::write_file`. */
+/** Publish complete, flushed bytes instead of truncating a live source file. */
 export async function writeFile(path: string, contents: Buffer | string): Promise<void> {
-  await rawPromises.writeFile(path, contents);
+  const stat = async (): Promise<Stats | null> => {
+    try { return await rawPromises.lstat(path); }
+    catch (error) { if (errorCode(error) === 'ENOENT') return null; throw error; }
+  };
+  const original = await stat();
+  if (original && (!original.isFile() || original.nlink > 1)) {
+    throw invalidInput('atomic write requires a regular, non-hard-linked file');
+  }
+  if (original) await rawPromises.access(path, constants.W_OK);
+  const parent = nodePath.dirname(path);
+  const parentIdentity = await rawPromises.realpath(parent);
+  const temporary = nodePath.join(parent, `.cos-write-${randomUUID()}.tmp`);
+  let created = false;
+  try {
+    const handle = await rawPromises.open(temporary, 'wx', original ? original.mode & 0o777 : 0o666);
+    created = true;
+    try {
+      await handle.writeFile(contents);
+      if (original && process.platform !== 'win32') await handle.chmod(original.mode & 0o777);
+      await handle.sync();
+    } finally { await handle.close(); }
+    const current = await stat();
+    if (await rawPromises.realpath(parent) !== parentIdentity || (original ? !current ||
+        current.dev !== original.dev || current.ino !== original.ino || current.size !== original.size ||
+        current.mtimeMs !== original.mtimeMs || current.ctimeMs !== original.ctimeMs : current !== null)) {
+      throw invalidInput('file changed during atomic write');
+    }
+    await rawPromises.rename(temporary, path);
+    created = false;
+  } finally {
+    if (created) await rawPromises.rm(temporary, { force: true }).catch(() => undefined);
+  }
 }
 
 /** `DirectFileSystem::create_directory`. */

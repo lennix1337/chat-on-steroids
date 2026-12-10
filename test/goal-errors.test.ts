@@ -72,6 +72,7 @@ describe('Goal failure explanations', () => {
       'stream_record_too_long', 'response_body_too_large', 'no_api_key', 'auth_rejected', 'out_of_credit',
       'unknown_model', 'invalid_provider', 'rate_limited', 'timeout_or_cancelled', 'request_failed',
       'goal_browser_busy', 'goal_browser_cancelled', 'goal_browser_send_failed', 'goal_browser_send_unconfirmed',
+      'goal_continuation_send_failed', 'goal_continuation_send_unconfirmed',
       'goal_owned_elsewhere', 'goal_final_not_confirmed', 'astra_finish_only', 'goal_disabled', 'goal_worker_chat',
       'conversation_superseded', 'chat_blocked', 'session_not_recorded', 'no_conversation', 'no_objective',
       'nothing_to_open_with', 'goal_helper_stop_unverified', 'loop_stop_refused', 'goal_marker_missing', 'goal_reply_not_durable',
@@ -112,15 +113,16 @@ describe('Goal failure explanations', () => {
     expect(catalogs.de?.content_goal_error_out_of_credit?.message).not.toBe(catalogs.en?.content_goal_error_out_of_credit?.message);
   });
 
-  it('localizes the unchecked Goal stop in every extension language', () => {
+  it('localizes unchecked Goal stop and continuation delivery errors in every extension language', () => {
     const locales = readdirSync(new URL('../extension/_locales/', import.meta.url), { withFileTypes: true })
       .filter(entry => entry.isDirectory()).map(entry => entry.name);
     const catalogs = extensionCatalogs(locales);
-    const code = 'goal_helper_stop_unverified';
-    const key = goalErrorKey(code);
-    expect(catalogs.en?.[`content_goal_error_${key}`]?.message).toBe(goalErrorMessage(code));
-    for (const locale of locales) {
-      expect(catalogs[locale]?.[`content_goal_error_${key}`]?.message, locale).toBeTruthy();
+    for (const code of ['goal_helper_stop_unverified', 'goal_continuation_send_failed', 'goal_continuation_send_unconfirmed']) {
+      const key = goalErrorKey(code);
+      expect(catalogs.en?.[`content_goal_error_${key}`]?.message).toBe(goalErrorMessage(code));
+      for (const locale of locales) {
+        expect(catalogs[locale]?.[`content_goal_error_${key}`]?.message, locale).toBeTruthy();
+      }
     }
   });
 

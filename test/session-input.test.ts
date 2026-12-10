@@ -9,15 +9,19 @@ import {
   fileSilenceInput, deferSilenceInput, revokeSilenceInputs, pendingQueuedPickups, inputBeforeGoal, inputArgs, acknowledgeBrowserInput, cancelInput, claimBrowserInput, completeBrowserDecision, deliveryProof, enqueueInput, queuedInputOfferBlocker,
   failBrowserInput, listInputs, offerToolInput as offerToolInputBatch, acknowledgeToolInput, pendingBrowserInputs, requestBrowserDecision, resetInputForTests, configureInputDelivery,
   authorizeBrowserHelperRetry, pausedBrowserHelpers, hasEligibleToolInput, editQueuedInput, reorderQueuedInputs, setInputAutomation, authorizeBrowserInput, sessionInputPolicy, retryUnclaimedInput,
-  noteInputStartupError, fileRotationInput, failBranchInput, BRANCH_ERRORS, holdInputForSendCheck, ownUnsentTexts, noteInputHeld, withdrawOwnContinuesAfterStop, fileRotationContinueAfterStop
+  noteInputStartupError, fileRotationInput, failBranchInput, BRANCH_ERRORS, holdInputForSendCheck, ownUnsentTexts, noteInputHeld, withdrawOwnContinuesAfterStop, fileRotationContinueAfterStop, outboxRetainsAttachment, pendingNativeAttachmentFallback, markInputRetryRestored
 } from '../src/main/session/input.js';
 import type { InputArgs, InputEntry } from '../src/main/session/input.js';
 import { editReplacement } from '../src/main/session/edits.js';
 import * as logger from '../src/main/logger.js';
 import { noteChatOrigin } from '../src/main/session/recorder.js';
 import { resetAutomaticRepliesForTests, takeAutomaticReply } from '../src/main/session/automatic-replies.js';
-import { stageInputAttachment } from '../src/main/session/input-attachments.js';
+import { stageInputAttachment, MAX_ATTACHMENT_BYTES } from '../src/main/session/input-attachments.js';
+import * as workerArchive from '../src/main/worker-archive.js';
 import { listUsageSessions, turnHasMcpCall } from '../src/main/session/store.js';
+import { requestBelongsToActiveTurn } from '../src/main/session/store.js';
+import { filePrimeWorkerWait, cancelPrimeWorkerWait } from '../src/main/session/input.js';
+import * as agents from '../src/main/agents.js';
 import { trackInFlight, emptyEvidence, type CallContext } from '../src/main/mcp/call-context.js';
 import { listSchedules, runDueSchedules, runScheduleNow, saveSchedule } from '../src/main/scheduled-runs.js';
 // Ownership tests inspect messages; batch-specific assertions use the complete delivery below.
@@ -25,7 +29,7 @@ const offerToolInput = async (...args: Parameters<typeof offerToolInputBatch>) =
 vi.mock('../src/main/session/recorder.js', () => ({ noteChatOrigin: vi.fn(async () => undefined) }));
 
 const openings = vi.hoisted(() => new Map<string, { id: string; conversationId: string | null; origin: { kind: string } }>());
-const binding = vi.hoisted(() => ({ origin: 'desktop', conversationId: 'conversation-a', blocked: false, recorded: true, activeTurnId: null as string | null, lastToolCallAt: null as number | null, finishEnabled: true, goalEnabled: false, finishReleased: false, recoveryAllowed: true, model: 'gpt-6-astra', leadMinutes: 5, impulseMinutes: 0, end: null as null | { kind: string; outcome: string; reason?: string; turnId: string; time: number; seq?: number }, questions: [] as unknown[] }));
+const binding = vi.hoisted(() => ({ origin: 'desktop', conversationId: 'conversation-a', blocked: false, recorded: true, activeTurnId: null as string | null, lastToolCallAt: null as number | null, finishEnabled: true, goalEnabled: false, finishReleased: false, recoveryAllowed: true, model: 'gpt-6-astra', leadMinutes: 5, impulseMinutes: 0, end: null as null | { kind: string; outcome: string; reason?: string; turnId: string; time: number; seq?: number }, questions: [] as unknown[], primeQuestionSeq: null as number | null }));
 vi.mock('../src/main/session/store.js', () => ({
   sessionsRoot: () => path.join(directory, 'sessions'),
   listUsageSessions: vi.fn(async () => []),
@@ -33,7 +37,11 @@ vi.mock('../src/main/session/store.js', () => ({
   deleteSession: vi.fn(async (id: string) => { openings.delete(id); }),
   readCompletedFinal: vi.fn(async () => null),
   conversationWasSuperseded: vi.fn(async () => false),
-  readRecentEvents: vi.fn(async () => binding.end ? [binding.end] : []),
+  readRecentEvents: vi.fn(async (_session: string, _count: number, options?: { kinds?: string[] }) =>
+    binding.primeQuestionSeq !== null && options?.kinds?.length === 1 && options.kinds[0] === 'user_message'
+      ? [{ kind: 'user_message', seq: binding.primeQuestionSeq }] : binding.end ? [binding.end] : []),
+  requestTurnOwnershipCutoff: vi.fn(async () => 10),
+  requestBelongsToActiveTurn: vi.fn(async () => true),
   readEvents: vi.fn(async () => binding.questions),
   turnHasMcpCall: vi.fn(async () => true),
   createSession: vi.fn(async (options: { reservedId: string; origin: { kind: string } }) => { const row = openings.get(options.reservedId) ?? { id: options.reservedId, conversationId: null, origin: options.origin, chatIds: [], events: 0 }; openings.set(row.id, row); return row; }),
@@ -83,6 +91,8 @@ beforeEach(async () => {
   binding.lastToolCallAt = null;
   binding.finishEnabled = true; binding.goalEnabled = false; binding.finishReleased = false; binding.model = 'gpt-6-astra'; binding.leadMinutes = 5; binding.impulseMinutes = 0;
   binding.recoveryAllowed = true;
+  binding.primeQuestionSeq = null;
+  vi.mocked(requestBelongsToActiveTurn).mockResolvedValue(true);
   binding.end = { kind: 'turn_end', outcome: 'completed', turnId: 'previous-turn', time: 0 };
   now = 1000;
   vi.spyOn(Date, 'now').mockImplementation(() => now);
@@ -95,6 +105,67 @@ afterEach(async () => {
 });
 
 describe('durable user input ownership', () => {
+  it('parks one exact prime turn durably and resumes once only after its assignments and turn settle', async () => {
+    const runId = randomUUID();
+    const dependencies = [{ worker_id: 'worker-1', assignment_id: randomUUID() }];
+    const state = vi.spyOn(agents, 'primeWaitDependencyState').mockReturnValue('pending');
+    binding.primeQuestionSeq = 5;
+    binding.activeTurnId = 'prime-turn';
+    binding.end = { kind: 'turn_start', outcome: '', turnId: 'prime-turn', time: now };
+    const row = await filePrimeWorkerWait(binding.conversationId, runId, dependencies, 'request');
+    expect(row).toMatchObject({ purpose: 'prime-wait', state: 'queued', primeWait: { runId, turnId: 'prime-turn', dependencies } });
+    expect((await filePrimeWorkerWait(binding.conversationId, runId, dependencies, 'request'))?.id).toBe(row!.id);
+    expect(await hasEligibleToolInput(sessionId)).toBe(false);
+    expect(await offerToolInput(sessionId, binding.conversationId, 'request', now)).toEqual([]);
+    expect(await pendingBrowserInputs()).toEqual([]);
+    now += 600_000;
+    binding.activeTurnId = null;
+    binding.end = { kind: 'turn_end', outcome: 'completed', turnId: 'prime-turn', time: now };
+    resetInputForTests();
+    configureInputDelivery({ applyAutomation: automate, changed, recoveryAllowed: () => binding.recoveryAllowed });
+    expect(await pendingBrowserInputs()).toEqual([]);
+    expect((await listInputs())[0]).toMatchObject({ id: row!.id, state: 'queued' });
+    state.mockReturnValue('settled');
+    expect(await pendingBrowserInputs()).toEqual([{ id: row!.id, conversationId: binding.conversationId }]);
+    expect(await claimBrowserInput(row!.id, 'foreign', 'conversation-b', true)).toBeNull();
+    expect(await claimBrowserInput(row!.id, 'page', binding.conversationId)).toBeNull();
+    expect(await claimBrowserInput(row!.id, 'page', binding.conversationId, true)).not.toBeNull();
+    expect(await authorizeBrowserInput(row!.id, 'page', binding.conversationId)).toBe(true);
+    expect(await authorizeBrowserInput(row!.id, 'page', binding.conversationId)).toBe(false);
+    expect(await pendingBrowserInputs()).toEqual([]);
+  });
+
+  it.each(['stop', 'block', 'steer', 'new-question', 'new-run'] as const)('never resumes a parked prime after %s', async reason => {
+    const runId = randomUUID();
+    const dependencies = [{ worker_id: 'worker-1', assignment_id: randomUUID() }];
+    const state = vi.spyOn(agents, 'primeWaitDependencyState').mockReturnValue('pending');
+    binding.primeQuestionSeq = 5;
+    binding.activeTurnId = 'prime-turn';
+    binding.end = { kind: 'turn_start', outcome: '', turnId: 'prime-turn', time: now };
+    const row = await filePrimeWorkerWait(binding.conversationId, runId, dependencies, 'request');
+    expect(row).not.toBeNull();
+    if (reason === 'stop') await cancelPrimeWorkerWait(sessionId, binding.conversationId, 'prime-turn');
+    if (reason === 'block') { binding.blocked = true; await cancelPrimeWorkerWait(sessionId, binding.conversationId); binding.blocked = false; }
+    if (reason === 'steer') await enqueueInput(input({ text: 'New user instruction' }));
+    if (reason === 'new-question') binding.primeQuestionSeq++;
+    if (reason === 'new-run') state.mockReturnValue('invalid');
+    binding.activeTurnId = null;
+    binding.end = { kind: 'turn_end', outcome: 'completed', turnId: 'prime-turn', time: now };
+    if (reason !== 'new-run') state.mockReturnValue('settled');
+    expect((await pendingBrowserInputs()).some(offer => offer.id === row!.id)).toBe(false);
+    expect((await listInputs()).find(entry => entry.id === row!.id)?.state).toBe('cancelled');
+  });
+
+  it('refuses to park when request ownership is not proven for the active turn', async () => {
+    vi.spyOn(agents, 'primeWaitDependencyState').mockReturnValue('pending');
+    binding.activeTurnId = 'newer-turn';
+    binding.primeQuestionSeq = 5;
+    binding.end = { kind: 'turn_start', outcome: '', turnId: 'newer-turn', time: now };
+    vi.mocked(requestBelongsToActiveTurn).mockResolvedValue(false);
+    expect(await filePrimeWorkerWait(binding.conversationId, randomUUID(), [{ worker_id: 'worker-1', assignment_id: randomUUID() }], 'old-request')).toBeNull();
+    expect(await listInputs()).toEqual([]);
+  });
+
   it('treats a missing durable outbox as an empty first-run queue', async () => {
     expect(await listInputs()).toEqual([]);
     expect(await enqueueInput(input())).toMatchObject({ state: 'queued' });
@@ -175,6 +246,40 @@ describe('durable user input ownership', () => {
     expect(after?.state).toBe(state);
     if (held) expect(after?.error).toBe(held);
     else expect(after?.error).toContain('did not pick up this message');
+  });
+  it.each(['text', 'native-image'] as const)('preserves a cold desktop %s through slow readiness and starts pickup only on an actual offer', async kind => {
+    binding.finishEnabled = false;
+    const request = input(kind === 'native-image' ? { images: [{ name: 'a.webp', dataUrl: 'data:image/webp;base64,AAAA' }] } : {});
+    const row = await enqueueInput(request, undefined, { desktopStartup: true });
+    expect(row.transportIntent).toBe('browser');
+    now += 65_000;
+    resetInputForTests();
+    expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'queued' });
+    await noteInputStartupError(row.id, null);
+    expect(await pendingBrowserInputs({ offer: () => false })).toEqual([]);
+    expect(await pendingBrowserInputs({ readOnly: true })).toContainEqual({ id: row.id, conversationId: binding.conversationId });
+    expect((await listInputs()).find(entry => entry.id === row.id)?.browserEligibleAt).toBeUndefined();
+    now += 66_000;
+    expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'queued' });
+    expect(await pendingBrowserInputs({ offer: entry => entry.id === row.id })).toContainEqual({ id: row.id, conversationId: binding.conversationId });
+    expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ browserEligibleAt: now });
+    expect((await listInputs()).find(entry => entry.id === row.id)?.browserStartupUntil).toBeUndefined();
+    now += 59_999;
+    expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'queued' });
+    now += 1;
+    expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'failed', pickupFailedAt: now });
+  });
+  it('bounds the cold desktop grace when no companion ever offers and renews it on explicit startup retry', async () => {
+    binding.finishEnabled = false;
+    const row = await enqueueInput(input(), undefined, { desktopStartup: true });
+    await noteInputStartupError(row.id, 'Message queued. Browser startup failed: not ready');
+    now += 220_000;
+    expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'queued' });
+    await noteInputStartupError(row.id, null, { desktopStartup: true });
+    now += 209_999;
+    expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'queued' });
+    now += 1;
+    expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'failed', pickupFailedAt: now });
   });
   // 2026-11-03 (Mac): the person's Continue reached the page, which held it back because ChatGPT was
   // still answering; a minute later it failed as "the browser did not pick up this message".
@@ -929,16 +1034,44 @@ describe('durable user input ownership', () => {
     expect((await listInputs())[0]).toMatchObject({ state: 'sent', messageId: 'native-message' });
   });
 
+  it.each(['original', 'newer', 'rebound', 'after-turn'] as const)('only adopts the exact late-recorded turn for a pending immediate message: %s', async variant => {
+    binding.model = 'gpt-5.6-sol'; binding.activeTurnId = null;
+    binding.end = null;
+    let model: 'other' | 'unknown' = 'unknown';
+    configureInputDelivery({ applyAutomation: automate, changed, activity: () => ({ possible: true, exact: !!binding.activeTurnId, model }) });
+    const row = await enqueueInput(input({ mode: variant === 'after-turn' ? 'after-turn' : 'auto' }));
+    expect(row.directTurn).toBeUndefined();
+    expect(row.transportIntent).toBeUndefined();
+    now += 120_000;
+    binding.activeTurnId = 'late-turn'; model = 'other';
+    binding.end = { kind: 'turn_start', outcome: '', turnId: 'late-turn', time: variant === 'newer' ? row.createdAt + 1 : row.createdAt - 1 };
+    if (variant === 'rebound') binding.conversationId = 'conversation-b';
+    const offers = await pendingBrowserInputs();
+    if (variant === 'original') {
+      expect(offers).toEqual([expect.objectContaining({ id: row.id, directTurn: { id: 'late-turn', startedAt: row.createdAt - 1 } })]);
+      expect(await claimBrowserInput(row.id, 'page', binding.conversationId, true)).not.toBeNull();
+      expect(await authorizeBrowserInput(row.id, 'page', binding.conversationId)).toBe(true);
+    } else {
+      expect(offers).toEqual([]);
+      expect((await listInputs()).find(input => input.id === row.id)?.directTurn).toBeUndefined();
+    }
+  });
+
   // A message inside a tool result never reached the model on GPT-5.6/6 (#1231): Inject now goes
   // through ChatGPT's composer whenever the running turn takes a message, tool calls or not.
   it('sends an explicit Inject now into the running turn through the composer, tool calls or not', async () => {
     binding.model = 'gpt-5.6-sol'; binding.activeTurnId = 'plain-turn';
     binding.end = { kind: 'turn_start', outcome: '', turnId: 'plain-turn', time: 900 };
     binding.lastToolCallAt = 950;
-    const row = await enqueueInput(input({ delivery: 'tool' }));
+    const args = input({ delivery: 'tool' });
+    const row = await enqueueInput(args);
     expect(row).toMatchObject({ state: 'queued', transportIntent: 'browser', directTurn: { id: 'plain-turn' } });
     expect(row.delivery).toBeUndefined();
     expect(row.toolTurnId).toBeUndefined();
+    resetInputForTests();
+    expect(await enqueueInput(args)).toEqual(row);
+    await expect(enqueueInput({ ...args, delivery: undefined })).rejects.toThrow('Message id already belongs to different input');
+    expect((await listInputs()).filter(entry => entry.id === row.id)).toHaveLength(1);
     expect(await pendingBrowserInputs()).toEqual([expect.objectContaining({ id: row.id, directTurn: row.directTurn })]);
     expect(await offerToolInput(sessionId, binding.conversationId, 'later-call', now)).toEqual([]);
   });
@@ -2596,7 +2729,7 @@ describe('one silence delivery for a correction and its next checkpoint', () => 
     ]);
   });
 
-  it('rejects an image preparation whose retained exact turn changed during normalization', async () => {
+  it.each([false, true])('preserves native originals or refuses explicit injection when the exact turn changes during normalization (explicit=%s)', async explicit => {
     binding.model = 'gpt-6-pro'; binding.finishEnabled = false;
     binding.activeTurnId = null;
     binding.end = { kind: 'turn_end', outcome: 'completed', turnId: 'retained-mcp-turn', time: now, seq: 12 };
@@ -2604,9 +2737,118 @@ describe('one silence delivery for a correction and its next checkpoint', () => 
     configureInputDelivery({ applyAutomation: automate, changed,
       activity: () => ({ possible: true, exact: true, turnId: ++observations === 1 ? 'retained-mcp-turn' : 'replacement-turn', model: 'pro' }) });
     const image = await stagedImage();
-    await expect(enqueueInput(input({ attachments: [image], attachmentDelivery: 'tool' })))
-      .rejects.toThrow('active chat changed while preparing images');
+    const args = input({ attachments: [image], ...(explicit ? { delivery: 'tool' as const } : { attachmentDelivery: 'tool' as const }) });
+    if (explicit) {
+      await expect(enqueueInput(args)).rejects.toThrow('active chat changed while preparing injection');
+      expect(await listInputs()).toEqual([]);
+    } else {
+      const row = await enqueueInput(args);
+      expect(row).toMatchObject({ transportIntent: 'browser', requestedAttachmentDelivery: 'tool', attachments: [image] });
+      expect(row.toolImages).toBeUndefined();
+      expect(row.toolTurnId).toBeUndefined();
+      expect(await enqueueInput(args)).toMatchObject({ id: row.id });
+      expect(await offerToolInput(sessionId, binding.conversationId, 'replacement-call', now)).toEqual([]);
+    }
+  });
+
+  it('admits a staged image through native Send when the automatic tool hint has no exact turn', async () => {
+    binding.model = 'gpt-6-pro'; binding.activeTurnId = null;
+    binding.end = { kind: 'turn_end', outcome: 'completed', turnId: 'ended-turn', time: now };
+    configureInputDelivery({ applyAutomation: automate, changed, activity: () => ({ possible: false, exact: false }) });
+    const image = await stagedImage();
+    const args = input({ attachments: [image], attachmentDelivery: 'tool' });
+    const row = await enqueueInput(args);
+    expect(row).toMatchObject({ transportIntent: 'browser', requestedAttachmentDelivery: 'tool', attachments: [image] });
+    expect(row.attachmentDelivery).toBeUndefined();
+    expect(row.toolTurnId).toBeUndefined();
+    expect(await enqueueInput(args)).toMatchObject({ id: row.id });
+    expect(await pendingBrowserInputs()).toEqual([{ id: row.id, conversationId: binding.conversationId }]);
+  });
+
+  it.each([false, true])('never injects an old image into a newer turn (explicit=%s)', async explicit => {
+    binding.model = 'gpt-6-pro'; binding.activeTurnId = 'original-image-turn';
+    binding.end = { kind: 'turn_start', outcome: '', turnId: 'original-image-turn', time: now };
+    const image = await stagedImage();
+    const args = input({ attachments: [image], ...(explicit ? { delivery: 'tool' as const } : { attachmentDelivery: 'tool' as const }) });
+    const row = await enqueueInput(args);
+    expect(row.toolTurnId).toBe('original-image-turn');
+    resetInputForTests();
+    binding.activeTurnId = 'next-image-turn';
+    binding.end = { kind: 'turn_start', outcome: '', turnId: 'next-image-turn', time: now + 1 };
+    expect(await offerToolInput(sessionId, binding.conversationId, 'next-turn-call', now + 2)).toEqual([]);
+    const retained = (await listInputs()).find(item => item.id === row.id)!;
+    expect(retained.state).toBe(explicit ? 'failed' : 'queued');
+    if (!explicit) {
+      expect(retained).toMatchObject({ transportIntent: 'browser', requestedAttachmentDelivery: 'tool', attachments: [image] });
+      expect(retained.toolImages).toBeUndefined();
+      binding.activeTurnId = null;
+      binding.end = { kind: 'turn_end', outcome: 'completed', turnId: 'next-image-turn', time: now + 3 };
+      expect(await pendingBrowserInputs()).toEqual([{ id: row.id, conversationId: binding.conversationId }]);
+    }
+  });
+
+  it('starts native fallback pickup only after the replacement turn and archive hold release', async () => {
+    binding.model = 'gpt-6-pro'; binding.origin = 'worker';
+    binding.activeTurnId = 'old-image-turn';
+    binding.end = { kind: 'turn_start', outcome: '', turnId: binding.activeTurnId, time: now };
+    const image = await stagedImage();
+    const row = await enqueueInput(input({ attachments: [image], attachmentDelivery: 'tool' }));
+    binding.activeTurnId = 'replacement-turn';
+    binding.end = { kind: 'turn_start', outcome: '', turnId: binding.activeTurnId, time: ++now };
+    expect(await pendingBrowserInputs()).toEqual([]);
+    now += 120_000;
+    expect((await listInputs()).find(item => item.id === row.id)).toMatchObject({ state: 'queued', transportIntent: 'browser' });
+    expect(await pendingNativeAttachmentFallback(row.id)).toBeNull();
+    binding.activeTurnId = null;
+    binding.end = { kind: 'turn_end', outcome: 'completed', turnId: 'replacement-turn', time: now };
+    const archive = vi.spyOn(workerArchive, 'readyForWake').mockReturnValue(false);
+    expect(await pendingNativeAttachmentFallback(row.id)).toEqual({ id: row.id, conversationId: binding.conversationId });
+    expect(await pendingBrowserInputs()).toEqual([]);
+    now += 90_000;
+    expect((await listInputs()).find(item => item.id === row.id)?.state).toBe('queued');
+    archive.mockReturnValue(true);
+    expect(await pendingBrowserInputs()).toEqual([{ id: row.id, conversationId: binding.conversationId }]);
+    now += 59_999;
+    expect((await listInputs()).find(item => item.id === row.id)?.state).toBe('queued');
+    now += 1;
+    expect((await listInputs()).find(item => item.id === row.id)?.state).toBe('failed');
+    expect(outboxRetainsAttachment(image.id)).toBe(true);
+    expect(await markInputRetryRestored(row.id, new Set())).toBe(false);
+    expect(outboxRetainsAttachment(image.id)).toBe(true);
+    expect(await markInputRetryRestored(row.id, new Set([image.id]))).toBe(true);
+    expect(outboxRetainsAttachment(image.id)).toBe(false);
+    expect(await pendingNativeAttachmentFallback(row.id)).toBeNull();
+    await cancelInput(row.id);
+    expect(outboxRetainsAttachment(image.id)).toBe(false);
+  });
+
+  it('rejects over twenty combined native files and legacy inline images before admission', async () => {
+    const image = await stagedImage();
+    await expect(enqueueInput(input({
+      attachments: Array.from({ length: 20 }, () => image),
+      images: [{ name: 'inline.webp', dataUrl: 'data:image/webp;base64,AA==' }]
+    }))).rejects.toThrow('Attach up to 20 files per message');
     expect(await listInputs()).toEqual([]);
+  });
+
+  it('offers a worker native attachment after the exact recorded turn and checks archive custody at claim and Send', async () => {
+    binding.model = 'gpt-6-pro'; binding.origin = 'worker'; binding.activeTurnId = 'worker-turn';
+    binding.end = { kind: 'turn_start', outcome: '', turnId: binding.activeTurnId, time: now };
+    const image = await stagedImage();
+    const row = await enqueueInput(input({ mode: 'after-turn', attachments: [image] }));
+    expect(await pendingBrowserInputs()).toEqual([]);
+    binding.activeTurnId = null;
+    binding.end = { kind: 'turn_end', outcome: 'completed', turnId: 'worker-turn', time: ++now };
+    const archive = vi.spyOn(workerArchive, 'readyForWake').mockReturnValue(true);
+    expect(await pendingBrowserInputs()).toEqual([{ id: row.id, conversationId: binding.conversationId }]);
+    archive.mockReturnValue(false);
+    expect(await claimBrowserInput(row.id, 'page', binding.conversationId, true)).toBeNull();
+    archive.mockReturnValue(true);
+    expect(await claimBrowserInput(row.id, 'page', binding.conversationId, true)).toMatchObject({ attachments: [image] });
+    archive.mockReturnValue(false);
+    expect(await authorizeBrowserInput(row.id, 'page', binding.conversationId)).toBe(false);
+    archive.mockReturnValue(true);
+    expect(await authorizeBrowserInput(row.id, 'page', binding.conversationId)).toBe(true);
   });
 
   async function bundle(manual: Partial<InputArgs> = {}, checkpoint: Partial<InputArgs> = {}) {
@@ -2624,6 +2866,16 @@ describe('one silence delivery for a correction and its next checkpoint', () => 
     now = listenUntil;
     return { head, later, correction };
   }
+
+  it('does not combine native files above the aggregate upload limit', async () => {
+    const file = await stageInputAttachment({ text: 'Correction file' }, new Set());
+    const large = { id: randomUUID(), name: 'large.bin', mimeType: 'application/octet-stream', size: MAX_ATTACHMENT_BYTES };
+    const { correction, head } = await bundle({ attachments: [file] }, { attachments: [large] });
+    const claim = await claimBrowserInput(correction.id, 'page', binding.conversationId, true);
+    expect(claim).toMatchObject({ attachments: [file] });
+    expect(claim?.companionInputId).toBeUndefined();
+    expect((await listInputs()).find(row => row.id === head.id)?.state).toBe('queued');
+  });
 
   it('keeps scheduled rows out of silence selection so an ordinary after-turn row owns the pickup', async () => {
     binding.model = 'gpt-6-astra'; binding.finishEnabled = false; binding.activeTurnId = null;

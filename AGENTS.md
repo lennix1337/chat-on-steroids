@@ -172,8 +172,8 @@ service-worker lifetime, and local session vs frontend id are recurring sources 
 | Process manager | Running app's live/unread process sessions. | Process survival across a full app restart. |
 | UI/local preferences | Drafts, expansion, theme/language/width as implemented. | Send receipts, task completion or tool permission. |
 
-`durable.ts` provides queued temp-file→rename publication, not a database-grade power-loss/fsync
-guarantee. `writeDurableNow()` is the required barrier before an acknowledged control transition
+`durable.ts` flushes the temporary file before queued rename publication; it is not a database-grade
+transaction or a guarantee that the parent directory entry survives power loss. `writeDurableNow()` is the required barrier before an acknowledged control transition
 or browser side effect. Per-file queues allow independent writes; cross-file semantic ordering
 must be explicit in the caller. Missing/corrupt auxiliary state logs and reads as null so the app
 can start; authority ledgers can opt into strict reads, where only a missing file is empty
@@ -812,6 +812,9 @@ the derived request upgrades or replaces it and disables a contradictory key. Re
 retain `providerSessionAnchor`; these canonical call shards use the existing repair path to
 upgrade or relocate provenance and assets. The derived `providerSessionToolCalls` count bounds
 which sessions need that repair. History migration never promotes these calls to native proof.
+Separately, the `agents` broker accepts the validated scoped key itself as a provider-session
+principal when no page proof exists (ChatGPT Desktop has no page): see the broker section below.
+It never becomes a `conversationId`, transcript proof or Trust/Block subject.
 Known native requests reusing an already learned key skip the provider-admission queue without
 new writes. New bindings and derived owners stay serialized behind their durable commit;
 another chat's slow write cannot delay the known native path. Provider-session admission is
@@ -1011,7 +1014,7 @@ ordinary-tool custody but cannot invent a request plan or worker family.
 A request-owned family answers only to that request. Clients such as Codex send every tool call as a
 new request, so a later call is outside it: every refusal that would say AGENTS_BUSY (or "call spawn to
 start one") to a caller known only by its request id says AGENTS_NO_CHAT instead (`NoChatError`, a
-subclass): no ChatGPT chat identified, the run is out of reach, do not spawn again (#1841). It also
+subclass; a caller with a valid provider-session key is not request-only and owns its own family): no ChatGPT chat identified, the run is out of reach, do not spawn again (#1841). It also
 says that a chat open in another computer's browser is reached through that computer's Core (#2172): the
 Core of a computer whose browser does not hold the chat cannot identify it. The spawn
 reply of a request-owned prime (`primeOwnerSentence`) says the same up front and drops the "results arrive
@@ -1759,6 +1762,11 @@ for pruning after 24 hours. It does not take the outbox lock while staging; vali
 the file's age to cover admission until the row is published. Releasing the last reference makes
 an expired file eligible again. A chat other than the open one that holds a draft shows
 a pencil mark on its sidebar row, and removing a chat removes its saved draft.
+If admission is refused, restore the original text/files only into an unoccupied draft of
+that owner. A newer draft or edit remains untouched; the refused input is retained as a
+window-local Retry/Dismiss notice with its staged files. Removing a project moves its ordinary
+draft to the unfiled composer only when that destination is empty; otherwise the displaced
+text/files have a separate window-local recovery notice, without merging the two messages.
 
 The chat composer and queued-message editor have no HTML character cap. Send and queue edits
 share the existing 96,000-character message admission ceiling; prepared delivery additionally
@@ -1823,9 +1831,18 @@ Cancellation revokes both the outbox row and its transient startup controller; s
 startup and explicit retries before they can wake a browser later. Both sends and retries pass their
 controller and a live queued-row check to the shared browser startup authority. It revalidates
 after the process query, so cancellation, shutdown or a browser claim during that query prevents
-an OS launch without changing absence-episode deduplication. Startup failure leaves the
-same queued input and an explicit retry action. An ordinary automatic browser input that was
-never claimed within sixty seconds carries a pre-Send pickup-failure timestamp. The bridge's
+an OS launch without changing absence-episode deduplication. A cold authored opening uses the
+same native Project or branch source as the companion's warm opening, and an unlinked Project
+starts only an unmarked browser home. The companion elects marked Project and branch tabs only
+on their correct native surfaces, retaining the Project identity in the election. Either URL
+marker (query or fragment) can identify the same empty opening page. A successful OS handoff
+does not establish companion readiness: wait for authenticated wake or fresh HTTP presence,
+with a 65-second bound after wake and cancellable listeners. Startup failure leaves the same
+queued input and an explicit retry action. Explicit desktop startup has a durable 150-second
+grace for connector and companion startup; its pickup clock starts at the first eligible offer,
+or a bounded absent-browser deadline follows the grace. A refused companion poll and read-only
+claim inspection never start pickup clocks. An ordinary automatic browser input that was
+never claimed within its sixty-second pickup window carries a pre-Send pickup-failure timestamp. The bridge's
 bounded recovery sweep may requeue that same UUID once, after two minutes and before the input is
 thirty minutes old, only when Automatic Continue still allows recovery, its exact session/chat
 binding is idle and no newer user input or competing row exists. Attachments, workflow/automation
@@ -1941,6 +1958,8 @@ plain names. ChatGPT records a connector's calls under the exact name typed (cal
 `shared/input.ts` owns immediate-input versus queued-follow-up classification for both main
 and renderer. A native upload converted from `auto` to `after-turn` retains `requestedMode=auto`:
 show its pending delivery and Cancel control, never a task editor that main would reject.
+When explicit Inject now text is routed to the native composer, `requestedDelivery` retains
+the original choice solely for exact UUID admission replay, never for transport eligibility.
 
 Browser delivery elects one exact tab/document/epoch and checks the right existing conversation
 or fresh-chat ownership. New-chat reuse requires a visible composer before election and after
@@ -1948,7 +1967,7 @@ native preparation; unavailable surfaces are skipped so the first send can open 
 A failed native preparation can grant the existing pre-send fallback, before marking readiness.
 Before claiming an input it waits for a visible composer; a mounted
 editor hidden behind a dialog leaves the input queued in its elected tab. It confirms
-model/effort, inserts the full text, uploads native files,
+model/effort, confirms native uploads on the untouched composer, then inserts the full text,
 rechecks composer and attachment nodes, crosses app authorization, then **rechecks again after
 every await before Send**. Native stable user-message and conversation identity establish
 acceptance. Composer insertion, button disappearance and a local “sent” variable do not.
@@ -2235,8 +2254,12 @@ transport; receipt loss cannot justify switching to browser Send.
 Renderer/browser receive opaque ids, names, sizes, MIME and bounded previews, never source paths.
 Up to 20 files and 512 MiB total per message are locally admitted; provider limits can still
 reject an upload. Staging has a 2 GiB quota, serialized pruning/admission, and preserves outbox-
-retained bytes. A failed multi-file staging batch removes its own completed originals and metadata
-under the staging lock, never earlier drafts/outbox members; failed rollback removals are logged.
+retained bytes, including failed or cancelled delivery notices that can still be retried.
+Restoring a retry transfers retention to the renderer's acknowledged draft references and
+durably retires that notice without changing its delivery evidence. A failed multi-file staging
+batch removes its own completed originals and metadata under the staging lock, never earlier
+drafts/outbox members; failed rollback removals are logged. Partial mixed clipboard/disk drops
+and stale draft imports discard their unreferenced staged originals.
 Thumbnails do not modify originals or prove provider upload success.
 Image clipboard data and file drops anywhere in the window target the currently visible chat
 draft; the Folders card keeps its explicit folder-drop owner, and ordinary text paste/drop keeps
@@ -2245,15 +2268,32 @@ generation. Navigation, Send, accepted planning and retry replacement retire tha
 late file cannot attach to a later draft, while ordinary edits and parallel imports remain valid.
 
 Bridge chunks are bounded to 512 KiB and require the exact pre-send claimed input and attachment
-membership. Native upload completion and final provider submission are separate checks.
-Explicit image injection freezes `attachmentDelivery: tool` plus normalized `toolImages` in
+membership before and after reading; the extension also rechecks the elected tab/document.
+Transient chunk failures have bounded retry, while a revoked claim or changed target cannot
+retry into another chat. Native upload completion and final provider submission are separate checks.
+Wait for a unique compatible upload input and a valid untouched draft before dispatching its
+single change event. During upload, a temporarily empty remounted composer waits for the original
+text to return within the existing upload deadline; a fresh or known app-owned replaceable draft
+may also hydrate empty. Only the untouched draft and exact attachment controls can authorize Send;
+trusted edits in a replacement form, changed text or lost target refuse it.
+Editor/wrapper focus and caret navigation alone are not edits. Actual trusted edits are reported
+separately from a provider draft change. Repeated original filenames may match
+distinct native collision-renamed tiles only in the same untouched upload, without ambiguity.
+Image injection freezes normalized `toolImages` and its exact turn in
 the same outbox row, preserving authored attachment IDs for idempotent retries. Staging owns
 the bounded original reads; `input-images.ts` fully decodes at most 12 MiB/30 million pixels
 per source and normalizes to WebP within 1600x1600 and the existing encoded-image limit.
-The exact active owner is rechecked after preparation. A tool-only input never falls back to
-a native browser message; existing outer-result offers and receipts own delivery. History
+The exact active owner is rechecked after preparation. Explicit tool delivery never falls back
+to native browser delivery. An automatic image-delivery hint can instead use the staged originals
+in the same conversation when injection is unavailable, but only before any tool handout;
+the original hint remains part of the retry identity. No image injection may cross turns.
+An automatic fallback can wake the preferred browser for the same conversation if no companion
+is connected. Native pickup time does not count while a worker is busy or held for archive recovery;
+worker after-turn attachments require their recorded completion boundary.
+While an opening is awaiting binding, another Send must not reserve a second chat from that
+composer; keep the next draft and the cancellation path available. History
 records the normalized assets once, without duplicating thumbnail cards. Legacy `images`
-remain supported under the same combined four-image and queue limits. Never send a path or
+remain supported under the same combined ten-image injection and queue limits. Never send a path or
 reference while implying its bytes reached ChatGPT.
 
 Delivered-input history commits the canonical message before optional image storage.
@@ -3037,6 +3077,10 @@ Fresh worker/resume commands also project their exact created-tab custody and cu
 retains its custody until load completes, which wakes the same maintenance owner. The first
 registered document pins the grant; foreign markers/routes, replacements, retirement and expiry
 cannot inherit it. A bound conversation uses ordinary live-chat policy, not the old command marker.
+For a Project resume, the elected tab initially displays the source conversation, not the
+destination. Its exact marked source route and matching Project home retain opening protection
+until destination promotion; duplicate-chat pruning must not retire this opening. This grants
+rendering and discard protection only, not authorization to insert or send the handoff.
 Chrome can emit loading+URL for a same-document history change. The background owner uses a
 bounded, document-targeted scripting read of the new location and Chrome's InjectionResult
 document/frame identity before preserving that route. The existing policy must still approve
@@ -3197,6 +3241,41 @@ a different lifetime from MV3 suspension (§2).
 seconds for durable acceptance. Timeout preserves the observations for later retry; it does
 not acknowledge them or change the ordinary ten-second request budget. The HTTP server's
 request-body/header limits remain separate from the receipt wait. Tests: `extension.test.ts`.
+
+HTTP deadlines cover the complete response, including JSON decoding; malformed/truncated
+replies are not acceptance. Discovery is single-flight per connection generation, probes
+fallback ports in bounded groups, and preserves configured preference. A stale reply cannot
+change a newer connection's pairing or port. Page-to-worker IPC deadlines are 25 seconds for
+registration, 45 for ordinary requests, 150 for journal/bind/goal draft, and 240 for goal open.
+`worker_reply_timeout` means the outcome is unknown, not that a mutation failed or may be
+repeated. Document registration epochs never regress. Re-register on lost registration before
+the next request; do not silently replay a mutation. Exact original-route close evidence is
+the exception to the live-page epoch check, not an authorization to bind a newer document.
+
+Connection writes are serialized/coalesced, and a concurrent explicit Connect shares the
+one credential rotation; authenticated calls wait for that rotation instead of using its
+old token. Disconnect revokes the in-memory intent before optional debugger cleanup.
+Non-object JSON envelopes are never accepted as bridge receipts. Desktop-input offers
+wait at most eight seconds for a page reply and then may re-offer only the same elected
+UUID using existing bounded retry delays. The page serializes the complete incoming
+offer, including its asynchronous preflight, independently of the native editor lease.
+Before/after attachment reads, a timed-out Chrome tab snapshot is retryable uncertainty,
+not proof of navigation or permission to return bytes. Placement and connector preference
+caches use bounded latest-value write slots, not the delivery-critical maintenance flight.
+
+Journal batches retain exact worker, command and project provenance; equal sequenced events
+may be deduplicated only within the same identity. Once observation custody is durable, its
+slow HTTP delivery must not hold the document's Stop/command election lock. Close observations
+cannot overtake pending evidence from their route.
+
+Under pressure, the 4,000-entry/4 MiB journal compacts proven superseded streaming snapshots,
+preserving the first and latest/final observations, exact route/document/turn/message identities,
+metadata promotions and lifecycle barriers. In-flight HTTP batches are protected. Diagnostic
+and unfinished observations yield before essentials; if pinned rows and gap markers prevent
+admission, the page retains custody and retries. The page's separate 400-entry/8 MiB queue
+also prioritizes finals and turn evidence and fences coalescence by navigation and identity.
+Both queues are bounded: genuine losses remain explicit, and neither promises retention through
+an entire browser restart or indefinite disconnection. Never infer missing content from a gap.
 
 An idle composer or missing Stop button alone does not prove a completed answer. Turn state
 combines native message/terminal evidence with exact user/assistant identities and live tools.
@@ -3479,7 +3558,19 @@ not permission to add more startup openers.
 Chromium browser/profile separate from ChatGPT account state. Use the selected browser's
 process evidence; a disconnected bridge or sleeping MV3 socket does not prove it is closed.
 OS wake launches require positive process absence and coalesce within one absence episode.
+Observing the launched process alive ends that episode even before extension authentication.
+The explicit automatic connection preference also wakes the selected external browser at app
+startup, through the same absence probe and deduplication, after the bridge is listening.
 The socket is a heartbeat/wake path; HTTP remains command/evidence authority.
+One authenticated ping at a time, every 20 seconds, with a 25-second response deadline;
+unsolicited pongs do not renew liveness. Stale or backpressured peers are retired before wake
+writes, and write errors affect only the failing peer. The extension's 50-second server-frame
+watchdog and reconnection are independent of journal/ACK drains. Stop is offered before optional
+maintenance; preference/keep-awake/layout flights and bounded route-specific repair flights
+must not delay unrelated existing-tab delivery. A failed/timed-out tab scan is unknown, not
+proof of absence. Uncertain window creation/adoption retains its existing shared custody.
+Bridge transport health reports bounded numeric timings and counts, without tokens, prompt
+content or conversation identifiers. Wake latency is not provider Send confirmation latency.
 Activity wakes (`wakeActivityWork`) reuse the same authenticated `/wake` transport with
 `activity` or `activity:<conversationId>` topics: discrete and streaming updates are
 microtask-coalesced and rate-limited at a `200 ms` per-target cadence (plus a combined
@@ -3515,9 +3606,21 @@ not (a blocked chat kept one for hours on 2026-10-28). An app that sends no `inp
 the old rule: any id in `inputOpeningIds` holds it. `/extension/update` re-checks at the last moment
 and answers `{ ready: false, hold: 'sending' }` while any message is in browser delivery or any claim
 is still deciding (past the reload check, e.g. waiting for the send check); once it answers
-ready, `/input/claim` from that browser (`x-extension-browser`) hands out nothing for 20 s (checked
-again right before the claim takes its message), and the
-extension's `deliverDesktopInputs` starts nothing while its reload is pending.
+ready, `/input/claim` from that browser (`x-extension-browser`) hands out nothing for up to 20 s (checked
+again right before the claim takes its message), and the extension's `deliverDesktopInputs` starts nothing while its reload is pending.
+The same barrier withholds new placement/revival offers and returns a retryable refusal for command redemption;
+an authenticated request from the offered build ends it immediately. `commandInFlightIds` separates
+leased commands, wakes and Stops from commands still queued, and `/extension/update` rechecks command
+transitions and claims before preparing the update. Pending observations and departures are not
+themselves active work: the extension transfers the existing bounded journal and close outbox through
+one temporary pairing-scoped local checkpoint, persists receipt/election custody, and verifies that
+neither snapshot changed before spending the short reload permit. An interrupted cut keeps the live
+session journal authoritative; a completed reload restores the checkpoint before admitting events,
+then removes its temporary local copy. Restored departures recheck current Chrome presence, and
+parked provisional rows retain the old document identity rather than borrowing a recycled tab number.
+An ambiguous parked command Send receipt still holds the update. Storage failure or a changed
+snapshot defers the cut without discarding pending rows. An automatic reload restores recorders and
+immediately resumes maintenance on the new build.
 An answering ChatGPT page (`clf-recorder-ping` busy) holds the update as `chat-busy` for at most
 30 minutes per offered build (`CHAT_BUSY_UPDATE_AFTER_MS`; the start is kept in `storage.session` as
 `extensionUpdateBusySince`, so a worker restart does not reset it). After that the update goes ahead at
@@ -3862,6 +3965,11 @@ tab that is loading, temporarily unreachable or user-closed does not authorize a
 Extension elections/opening checkpoints survive suspension; deferred command ACK custody also
 survives browser restart. Persist receipt intent before removing the queue entry, and clear it
 only after the app acknowledges it. A lost receipt must not repeat a potentially sent message.
+An unclaimed opening held by a now-refused older companion can be offered to a current build;
+the exact outbox claim/authorization still owns Send. A wake coalesced during a failed maintenance
+pass triggers at most one immediate rescan, without refunding ambiguous creation authority.
+Placement-only tab/group reads have a bounded wait; a known-source fallback may open once
+before any creation attempt, never after ambiguous creation.
 The existing extension discard-custody record retains a created worker/resume tab's command id
 through its first conversation promotion. App `/status` publishes live command ids from the
 command ledger; retirement, foreign navigation or the 30-minute protection ceiling releases that
@@ -3909,6 +4017,24 @@ existing session metadata and withdraws every unexecuted browser repair. It revo
 silence inputs while retaining authored input, continuation tickets, exact request ownership
 and confirmed repair receipts. Exact running or newly started MCP work remains visible until
 its normal activity deadline, but cannot wake workers, clear departure or grant browser recovery.
+When an existing page reconnects after an app restart, restore the exact unfinished MCP-backed
+turn's activity from the persisted call time, not the time of its poll. A historical turn whose
+last call is at least an hour old does not acquire startup recovery authority.
+On unexpected wake-channel closure, the paired companion retries the existing authenticated
+bridge with a 1–30 second exponential backoff (the existing maintenance alarm is the suspension
+fallback). After an authenticated server frame it expedites activity pulls in already-open
+ChatGPT pages, without opening a chat, reloading a page or authorizing Send. Explicit disconnect
+and an extension reload veto this retry. The desktop remembers the exact selected bound local session
+in its retained UI storage; startup verifies an off-page ID before selecting it without granting
+new browser-follow authority. Explicit
+selection/New Chat wins over delayed restoration, and a confirmed missing session clears the
+saved selection rather than substituting a different chat.
+Installer launches restore a previously active connection only for the same connection profile;
+explicit Disconnect withdraws that intent, while process shutdown does not. Ordinary launches
+still honor the auto-connect preference. An explicit --resume-connection installer argument
+supports migration from older builds without a saved intent, and is forwarded to the new app.
+A replayed journal can attach the recorder first but cannot itself prove live page presence;
+the first subsequent activity poll consumes that restoration opportunity once.
 All automatic error/no-tab/stalled/attribution, silence, Goal/queue and compaction pickups remain
 suspended until a real page return. This is local departure, not a fabricated provider turn end.
 MCP results, broker reports, generic session reattachment and old page reads cannot clear the
@@ -3936,6 +4062,9 @@ each report with the missing-tab decision minus the close side effects — same 
 bounded reload of the exact tab under the shared cooldown, retired by its first real activity. A
 deferred worker revival likewise reloads a discarded exact tab rather than reading its dead page
 as proof the tab is still there. An idle chat with nothing owed is deliberately left asleep.
+Reconciliation of deferred revival markers applies only to the marker instances sent in that
+HTTP request; a newer marker stays pending and a removed marker cannot open, reload or receive
+a revival after an asynchronous tab scan or restoration.
 Provider access-limit notices preserve only an active Goal/Loop's existing exact session/turn
 recovery grant. They neither renew its deadline nor discard a pending/spent repair or postpone
 Goal pickup. Genuine new work in the same batch keeps its ordinary rearming authority, and an
@@ -4206,10 +4335,23 @@ awaiting-summary -> awaiting-chat -> claimed -> committing -> committed
    latest convenient assistant text. Once the authored handoff anchor is durable (`sent`), binding
    it lets the bridge capture from the recorder's bounded interval after that anchor (store
    `readHandoffResponse`): exactly one local generation, its latest boundary a completed
-   `turn_end`, exactly one nonempty final. That outranks the mounted Fiber shape, which can
+   `turn_end`, exactly one nonempty final. A durable final or completed turn observation also
+   triggers the same capture directly, even when they arrive in separate batches, without
+   delaying the journal ACK or requiring another source-page poll. A repeat of the exact bound
+   anchor after capture returns the stored handoff; a different anchor is refused.
+   A journal final below the minimum does not abort the ticket before independent exact-page
+   capture can arrive. A page refusal stores its actual reason and cannot cancel an already
+   captured handoff. New summary submissions must name the transaction's exact source chat;
+   an exact committed destination may only acknowledge the existing handoff again.
+   Browser placement collection belongs to the exact command in flight, not a shared conversation flag.
+   That outranks the mounted Fiber shape, which can
    lose the terminal when ChatGPT remounts a long answer under another assistant id. A second
    generation for the same user message (Retry/regenerate) fails closed; never pick the
-   newest final. After #1205 resolves the native GPT-6 `dil` reference to its
+   newest final. A recorded browser observation-loss marker covering assistant/user messages or
+   turn boundaries in that interval also prevents journal-only capture. The exact source page
+   can still supply its independently proven final; a generic successful HTTP reply is not
+   custody unless `data.stored === true`, and navigation invalidates the pending source capture.
+   After #1205 resolves the native GPT-6 `dil` reference to its
    `fallbackMarkdown`, large stable finals can still have more than 120k of
    rendered HTML. The page attaches a bounded (256k), escaped visible-text
    rendering only with a unique, exact native/Fiber/selection message owner;
@@ -4233,7 +4375,14 @@ awaiting-summary -> awaiting-chat -> claimed -> committing -> committed
    metadata. Legacy handoffs remain readable. On restart, a versioned handoff
    whose provenance contradicts its WAL continuation cannot repair or resume a pre-commit move;
    a durable rebind that already landed is never rolled back because of later handoff-file
-   damage. Preparing a brief does not yet publish a rebind.
+   damage. Preparing a brief does not yet publish a rebind. The same saved handoff includes a
+   checkpoint with the saved plan, open user-request IDs and bounded exact source-call metadata;
+   it retains the complete captured authored brief if the replacement prompt is clipped.
+   `session_context` (read permission and exact current session required) retrieves that brief in
+   chunks, preferring the committed resume, searches approved local project documentation with
+   source locations and content hashes (not an automatically learned memory database), or returns
+   recent recorded quality evidence and local timings. Recorded success is not independent review
+   or proof of current source validity.
 4. **Elect B and commit.** Destination creation/claim has one opening owner. B opens in the
    browser that holds A: the capture reply places it beside the capturing page, and a resume
    queued with no page waiting is offered to a browser still reporting A open (§13). Only when
@@ -4261,8 +4410,9 @@ again with the abandoned run's project, records the source request as already se
 asked of ChatGPT), and `attachSummary` writes a fresh handoff with the same text bound to the
 new token. Claim, commit, restart recovery and provenance then work unchanged; a failed attach
 aborts the new run. Timeline `handoff` events carry an optional `continuation` token so the
-reopened run's row owns its handoff; the reuse button is shown only on the newest Compact &
-Resume row.
+reopened run's row owns its handoff; the reuse button is shown only on the newest eligible Compact &
+Resume row. A later abandoned attempt with no saved handoff or resume does not hide the earlier
+valid summary; active attempts and newer handoffs still supersede the offer.
 
 **A Compact & Resume ChatGPT never answers.** `SessionControlsView.lastSummary` (`{ handoffId,
 createdAt, earlierChat }`) is set once a continuation has waited in `awaiting-summary` without a
@@ -4275,7 +4425,17 @@ never came, five minutes after a page confirmed its hourly reload and that also 
 reload only earns another hour; a transport error never brings it forward) (#2184); a chat without them is never moved by itself.
 The new ChatGPT chat joins the same session, as after any Compact & Resume.
 
-Restart restoration must converge on that same committed projection. A persisted send attempt
+Restart restoration must converge on that same committed projection.
+Every continuation mutation shares the ledger's write queue from snapshot creation through
+in-memory publication; per-token checkpoint locks alone cannot protect a whole-ledger snapshot.
+Background snapshots enter that same ordering and materialize only at their write boundary.
+Restore visits every valid entry, applying the existing time-based retention instead of silently
+dropping live obligations after the first 32 rows. New handoffs retain the source's exact native
+Project identity, so reopening a saved summary does not rely on a terminal WAL row still being
+retained. The reopen rechecks its session, latest summary and absence of concurrent admission.
+Automatic cancellation and saved-summary fallback use the exact originating token and recheck
+the permitted state under the checkpoint lock; a newer ticket or completed destination wins.
+A persisted send attempt
 can outlive a transport command; expiration releases transport, not permission for another
 blind Send. Automatic tickets can wait indefinitely before the request was sent and retain a
 six-hour sent-request window; manual transport is shorter (ten minutes). Pickup budgets depend
@@ -4335,6 +4495,10 @@ stays null and is never reconstructed from a later change in A.
 An expired automatic browser command durably releases only its own unattempted destination
 claim before command retirement. Redeem, destination checkpoints and retirement serialize
 through command custody; checkpoints also prove the exact document owner and WAL claimant.
+When browser identity and native tab ID are available, redeem durably binds the resume to
+that browser/tab before returning its text. A reload in that tab can replace its document
+before Send; another tab or browser cannot take over that lease. Legacy unscoped requests
+cannot take over a scoped lease. Once Send is attempted, the existing dispatch fence applies.
 Attempted/ambiguous sends retain their fence. A committing transaction or failed durable
 retirement grants no immediate delivery retry. A loading destination can checkpoint only on
 its owned URL; a foreign pending route remains ineligible.
@@ -4365,7 +4529,23 @@ Native ChatGPT Project destinations enter through the source chat's exact native
 link. The provider may move that control between top-level shells, so
 `chatgpt-dom.js::enterProject` identifies it by exact same-origin Project target rather than a
 header/banner wrapper, excludes transcript/extension/hidden-kept-page links and requires one
-visible candidate. The link alone is not readiness: the source editor must be mounted, empty,
+visible candidate. Candidate scans filter by exact Project id before style and route checks.
+If none is visible, the entry can reveal the native sidebar once, expand a uniquely identified
+collapsed Projects section (native create marker and contained ARIA-controlled target), and expand
+the unique visible collapsed row for that exact Project once, then look for the exact link again.
+Hidden, inert, disabled or ambiguous controls do not authorize clicks.
+If the exact native Project row itself opens the Project home instead of revealing a link,
+that navigation enters the same destination-readiness phase. It still requires the exact home,
+no displayed source turns and an empty, ready editor; a foreign route or draft is refused.
+If the ready source exposes zero eligible Project links until its deadline, and its actual
+scoped URL proves the exact recorded Project and source conversation, the same marked tab may
+replace its route with that Project's home. This happens before destinationAttempt. The new
+document redeems the same command with its Project id (the bridge checks it before leasing),
+then independently proves the exact empty Project home and repeats the pre-Send checks.
+Generic source routes, foreign Projects, drafts, attachments and ambiguous links do not authorize
+this navigation. When opening retries enter hourly backoff, the control and timeline disclose
+that the brief is saved and the next opening is waiting instead of implying continuous loading.
+The link alone is not readiness: the source editor must be mounted, empty,
 idle and attachment-free before the one click. Source readiness has a bounded 60-second phase;
 the native transition then gets its own bounded 12-second phase. Destination proof requires the
 exact Project home, a connected ready editor and no displayed source turns. ChatGPT keeps the text of a
@@ -4373,15 +4553,18 @@ message sent from a Project home as that home's draft and restores it on every l
 is not the rule: an editor holding only text the app typed itself is emptied first (up to three times). That
 means a Compact & Resume brief, or the first message of an app chat (its `[[COS_CONTEXT:n]]` block), unchanged,
 optionally followed by the label of one of this installation's connector names (the mention); both are
-recognised from fingerprints kept in the page's storage (`clf-typed-briefs-v1`, 48 entries: a Compact & Resume types two texts). The handoff request (its
+recognised from fingerprints kept in the page's storage (`clf-typed-briefs-v1`, 512 entries: a Compact & Resume types two texts). The handoff request (its
 `[[CLF-HANDOFF:…]]` marker) is the app's own text too: ChatGPT can put the one it just sent back into the source chat's
 composer, and the entry empties that draft before its click like the Project home's (2026-11-14; its timeout reason is
 `source-ready-timeout:last=source-not-ready:draft=<kind>:clears=<n>:chips=<n>`; the source chat and the Project home each have their own three clears, so a draft restored in one never spends the other's). Anything a person
 added stays and the entry fails as before (2026-11-12: every Compact & Resume in a Project failed after a chat
 had been started there through the app). The mention a restored draft ends with is a chip that names the app as
 it is called now, so a chip whose app id (`app-mention-path`) is one this installation proved to be its own is
-read as not there, whatever its label (an app renamed in ChatGPT); another app's chip is text and keeps the draft
-(#2159). A timeout in this step says what kept the editor, without any of its text:
+read as not there, whatever its label (an app renamed in ChatGPT). This also accepts the exact Core path
+chosen for that bootstrap. Only one trailing owned chip with a fingerprint-matched brief is eligible;
+a foreign chip, additional chips, or appended text keeps the draft (#2159). Entry and the post-picker
+bootstrap require an attachment-free editor; the latter rechecks readiness before insertion and
+does not overwrite an unrecognised draft. A timeout in this step says what kept the editor, without any of its text:
 `transition-timeout:last=composer-not-ready:draft=<kind>:clears=<n>:chips=<n>`, `kind` one of `no-editor`,
 `readonly`, `busy`, `attachment`, `empty`, `other`, `brief-own`, `brief-foreign`, `context-own`, `context-foreign`
 (`…-own` with `clears=3` means the app knew the draft and ChatGPT kept putting it back). When the draft is one of
@@ -4392,15 +4575,21 @@ adds), how many briefs this page remembers typing, and the lengths of the four n
 same way. Numbers only, no text of it. They are clues, not proof: `typed=0`, or no listed length near `len`, points
 at a draft this page never typed (another window, an emptied storage) but an older brief is not listed, and a draft
 that was edited a lot looks the same; a length a little off a listed one points at ChatGPT giving it back changed.
-User interaction,
-cancellation or a foreign route revokes the attempt; no extra tab compensates for a missing result.
+Passive focus, selection and caret navigation do not revoke Project entry; actual trusted edits,
+control activation, cancellation or a foreign route do. No extra tab compensates for a missing result.
 When an automatic Compact & Resume's page acks `project-entry:source-ready-timeout…` or
 `…transition-timeout…` (nothing sent), the bridge releases that attempt's destination claim
 (`releaseContinuationDestinationSendNow`) instead of aborting, logs it, and the next opening pickup
 offers the same brief again (#1882: ChatGPT limiting history or a region change made the Project open
-late, and the written brief was thrown away). A manual press, a user interruption or any other
+late, and the written brief was thrown away). A confirmed missing-link or unchanged-source-route
+timeout makes the next existing opening pickup due after 30 seconds rather than a quarter hour,
+within the same three-pickup budget. Foreign drafts, uncertain dispatches and the hourly recovery
+cadence are not accelerated. A manual press, a user interruption or any other
 failure still aborts. After its three quick opening pickups an automatic ticket tries once an hour
 (`AUTOMATIC_OPENING_SLOW_MS`, logged once): while open it owns the chat's recovery, so it must not stop.
+During writing, strictly increasing bounded progress reported for the exact sent source anchor
+defers the next reload by a writing-pickup interval without refunding attempts. Duplicate, lower,
+invalid or unrelated progress cannot extend it; a lost stream keeps its expedited recovery.
 A dispatched new-chat send (`destinationSend` `dispatched-unresolved`) is never replayed, so no pickup is queued for
 it; while no browser attempt is out, each quarter hour still counts as one of the three opening pickups (logged:
 "its new chat has not reported back"). After them, an automatic ticket of a chat with Goal or Loop on ends and the chat
@@ -4409,8 +4598,10 @@ ticket (#2184: the Goal chat stood idle for the ticket's six hours). A destinati
 (`sent`) exists and is never replaced; a chat with Goal and Loop off keeps the hourly try and says why it does not
 continue. The old ticket ends before the successor opens: if the app stops between the two, the ended
 ticket owns nothing and the chat's next automatic ticket files as after any ended ticket.
-One exception, measured: a replacement tab opens the source at `/c/<id>` and ChatGPT rewrites that
-route twice (`/g/<project>/c/<id>`, then with the Project's name). A click between the two is
+Replacement tabs now open the source using the continuation's exact `/g/<project>/c/<id>` scope;
+browser placement reuses the source tab's observed canonical Project route when both ids match.
+This avoids the old generic `/c/<id>` load and its first provider route rewrite. Historically ChatGPT
+rewrote that route twice (`/g/<project>/c/<id>`, then with the Project's name). A click between the two is
 taken and then dropped by the second rewrite (8 of 14 handoffs in a Project timed out on
 2026-10-10). The source route changing under the click is that drop, so the same single link is
 clicked again, at most twice (`PROJECT_RECLICKS`); a 250 ms watch sees `replaceState`, which
@@ -4453,12 +4644,44 @@ supplies them. The `agents` tool description says so as a fact (`test/mcp.test.t
 a model asked for native subagents does not substitute workers silently. Do not emulate native
 operations or present workers as native ones.
 
-`agents.ts` is the one broker. Its run map and v7 `activeRuns` snapshot hold independent families;
+`agents.ts` is the one broker. Its run map and v8 `activeRuns` snapshot hold independent families;
 `maxWorkers` applies **per family**. `multiAgent.globalMaxWorkers` is a separate optional
 broker-wide worker-admission cap: `0` preserves the historical unlimited-across-families behavior,
 while a positive value limits slot-holding workers across every active family. Admission counts
 staged unpublished spawn reservations so two primes cannot overbook the final global slot; lowering
 the cap never evicts existing workers.
+
+Worker assignments have distinct IDs across reuse. An explicit structured completion can identify
+success, failure or cancellation; `depends_on` admits only a current, durably completed successful
+assignment in the same family. The default remains an immediate admission gate. With
+`queue_dependencies: true`, an exact native prime can persist up to 32 dependent spawn batches
+per family; successful predecessors and available capacity allow admission by the existing broker
+and maintenance hooks. The batch retains its workspace and admission receipt across restarts,
+does not reserve worker slots while waiting, and is cancelled by Stop/Block. `agents report` retrieves bounded details of a named
+assignment for its own worker or family prime, independent of ordinary inbox acknowledgments. A
+bound active/detached worker may report plain messages to its own prime during a transfer; the
+existing durable queue moves with the family, while new spawn/wake/prime-send operations remain
+fenced. Independent reviewer assignments use the existing reviewer restriction and are admitted
+as separate batches. Reviewers can still run command tools; this is not an OS read-only sandbox.
+
+Opt-in `multiAgent.adaptiveChatsAtOnce` adjusts only the automatic send gate within the configured
+positive chat limit, using measured local claim-handler service time, not inferred provider limits.
+No running chat is stopped. Local metrics retain at most 64 samples per stage for ten minutes;
+counts and p50/p95 are diagnostic, not throughput or provider latency. Queue waiting measures an
+observed refusal-to-grant interval, not full end-to-end delay.
+Status also reports occupied, reserved and free capacity, current waiters and the reason and
+time of the last adaptive limit change. A provider's rate limits are not inferred from these data.
+
+`session_context reports` offers a bounded same-family report index; full assignment reports
+remain available through `agents report`. `session_context memory` ranks exact and partial
+matches separately, with source paths, lines and revisions; handoff lookup supports a query or
+offset. `session_context quality` exposes recorded evidence and freshness for a bounded set of
+explicit local file revisions. A single synchronous `exec_command` with `validation_paths` records
+before/after snapshots and the real exit status. A later revision mismatch is stale evidence;
+background commands are not verified by this mechanism. This is not proof of test coverage or
+continuous unchanged source. Local connector patches reserve their canonical target paths and
+reject known stale reads after another caller's successful connector patch. The process-local
+guard does not cover arbitrary shell edits or external/remote filesystem writers.
 
 **Chats working at once (#1694).** `multiAgent.chatsAtOnce` (`0` off, `1`–`10`; a damaged value
 reads as off) bounds how many chats work at the same time, workers included. `chats-at-once.ts` is
@@ -4519,11 +4742,44 @@ family prevents a duplicate but remains hidden from status until accepted.
 A trusted local orchestrator can own broker workers through `localOwnerId`, a lowercase UUID
 supplied only by the authenticated local control API. It is a separate Caller/Run/DormantRun
 identity, never a claimed ChatGPT conversation or an unattributed MCP request. The broker's
-existing v7 active/dormant snapshots preserve it; restore refuses mixed local/chat/request
+existing v7/v8 active/dormant snapshots preserve it; restore refuses mixed local/chat/request/provider
 ownership. MCP arguments cannot set this principal. The active Setup profile is frozen at
 admission, and local control cannot adopt an unrelated ChatGPT prime or another local owner's
 run. No ChatGPT prime conversation is opened. Worker topology, capacity, workspace isolation,
 sleep/reuse, inboxes and browser-command fences remain owned by the existing broker.
+
+**Provider-session prime (ChatGPT Desktop).** A call whose ingress validated `openai/session` and
+`openai/subject` carries `providerSessionKey` (the scoped hash above) in `CallCaller`/`Caller`,
+transported by `inbound.ts`, never read from arguments. Without page proof it identifies the caller
+for `agents`: spawn stores `primeProviderSessionKey` with `primeConversationId: null`, and
+`ownsPrime`/`familiesForCaller` require the exact key. Other conversations, subjects, profiles and
+surfaces get distinct keys and cannot reach the family, even with its `run_id`. Broker workers are
+ChatGPT web chats that send the same metadata, and a page-less call cannot be told apart from a
+worker whose page proof is late (the same chat may even call through another Setup profile, with
+another key). So while any active family has workers (`hasActiveWorkers`), a key that owns no family
+waits for page proof like any caller, even when `allowUnattributedCalls` is on, and a `spawn` still
+unproven after that wait is refused as unidentified before its request id could stand in for an
+owner; other actions keep the key, which owns nothing. Consequence: a second desktop
+conversation cannot spawn while another family has active workers; it can once they sleep and that
+family parks. Without active workers, or for the key's own family, a desktop call does not wait. A
+key a page once proved for a worker's chat (`providerSessionOwner`) is that worker: `spawn` refuses it
+a prime, even while its family is parked; a worker key no page ever proved stays unknown. A
+key two native chats both claimed identifies nobody (`exactCaller` rechecks it at every ownership gate).
+Workspace uses `provider:<key>` only for callers no page proves, and only a provider-owned prime
+passes it to its workers; once native proof binds the key to a chat that has no workspace, the chat
+takes that folder, and forgetting a missing folder forgets that provider entry too (only entries
+unchanged since the check began); worker reports arrive in later MCP results of the same session; `status` returns
+`identity_mode: "provider-session"` and `conversation_id_available: false`. `openai/userAgent` is
+never used. The key is host-supplied correlation, not a signature: authentication remains the
+endpoint secret. A key that contradicts native request proof is dropped; missing or invalid metadata
+stays AGENTS_NO_CHAT; strict chat allowlisting refuses provider-only callers. Exact native proof
+bound to the family's own key promotes it to that conversation: proof for its creating request, or
+for any request of the same session (after a restart, or when the spawn had no `x-request-id`).
+Proof for its own request carrying another key never attaches it, and is logged once. Promotion keeps
+`primeRequestId` as the restore discriminator; a family without one is not promoted into a
+conversation that already has an ordinary family. Compact & Resume does not transfer it (a new session is a new key).
+Snapshot v8 adds `primeProviderSessionKey` to active and dormant families; v4–v7 restore unchanged,
+and invalid or duplicate keys are discarded.
 
 `agent-admission.ts` is the shared staged durability/worktree/measurement implementation for
 MCP and local entry points. Browser bootstraps/revivals follow committed admission only.
@@ -4604,8 +4860,14 @@ that does not own the command is ignored, and they never carry text, titles or a
 change a worker's deadline. A later stage than the last reported one gives the ordinary
 `COMMAND_DEADLINE_MS` from that report, capped at `WORKER_BOOTSTRAP_LIMIT_MS`
 (`WORKER_REDEEM_MS` + `COMMAND_DEADLINE_MS`) from the invitation; a repeated stage moves nothing.
-`sending` gives its receipt `WORKER_SENDING_GRACE_MS` from that report, which is not capped at that
-limit, because a page that pressed Send may already have delivered the task (#1086). The reply to a
+The first `sending` report durably records its receipt checkpoint and gives it
+`WORKER_SENDING_GRACE_MS` from that report, which is not capped at that
+limit, because a page that pressed Send may already have delivered the task (#1086). Older reports
+cannot regress this checkpoint, repeated Send reports return its existing deadline, and restart restores it.
+When the redeemed command advertises `requiresSendingCheckpoint`, the page awaits a successful,
+unexpired checkpoint before the native click. A lost reply may be retried with the same command/owner;
+an explicit refusal or an absent valid receipt ends the pre-Send attempt without submitting its text.
+The reply to a
 report that moved the deadline carries `expiresAt`, which the page keeps if later than its own (#2270).
 Expiry names the last one, or whether the browser or the OS opened the chat and no
 page picked it up, so "did not report back in time" says where a start stopped (#882 worker-11).
@@ -4703,6 +4965,15 @@ A worker proving it never stopped clears its obsolete result while retaining the
 The local UI swarm projection also includes dormant workers in `retainedWorkers`, so parking
 a family preserves its displayed name and task. The panel matches the exact worker conversation;
 caller/model status remains scoped separately.
+Before a worker has a recorded session, the selected prime's exact broker-owned worker appears
+in the panel with its current slot state or failure reason; it has no conversation link until the
+recorder supplies the session. Active and retained workers are indexed by exact agent/chat identity.
+The overview retains its DOM when displayed values are unchanged and restores the focused worker
+after a real change. A selected worker's Activity/Conversation reads are single-flight per selection:
+updates during a read request one trailing refresh, completed reads can paint during continuous
+activity, and a selection change fences every old result. Refresh failure keeps the last good view;
+scroll position is read at publication. Broker telemetry with no visible change does not redraw the
+sidebar, settings rows or log filters; lifecycle changes still update their existing projections.
 After a critical broker snapshot is written, its bounded name/task presentation is projected into
 the exact worker session's `workerAssignment`, in the background: neither the acceptance barrier
 nor startup waits on it, and unchanged workers skip the store. Startup projects the saved snapshot
@@ -4721,12 +4992,20 @@ response may reclaim the slot; a new turn in the same chat cannot. Without that 
 worker stays parked until terminal evidence arrives. A finish proven to belong to that retained
 response, a current canonical final, user block/clear/disable, or other durable terminal lifecycle
 evidence still ends it normally.
-Status/message remeasure sleepers before revival. A terminal worker can be replaced deliberately;
+Status and messages that may wake workers remeasure sleepers in bounded parallel batches before
+the durable context-ceiling barrier. Worker reports addressed solely to the prime need no sibling
+session reads; the report still crosses the normal message acceptance barrier. A terminal worker can be replaced deliberately;
 raising the user's worker cap is not a substitute for lifecycle correctness.
 `/status` and `/activity` hand the browser every unclaimed wake as `revivals` (oldest first, at
 most 16) beside the legacy single `revival`; the extension remembers each one and routes or opens
-them in one pass. Handing out only the oldest held every later wake behind a slow one until the
+them in one pass, persisting the batch of inert markers in one write before routing. Each new tab
+still requires its own durable opening-spent boundary. Handing out only the oldest held every later wake behind a slow one until the
 revival deadline (#882). Redeem stays the one ownership boundary per wake.
+The broker signals the existing authenticated wake channel when a pending nonempty revival is
+queued, so an already-open worker need not wait for the periodic status poll. Maintenance routes
+revivals after browser repairs and placement/connector setup, ahead of unrelated desktop input
+preparation. If an outbox entry targets a chat being revived, the old input-first order remains.
+The notification itself carries no authority to open or send; normal claims still apply.
 A wake still waits for an empty editor (`composerSubmitReady`), but ChatGPT keeps unsent editor
 text as the chat's draft and restores it when the chat opens again; a wake whose Send never
 landed then blocked every later wake into that chat until its deadline. While all other
@@ -4737,7 +5016,9 @@ attachment or a busy page keeps the draft.
 Detached means browser attachment is missing, not necessarily that tool execution died. An
 exact call can prove the worker server-side alive; a new page can reattach it. During waking,
 an already-alive proof may cancel an unclaimed reopen, but after handout the existing operation
-owns delivery. A new accepted call/turn proves post-delivery activation. A replayed old final
+owns delivery. Output alone cannot activate a waking worker; a new accepted call/turn proves
+post-delivery activation. Exact live tabs take precedence over discarded duplicate shells, and
+a timed-out tab scan retains the existing wake intent. A replayed old final
 must not put the revived worker back to sleep.
 The native turn can reach the recorder before the send ACK. Both ACK and observation handling
 reconcile the exact delivered command with recorded starts since its document claim, then use
@@ -4790,7 +5071,17 @@ page, so "Answer settling" there spun until the obligation's TTL. `/activity` ne
 the page asking is the return that clears the dismissal.
 
 The wait cannot starve the reports it is waiting for: worker reports reach their prime through
-the kernel's caller offer, never through the browser outbox. `/goal/draft` needed no change; it
+the kernel's caller offer, never through the browser outbox. For a running prime blocked on its
+workers, `agents status` with `wait_for_report_ms` (1–20,000) subscribes to the broker's existing
+change event. It returns on a new published inbox message, no remaining active workers, or the
+deadline. Ordinary status remains immediate. The wait never consumes an inbox row and ignores
+reports already offered before that call began, which the kernel acknowledges on the next call.
+The existing MCP result carries the report. An exact native prime can instead explicitly request
+`agents park` with named `depends_on` assignments. Its durable outbox wait becomes eligible only
+after its original turn completes and those assignments settle. User intervention or obsolete
+ownership cancels the wait; ordinary idle primes are not automatically restarted. The live tool
+title identifies the worker wait in the chat.
+`/goal/draft` needed no change; it
 already answers `409 chat_still_working` and the extension already retries that code.
 
 The app's configurable worker capacity is distinct from the coding agent's delegation policy
@@ -4828,6 +5119,12 @@ Failed or superseded saves repair disk from the current accepted projection rath
 rolling memory back over newer changes. `test/goal-control-race.test.ts` covers delayed and
 rejected renames, supersession, movement, rebasing and corrective-write failures. This is the
 per-ledger publication boundary; master/config/secret changes remain separate ledgers (§21).
+
+Named saves stage Off with a `pendingObjective` token; only durable objective and reply acceptance permit On.
+Master Off, restart, resume or malformed markers retain a revoked (`null`) Off fence; only named retry removes it.
+Master Off waits for durable repair; other settings steps continue on error. Stale switch receipts have no side effects.
+At 400 rows evict only safe ordinary preferences after durable acceptance; protect helpers, fences and Off with objectives.
+Rejected admissions retain Off fences above 400; refuse new saves without safe eviction, allow existing retries while Off. No cross-file rollback.
 
 Deliberate On files/rearms an obligation **only when the chat is idle**: a proven eligible final
 or an exhausted model-specific silence/failure window with no current work. Generating chats,
@@ -4971,6 +5268,19 @@ A completed MCP-backed response without final text is a recovery indication, not
 normal chats use two minutes before reload and one minute of listening after confirmed reload.
 An unfinished response uses shared Continue recovery; a canonical final releases Goal/Loop
 decision preparation without another silence wait.
+When a native final closes its recorded open turn after reload, the recorder persists its
+Goal eligibility and returns the same stable assistant identity to the reply ledger. Handoff
+answers remain excluded. An explicitly armed Goal with a newer, exact recovered completion
+from before the fix can recover its missing ticket on activity, within the existing lifetime.
+A native Send authorization first reserves the exact pending reply durably, so navigation or
+restart after authorization cannot cause another click. Failed or unconfirmed delivery retains
+the pending reply and intervention reason; only a deliberate reactivation may retry it. The
+provisional-to-canonical reply upgrade carries the same reservation.
+The durable reservation retains the exact token and browser-qualified client identity, including
+across restart. The extension's existing receipt journal retries a lost ACK without typing again;
+receipt-only recovery does not grant another Send permit. Concurrent activity polls cannot
+replace the in-flight token. If authority is revoked during durable reservation, before a permit
+was returned, that exact reservation is withdrawn durably.
 Fresh work invalidates that debt and any captured draft, including across async activity reads.
 Pro uses ten-minute silence (five on Thinking failed) and five-minute listening/deferral.
 If the source reports work before a prepared continuation reaches native Send, abandon that
@@ -5537,6 +5847,41 @@ or changed tab, a retired document, conflicting title evidence or a changed loca
 yields an unavailable result. Turning the setting off or changing browser cancels a pending check
 and clears the open menu's notice. The check never opens, focuses or reloads a tab, and makes no
 provider API calls, title writes or title cache.
+
+`sessions.renameWebChatTitles` is a separate opt-in and defaults off. Only a saved, nonempty
+manual rename in CoS can offer a one-shot native rename to the exact already-open conversation.
+It uses the same browser/document custody as the title check. Starting the edit sends
+`sessions:prepareWebRename` with a local edit nonce and captures the exact page's confirmed title.
+The matching `sessions:rename` save consumes the nonce. A baseline confirmed before Save
+can produce one offer carrying that Web title and a 15-second deadline. A newer title visible
+in the page invalidates the offer. The native editor cannot compare and save atomically
+across devices.
+The MAIN-world read requires an exact personal conversation in the account-scoped sidebar history and
+agreement with the active navigation rail's committed account context. If the preloaded list lacks the
+chat, the exact visible row must carry a personal conversation record under a committed sidebar keyed
+to that same account. The row's own ID remains available when the link is replaced by the editor. Only a hashed scope
+crosses into the companion and local bridge. It stays in memory for the edit and is rechecked
+before opening the editor and again before final commit authorization. A different or unproven
+account stops the operation without retrying the chat. A workspace conversation confirmed under the active
+workspace stops with `workspace-chat`. The setting applies to personal chats only. The checks
+make no provider requests.
+A separate commit request on `/browser/web-chat-title`
+checks that the setting, browser, session binding and saved manual title still match. The
+companion rechecks unique tab ownership at that request, and the page bounds the attempt
+to its starting navigation epoch and verifies the same editor again after approval. For
+native menus without an action identifier, the exact row's menu can fall back to a
+unique localized caption, covered by the Spanish menu fixture. The
+companion checks the previous title against the marked, selected sidebar row and its exact
+conversation link. On older sidebar markup it requires the tab title and navigation label
+to agree. The native editor must belong to the same row and still show the previous title.
+The companion acknowledges only a confirmed title and
+logs the outcome without title text. It neither calls a provider endpoint directly nor
+stores or retries the work. A restart loses the edit and offer; the saved local title remains.
+Clearing a name or Compact & Resume never causes a Web rename.
+The diagnostics report passively checks the sidebar row and options control on the most
+recently used awake ChatGPT tab. A menu item and its editor are checked only when an opted-in
+rename opens them. When any stage is unavailable, the local rename is retained and the
+Web attempt logs the specific stage. The comparison notice remains independently opt-in.
 
 Session metadata owns `titleSource` (authored fallback, provider, manual). The preview uses only
 the first authored user message, at one 80-character bound; injected instructions/AGENTS frames
@@ -7045,7 +7390,9 @@ diagnostics, not restart authority; secrets must never be printed to investigate
 Activity › Diagnostics report (`diagnostics:saveReport`, `diagnostics-report.ts`) saves one plain-text
 file for bug reports: versions, bridge/companion state, the connection self-test, settings,
 memory per kind of process (`memoryFacts`: main, app window, each built-in-browser ChatGPT page,
-graphics, helpers; megabytes only), pending commands/workers and the newest 3 MB of `app.log`,
+graphics, helpers; megabytes only, and the app window's CPU time) with the app window page's own numbers
+(`windowPageFacts`: a fixed script asks for JavaScript heap, page-element count and hours open, within 3 s,
+and reads no text, title, address or storage; #2303), pending commands/workers and the newest 3 MB of `app.log`,
 then reveals it so the user reads it first. Everything passes `report-scrub.ts`: credentials, emails, `KEY=value`/`Bearer`, private
 hosts and IPs are masked; the home folder becomes `~`; every other path segment becomes a stable
 `<p:xxxx>` tag that keeps its extension (ids, dated session ids and structural/app folder names stay

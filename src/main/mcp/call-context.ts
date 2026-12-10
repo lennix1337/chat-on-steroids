@@ -15,9 +15,11 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { AssetRef, FileChange, RunningToolActivity, ToolOutcome } from '../../shared/session.js';
 import type { OutputPublication, ProcessCompletion } from '../codex/unified-exec.js';
+import { compareValidationRevisions, type ValidationRevisionEvidence, type ValidationRevisionSnapshot } from '../../shared/validation-revision.js';
 
 export interface CallEvidence {
   processCompletion?: Promise<ProcessCompletion>;
+  validationRevision?: ValidationRevisionEvidence;
   changes: FileChange[];
   reviews: Array<{ changeIndex: number; before: string; after: string }>;
   assets: AssetRef[];
@@ -46,6 +48,8 @@ export interface CallEvidence {
 export interface CallCaller {
   /** Native request anchoring a host conversation-metadata proof, when used. */
   providerSessionAnchor?: string;
+  /** Hashed, host-provided conversation principal; distinct from a page-proven conversation id. */
+  providerSessionKey?: string | null;
   transportKey: string | null;
   /**
    * Local Setup profile that owns the MCP endpoint generation which accepted this call.
@@ -178,7 +182,7 @@ function notifyRunningChange(context: CallContext): void {
 function countFor(calls: Iterable<CallContext>, conversationId: string | null): number {
   let count = 0;
   for (const call of calls) {
-    const owner = call.caller.conversationId;
+    const owner = exactOwner(call);
     if (conversationId === null || owner === null || owner === conversationId) count += 1;
   }
   return count;
@@ -401,6 +405,14 @@ export function noteCount(count: number): void {
 export function noteDetail(detail: string): void {
   const store = storage.getStore();
   if (store) store.evidence.detail = detail;
+}
+
+export function noteValidationRevision(before: ValidationRevisionSnapshot, after: ValidationRevisionSnapshot | null, exitCode: number | null): ValidationRevisionEvidence {
+  const evidence: ValidationRevisionEvidence = { before, after, exitCode,
+    state: after ? compareValidationRevisions(before, after) : before.revision ? 'pending' : 'unavailable' };
+  const store = storage.getStore();
+  if (store) store.evidence.validationRevision = evidence;
+  return evidence;
 }
 
 export function noteProcess(result: {

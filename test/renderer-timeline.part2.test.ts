@@ -428,6 +428,72 @@ it.each([false, true])('removes a project group in one click, keeps its chats an
   expect(live.sent[0]).toMatchObject({ sessionId: null, projectId: null, text: selectedSkill ? '/review\nKeep my draft' : 'Keep my draft' });
 });
 
+it.each([true, false])('keeps unfiled and removed project drafts separate (project selected: %s)', async selected => {
+  const project = { id: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee', name: 'Removed', path: '/removed', createdAt: 1 };
+  const { w } = await boot([], false, [], [project]);
+  const api = (w as any).api;
+  const input = w.document.getElementById('chatInput') as HTMLTextAreaElement;
+  const attach = w.document.getElementById('attachImages')!;
+  const unfiled = { id: '11111111-2222-4333-8444-555555555555', name: 'unfiled.txt', mimeType: 'text/plain', size: 42 };
+  const projectFile = { ...unfiled, id: '22222222-2222-4333-8444-555555555555', name: 'project.txt' };
+  const write = (value: string) => { input.value = value; input.dispatchEvent(new w.Event('input', { bubbles: true })); };
+  const retain = vi.fn(async (_ids: string[]) => ({ ok: true }));
+  api.retainDraftAttachments = retain;
+  write('Independent unfiled draft');
+  api.chooseFiles = async () => ({ ok: true, data: [unfiled] });
+  attach.click(); await settle();
+  w.document.querySelector<HTMLButtonElement>(`[data-new-project="${project.id}"]`)!.click();
+  write('Independent project draft');
+  api.chooseFiles = async () => ({ ok: true, data: [projectFile] });
+  attach.click(); await settle();
+  if (!selected) w.document.getElementById('newChat')!.click();
+  api.removeProject = vi.fn(async () => ({ ok: true, data: { ...project, ungrouped: true } }));
+  projectMenu(w, project.id); menuItem(w, 'remove').click(); await settle();
+  expect(input.value).toBe('Independent unfiled draft');
+  expect(w.document.querySelector('#composerImages [aria-label="Remove unfiled.txt"]')).not.toBeNull();
+  expect(w.document.querySelector('#composerImages [aria-label="Remove project.txt"]')).toBeNull();
+  expect(retain).toHaveBeenLastCalledWith([unfiled.id, projectFile.id]);
+  const notice = w.document.querySelector('.pending-message')!;
+  expect(notice.textContent).toContain('Independent project draft');
+  notice.querySelector<HTMLButtonElement>('.delivery-retry')!.click();
+  expect(input.value).toBe('Independent unfiled draft');
+  write('');
+  w.document.querySelector<HTMLButtonElement>('#composerImages [aria-label="Remove unfiled.txt"]')!.click();
+  notice.querySelector<HTMLButtonElement>('.delivery-retry')!.click(); await settle();
+  expect(input.value).toBe('Independent project draft');
+  expect(w.document.querySelector('#composerImages [aria-label="Remove project.txt"]')).not.toBeNull();
+  expect(w.document.querySelector('#composerImages [aria-label="Remove unfiled.txt"]')).toBeNull();
+  expect(w.document.querySelector('.delivery-retry')).toBeNull();
+});
+
+it('restores a rejected send to its empty saved draft after navigating away', async () => {
+  const first = { ...summary([]), id: 'draft-a', conversationId: 'chat-a' };
+  const second = { ...summary([]), id: 'draft-b', conversationId: 'chat-b' };
+  const { w } = await boot([], false, [], [], { sessions: [first, second] });
+  const api = (w as any).api;
+  const input = w.document.getElementById('chatInput') as HTMLTextAreaElement;
+  const select = (id: string) => w.document.querySelector<HTMLButtonElement>(`[data-id="${id}"]`)!.click();
+  const attachment = { id: '11111111-2222-4333-8444-555555555555', name: 'original.txt', mimeType: 'text/plain', size: 42 };
+  let refuse!: (value: unknown) => void;
+  api.sendInput = vi.fn(() => new Promise(resolve => { refuse = resolve; }));
+  select(first.id); await settle();
+  api.chooseFiles = async () => ({ ok: true, data: [attachment] });
+  w.document.getElementById('attachImages')!.click(); await settle();
+  input.value = 'Original draft'; input.dispatchEvent(new w.Event('input'));
+  w.document.getElementById('composer')!.dispatchEvent(new w.Event('submit', { bubbles: true, cancelable: true }));
+  await waitFor(() => expect(api.sendInput).toHaveBeenCalledTimes(1));
+  select(second.id); await settle();
+  input.value = 'Other chat draft'; input.dispatchEvent(new w.Event('input'));
+  refuse({ ok: false, error: 'Queue full' }); await settle();
+  expect(input.value).toBe('Other chat draft');
+  w.dispatchEvent(new w.Event('pagehide'));
+  expect(JSON.parse(w.localStorage.getItem('chat-on-steroids.composer-drafts')!)).toContainEqual([first.id, 'Original draft']);
+  select(first.id); await settle();
+  expect(input.value).toBe('Original draft');
+  expect(w.document.querySelector('#composerImages [aria-label="Remove original.txt"]')).not.toBeNull();
+  expect(w.document.querySelector('.delivery-retry')).toBeNull();
+});
+
 it('keeps the project visible when its removal fails, and lets the removal be tried again', async () => {
   const project = { id: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee', name: 'Keep', path: '/keep', createdAt: 1 };
   const { w } = await boot([], false, [], [project]);
@@ -1338,6 +1404,29 @@ it('selects an acknowledged New Chat while recording notifications keep arriving
   } finally { clearInterval(timer); }
 });
 
+it('does not open a second chat while the first opening is still being admitted, and preserves the next draft', async () => {
+  const { w, live } = await boot([], false, [], [], { reserveOpenings: true });
+  const api = (w as any).api;
+  const original = api.sendInput;
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  api.sendInput = vi.fn(async (args: unknown) => { await pending; return original(args); });
+  const input = w.document.getElementById('chatInput') as HTMLTextAreaElement;
+  const send = w.document.getElementById('chatSend') as HTMLButtonElement;
+  const submit = () => w.document.getElementById('composer')!.dispatchEvent(new w.Event('submit', { bubbles: true, cancelable: true }));
+  input.value = 'First message'; submit();
+  await waitFor(() => expect(api.sendInput).toHaveBeenCalledTimes(1));
+  input.value = 'Second message'; input.dispatchEvent(new w.Event('input'));
+  expect(send.disabled).toBe(true);
+  submit(); await settle();
+  expect(api.sendInput).toHaveBeenCalledTimes(1);
+  expect(input.value).toBe('Second message');
+  release();
+  await waitFor(() => expect(w.document.querySelector('#sessionList .is-sel')?.getAttribute('data-id')).toBe(live.inputs[0]?.sessionId));
+  expect(input.value).toBe('Second message');
+  expect(send.disabled).toBe(true);
+});
+
 it.each(['composer', 'bubble'])('clears New Chat drafts and removes a delivery cancelled with %s', async (control) => {
   const app = await boot([], false, [], [], { reserveOpenings: true });
   const { w, live } = app;
@@ -1610,6 +1699,29 @@ it('takes the summary reuse off an abandoned run once a later Compact & Resume s
   const { w } = await boot([request!, start!, brief!, end!, handoff!, abandoned, later]);
   expect(w.document.querySelectorAll('details.compaction')).toHaveLength(2);
   expect(w.document.querySelector('.compaction-reuse')).toBeNull();
+});
+
+it('restores the last saved summary offer after a later attempt dies without saving one', async () => {
+  const [request, start, brief, end, handoff] = compaction(2);
+  const abandoned = { seq: 9, time: T0 + 9000, source: 'app', kind: 'note', continuation: TOKEN,
+    message: text('Compact & Resume abandoned — cancelled') } as SessionEvent;
+  const laterToken = 'tok_fedcba9876543210';
+  const later = { seq: 10, time: T0 + 10000, source: 'extension', kind: 'user_message', messageId: 'm-later-request',
+    message: text(`[[CLF-HANDOFF:${laterToken}]] Write the brief.`) } as SessionEvent;
+  const app = await boot([request!, start!, brief!, end!, handoff!, abandoned, later]);
+  expect(app.w.document.querySelector('.compaction-reuse')).toBeNull();
+  await app.append([{ seq: 11, time: T0 + 11000, source: 'app', kind: 'note', continuation: laterToken,
+    message: text('Compact & Resume abandoned — the summary was not written') }]);
+  const rows = app.w.document.querySelectorAll('details.compaction');
+  expect(rows).toHaveLength(2);
+  const reuse = rows[0]!.querySelector<HTMLButtonElement>('.compaction-reuse')!;
+  expect(reuse).not.toBeNull();
+  expect(rows[1]!.querySelector('.compaction-reuse')).toBeNull();
+  reuse.click();
+  await waitFor(() => expect(app.live.controlCalls).toContainEqual(expect.objectContaining({ action: `resume:${(handoff as Extract<SessionEvent, { kind: 'handoff' }>).handoffId}` })));
+  await app.append([{ seq: 12, time: T0 + 12000, source: 'app', kind: 'handoff', handoffId: 'h-new', chars: 20000,
+    reason: 'compact and resume', continuation: laterToken }]);
+  expect(app.w.document.querySelectorAll('details.compaction')[0]!.querySelector('.compaction-reuse')).toBeNull();
 });
 
 it('puts a reopened run\'s saved summary in its own row (#1215)', async () => {

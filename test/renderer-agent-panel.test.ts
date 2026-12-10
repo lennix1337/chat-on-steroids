@@ -1,7 +1,7 @@
 import { JSDOM } from 'jsdom';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createAgentPanel, workerSlotLimit } from '../src/renderer/agent-panel.js';
-import type { SessionSummary } from '../src/shared/session.js';
+import type { AgentInfo, SessionSummary } from '../src/shared/session.js';
 import { workerBrief } from '../src/shared/worker-brief.js';
 
 let dom: JSDOM;
@@ -63,6 +63,56 @@ it('does not re-open the dock on worker refresh or allow retired full-chat navig
   panel.update('another-prime', []); panel.update('prime', [worker]);
   oldFullChat.click();
   expect(openMain).not.toHaveBeenCalled();
+});
+
+it('coalesces a burst of updates during a worker read and publishes without starving the view', async () => {
+  dom = new JSDOM('<main></main>');
+  Object.assign(globalThis, { document: dom.window.document });
+  const resolves: Array<(value: { events: [] } | null) => void> = [];
+  const load = vi.fn(() => new Promise<{ events: [] } | null>(done => resolves.push(done)));
+  const render = vi.fn(() => [document.createElement('article')]);
+  const openMain = vi.fn();
+  const panel = createAgentPanel({ host: document.querySelector('main')!, load, render, openMain, working: () => true });
+  const worker = { id: 'worker', title: 'Worker', updatedAt: 1, events: 1 } as SessionSummary;
+  panel.update('prime', [worker]);
+  const opening = panel.open(worker.id);
+  for (let n = 2; n <= 100; n++) panel.update('prime', [{ ...worker, updatedAt: n, events: n }]);
+  expect(load).toHaveBeenCalledTimes(1);
+  resolves[0]!({ events: [] }); await Promise.resolve();
+  expect(render).toHaveBeenCalledTimes(1);
+  expect(load).toHaveBeenCalledTimes(2);
+  const article = document.querySelector('article');
+  expect(article).not.toBeNull();
+  resolves[1]!(null); await opening;
+  expect(document.querySelector('article')).toBe(article);
+  panel.update('prime', [{ ...worker, updatedAt: 101, events: 101 }]);
+  const button = [...document.querySelectorAll('button')].find(button => button.textContent === 'Open full chat')!;
+  button.click();
+  expect(openMain).toHaveBeenCalledWith('worker');
+  resolves[2]!({ events: [] }); await Promise.resolve();
+  expect(render).toHaveBeenCalledTimes(1);
+});
+
+it('keeps unchanged roster nodes and keyboard focus while showing unrecorded worker failures', () => {
+  dom = new JSDOM('<main></main>');
+  Object.assign(globalThis, { document: dom.window.document });
+  const load = vi.fn().mockResolvedValue({ events: [] });
+  const worker = { id: 'recorded', title: 'Worker', startedAt: 1, updatedAt: 2, endedAt: 2 } as SessionSummary;
+  const pending = { id: 'worker-2', runId: 'run', role: 'worker', label: 'Review', task: 'Check the build', state: 'invited', createdAt: Date.now(), result: null } as AgentInfo;
+  const panel = createAgentPanel({ host: document.querySelector('main')!, load, render: () => [], openMain: vi.fn(), working: () => false });
+  panel.update('prime', [worker], [pending]); panel.show();
+  expect(document.querySelector('.is-unrecorded')?.textContent).toContain('Opening');
+  expect(document.querySelector('.is-unrecorded')?.tagName).toBe('DIV');
+  expect(document.querySelector('main')?.textContent).toContain('Active · 1');
+  const row = document.querySelector<HTMLButtonElement>('[data-worker-session="recorded"]')!;
+  row.focus();
+  panel.update('prime', [{ ...worker }], [{ ...pending }]);
+  expect(document.querySelector('[data-worker-session="recorded"]')).toBe(row);
+  panel.update('prime', [worker], [{ ...pending, state: 'failed', finishedAt: Date.now(), result: 'Browser did not open' }]);
+  expect(document.activeElement).toBe(document.querySelector('[data-worker-session="recorded"]'));
+  expect(document.querySelector('.is-unrecorded')?.textContent).toContain('Browser did not open');
+  expect(document.querySelector('main')?.textContent).toContain('History · 2 · 1 failed');
+  expect(load).not.toHaveBeenCalled();
 });
 it('keeps Prime selection independent and rejects late results after parent navigation', async () => {
   dom = new JSDOM('<main></main><button></button>');
@@ -165,8 +215,9 @@ it('preserves a readers scroll position during refresh and Escape returns focus'
   const article = body.querySelector('article');
   panel.update('prime', [{ ...worker, updatedAt: 2 }]);
   expect(body.querySelector('article')).toBe(article);
+  body.scrollTop = 325;
   resolve({ events: [] }); await Promise.resolve(); await Promise.resolve();
-  expect(body.scrollTop).toBe(250);
+  expect(body.scrollTop).toBe(325);
   body.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
   expect(host.querySelector('aside')!.hidden).toBe(true);
   expect(document.activeElement).toBe(toggle);
@@ -228,7 +279,7 @@ it('names the model as the composer does, says only what matters, and glows the 
   // The round's workers glow as the panel opens on them, and not again on the repaints after.
   expect(host.querySelectorAll('.is-arriving')).toHaveLength(2);
   panel.update('prime', [
-    worker('busy', 'worker-1', { updatedAt: now + 1 }),
+    worker('busy', 'worker-1', { updatedAt: now + 1, toolCalls: 17 }),
     worker('done', 'worker-2', { endedAt: now })
   ]);
   expect(host.querySelectorAll('.is-arriving')).toHaveLength(0);

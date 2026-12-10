@@ -27,7 +27,7 @@ import { WINDOWS_COMPUTER_STATE_INPUT_METHODS } from '../../shared/windows-compu
 
 import { rawPromises as fs } from '../rawfs.js';
 import { randomUUID } from 'node:crypto';
-import { beginToolTiming, inboundRequestId, inboundPublication, inboundProviderRequest } from './inbound.js';
+import { beginToolTiming, inboundRequestId, inboundPublication, inboundProviderRequest, inboundProviderSessionKey } from './inbound.js';
 import { McpServer, type ServerContext } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import type { Capabilities, RemoteFolder, Root } from '../../shared/types.js';
@@ -43,7 +43,7 @@ import {
   resolvePath,
   type Resolved
 } from '../sandbox.js';
-import { currentWorkspace, forgetMissingWorkspace, learnWorkspace, setCurrentWorkspace } from '../workspace.js';
+import { currentWorkspace, forgetMissingWorkspace, learnedEntriesFor, learnWorkspace, setCurrentWorkspace } from '../workspace.js';
 import { lookupWorkerWorkspace, validateWorkerWorkspaceLease } from '../worktrees/index.js';
 import { getSessionProject, sessionSecretsShieldOff } from '../projects.js';
 import { shieldToolResult } from '../secrets-shield.js';
@@ -576,9 +576,10 @@ function withUnattributedNotice(
   result: ToolResult,
   requestId: string | null,
   allowUnattributed: boolean,
-  provisional = false
+  provisional = false,
+  providerSessionKey?: string | null
 ): ToolResult {
-  if (conversationId) return result;
+  if (conversationId || providerSessionKey) return result;
   const requestOwnershipNotice =
     'This request id owns its workspace, update_plan, terminals and agents/subagents. Use the process and run ids returned to this request; later exact proof attaches that state to its chat. ';
   if (provisional) return { ...result, content: [...result.content, { type: 'text', text:
@@ -703,7 +704,8 @@ export async function dispatch(
     allowUnattributed: getConfig().multiAgent.allowUnattributedCalls,
     caller: parent
       ? { ...parent.caller }
-      : { transportKey, requestId, conversationId: null, sessionId: null, setupProfileId },
+      : { transportKey, requestId, conversationId: null, sessionId: null, setupProfileId,
+        providerSessionKey: inboundProviderSessionKey() },
     outcome: null,
     evidence: emptyEvidence()
   };
@@ -804,7 +806,7 @@ async function dispatchTracked(
   // A step for the person (#1695) is shown in its own chat and refused without it, so it waits for
   // the page's proof like session_finish: ChatGPT can hand one before that proof arrives (VM, 2026-11-07).
   const stepForPerson = name === 'ask_user_to_run' || name === 'user_request_status';
-  const needsExactIdentity = name === 'session_finish' || stepForPerson || desktopContext || (!allowUnattributed && (
+  const needsExactIdentity = name === 'session_finish' || name === 'session_context' || stepForPerson || desktopContext || (!allowUnattributed && (
     name === 'exec' || name === 'update_plan' || (identitySensitive && swarmRunning())
   ));
   if (!context.caller.conversationId && needsExactIdentity && requestId) {
@@ -1203,7 +1205,8 @@ async function dispatchTracked(
     deliveryFenced ? baseResult : withInbox(context.caller, context.agent, baseResult, isFinish),
     context.caller.requestId,
     context.allowUnattributed === true,
-    recordingContextCurrent(context.recordingContext)
+    recordingContextCurrent(context.recordingContext),
+    context.caller.providerSessionKey
   );
   if (!nested && recoveredWorkerRole && !deliveryFenced) delivered = {
     ...delivered,
@@ -1402,6 +1405,8 @@ async function liveWorkspace(): Promise<{ workspace: { virtual: string; real: st
   // relative path and every command without a workdir fail with "Not found" for that folder.
   // A folder on a server (#1469) is checked there. Only a folder that is gone is forgotten: a
   // connection that failed keeps it, and the call that needs it says why it cannot reach it.
+  // What held the folder before the check: a call that learns it again meanwhile keeps its entry.
+  const seen = learnedEntriesFor(learned.real);
   const name = learned.virtual.split('/').find(part => part.length > 0)?.toLowerCase();
   const server = getConfig().roots.find(root => root.remote !== undefined && root.name.toLowerCase() === name);
   const exists = server
@@ -1409,7 +1414,7 @@ async function liveWorkspace(): Promise<{ workspace: { virtual: string; real: st
       (error: { code?: string }) => error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR')
     : await fs.stat(learned.real).then((stat) => stat.isDirectory(), () => false);
   if (exists) return { workspace: learned, missing: null };
-  forgetMissingWorkspace(learned.real);
+  forgetMissingWorkspace(learned.real, seen);
   return { workspace: null, missing: learned.virtual };
 }
 
@@ -1661,7 +1666,7 @@ export function createRegistrar(server: McpServer | null, ctx: ToolContext, surf
 /** What the Goal step reviewer may run besides read-only tools: commands, to read diffs and run tests. */
 const REVIEWER_TOOLS = new Set(['exec_command', 'write_stdin']);
 /** The agents actions a reviewer keeps: seeing its run and finishing with its report, never starting or waking a worker. */
-const REVIEWER_AGENT_ACTIONS = new Set(['status', 'finish']);
+const REVIEWER_AGENT_ACTIONS = new Set(['status', 'finish', 'report']);
 
 /**
  * The Goal step reviewer reviews; it does not author (#1832, Haz's review on #1879). In its own

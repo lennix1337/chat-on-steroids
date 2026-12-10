@@ -780,6 +780,10 @@ code {
 .update-restart-dialog .whats-new-head { padding-bottom: 0; }
 .update-restart-dialog .whats-new-actions { padding-top: 22px; padding-bottom: 22px; }
 .update-restart-dialog .update-restart-keep { color: var(--soft); }
+.upstream-review-dialog { width: min(720px, calc(100vw - 40px)); }
+.upstream-review-notes { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; padding: 12px 24px; }
+.upstream-review-actions { flex-wrap: wrap; }
+.upstream-review-actions select { max-width: 100%; }
 @keyframes whats-new-rise { from { opacity: 0; transform: translateY(18px) scale(.96); } }
 @keyframes whats-new-leave { to { opacity: 0; transform: translateY(8px) scale(.97); } }
 @keyframes whats-new-pop { from { opacity: 0; transform: scale(.6); } }
@@ -4678,6 +4682,8 @@ select option::checkmark { order: 1; margin-inline-start: auto; color: var(--ink
   border: 0; border-radius: 10px; background: transparent; color: var(--ink); text-align: left; font: inherit; cursor: pointer;
   transition: background-color 120ms ease; }
 .agent-panel-row:hover { background: var(--hover); }
+.agent-panel-row.is-unrecorded { cursor: default; }
+.agent-panel-row.is-unrecorded:hover { background: transparent; }
 .agent-panel-row:focus-visible { outline: 2px solid var(--accent-edge); outline-offset: -2px; background: var(--hover); }
 /* The round's workers, when the panel opens on them: one glow, in the app's own selection tone,\n   that settles into the plain row. */
 .agent-panel-row.is-arriving { --arrive: color-mix(in srgb, var(--ink) 7%, var(--hover)); animation: agent-arrive 1600ms cubic-bezier(.22, 1, .36, 1); }
@@ -4728,7 +4734,7 @@ select option::checkmark { order: 1; margin-inline-start: auto; color: var(--ink
   font-size: calc(12px * var(--text-scale, 1)); line-height: 1.4; }
 /* Held by the approval card: the timeline's waiting row's emphasis. A failed step: the tool row's red, without the sheen. */
 .agent-card-approval { color: var(--ink); font-weight: 500; }
-.agent-card-activity[data-tone='bad'] { animation: none; background: none; color: var(--red); }
+.agent-card-activity[data-tone='bad'], .agent-card-last[data-tone='bad'] { animation: none; background: none; color: var(--red); }
 /* A worker's two views (#105): pills like the dock's tabs, on their own line under its name. */
 .agent-panel-header:has(.agent-panel-views) { flex-wrap: wrap; row-gap: 10px; padding-bottom: 10px; }
 .agent-panel-views { display: flex; gap: 4px; flex-basis: 100%; min-width: 0; }
@@ -5103,6 +5109,16 @@ select option::checkmark { order: 1; margin-inline-start: auto; color: var(--ink
 @media (prefers-reduced-motion: reduce) { .composer-dock { transition: none; animation: none !important; } }
 .composer-dock .queued-input, #activeGoalRow, .recovery-notice, .background-exec-status, .branch-draft, .edit-draft, .schedule-line, .tour-offer { display: flex; align-items: center; gap: 10px; min-height: 38px; padding: 7px 12px; margin: 0; border: 0; border-bottom: 1px solid var(--edge); font-size: calc(13px * var(--text-scale, 1)); color: var(--soft); }
 .background-exec-status[hidden] { display: none; }
+.worker-wait-status { padding: 9px 12px; border-bottom: 1px solid var(--edge); color: var(--soft); font-size: calc(12px * var(--text-scale, 1)); }
+.worker-wait-status[hidden] { display: none; }
+.worker-wait-heading { display: flex; align-items: center; gap: 8px; color: var(--ink); font-weight: 500; }
+.worker-wait-list { display: flex; flex-wrap: wrap; gap: 5px 12px; margin-top: 7px; }
+.worker-wait-member { display: inline-flex; align-items: center; gap: 5px; min-width: 0; max-width: 100%; }
+.worker-wait-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
+.worker-wait-label { flex-shrink: 0; color: var(--faint); }
+.worker-wait-dot { flex: 0 0 7px; height: 7px; border-radius: 50%; background: var(--faint); }
+.worker-wait-member[data-state="active"] .worker-wait-dot, .worker-wait-member[data-state="waking"] .worker-wait-dot, .worker-wait-member[data-state="invited"] .worker-wait-dot, .worker-wait-member[data-state="detached"] .worker-wait-dot { background: var(--blue); }
+.worker-wait-member[data-state="approval"] .worker-wait-dot, .worker-wait-member[data-state="failed"] .worker-wait-dot { background: var(--warn-ink); }
 .background-exec-status .ico { color: var(--ink); }
 .background-exec-status.is-expandable { cursor: pointer; }
 .background-exec-status.is-expandable:hover { background: var(--hover); color: var(--ink); }

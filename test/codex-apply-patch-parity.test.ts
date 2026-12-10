@@ -1,7 +1,9 @@
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { rawPromises } from '../src/main/rawfs.js';
+import { writeFile as writeLocalFile } from '../src/main/codex/filesystem.js';
 import {
   DEFAULT_APPLY_PATCH_FILE_UPDATE_MODE,
   executeApplyPatch,
@@ -20,6 +22,20 @@ async function tempRoot(): Promise<string> {
 describe('Codex apply_patch runtime parity', () => {
   afterEach(async () => {
     await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+  });
+
+  it('preserves the old source bytes when publishing the flushed replacement fails', async () => {
+    const root = await tempRoot();
+    const file = path.join(root, 'source.txt');
+    await writeFile(file, 'original source');
+    const rename = vi.spyOn(rawPromises, 'rename').mockRejectedValueOnce(new Error('interrupted publication'));
+    try {
+      await expect(writeLocalFile(file, 'replacement')).rejects.toThrow('interrupted publication');
+      expect(await readFile(file, 'utf8')).toBe('original source');
+      expect(await readdir(root)).toEqual(['source.txt']);
+    } finally { rename.mockRestore(); }
+    await writeLocalFile(file, 'replacement');
+    expect(await readFile(file, 'utf8')).toBe('replacement');
   });
 
   it('parses the current optional Environment ID preamble', () => {

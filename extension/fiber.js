@@ -112,7 +112,7 @@
   const MAX_RESPONSE_TEXT = MAX_TURNS * 512 * 1024;
   const MAX_TURN_TEXT = 512 * 1024;
   /** A turn outline (`shellTurnTrace`): items, one sentence block, one recap, and all of its text. */
-  const MAX_TRACE_ITEMS = 400;
+  const MAX_TRACE_ITEMS = 800;
   const MAX_TRACE_SAY = 8000;
   const MAX_TRACE_RECAP = 300;
   const MAX_TRACE_TEXT = 128 * 1024;
@@ -124,6 +124,25 @@
     const taken = value.slice(0, limit);
     budget.remaining -= taken.length;
     return taken;
+  }
+
+  // A bounded scan is a moving window, not a permanent ceiling reached halfway
+  // through a long turn. Earlier observations are already owned by the recorder.
+  function retainRecentInterim(output, window, message, text) {
+    let complete = text.length <= MAX_TRACE_SAY;
+    const body = text.slice(0, MAX_TRACE_SAY);
+    while (window.bytes + body.length > MAX_TRACE_TEXT && window.items.length) {
+      const old = window.items.shift();
+      window.bytes -= old.size;
+      const index = output.indexOf(old.message);
+      if (index >= 0) output.splice(index, 1);
+      complete = false;
+    }
+    message.content.parts = [body];
+    output.push(message);
+    window.items.push({ message, size: body.length });
+    window.bytes += body.length;
+    return complete;
   }
   /**
    * The connectors this app is reached through. Nothing else is ours to vouch for.
@@ -283,8 +302,8 @@
   function committedPath(fiber) {
     const path = [], seen = new Set();
     let at = fiber, base = null, paired = false;
-    const view = (node, parent) => ({ memoizedProps: node.memoizedProps,
-      memoizedState: node.memoizedState, updateQueue: node.updateQueue, return: parent });
+    const view = (node, parent) => ({ key: node.key, memoizedProps: node.memoizedProps,
+      memoizedState: node.memoizedState, updateQueue: node.updateQueue, dependencies: node.dependencies, return: parent });
     const remember = (node, value) => {
       currentPaths?.set(node, value);
       if (node.alternate) currentPaths?.set(node.alternate, value);
@@ -1398,7 +1417,7 @@
     if (!Array.isArray(messages)) return [];
     const out = [];
     const seen = new Set();
-    for (let at = 0; at < messages.length && out.length < MAX_CALLS; at++) {
+    for (let at = 0; at < messages.length; at++) {
       const message = messages[at];
       if (!message || typeof message !== 'object') continue;
       const meta = message.metadata && typeof message.metadata === 'object' ? message.metadata : null;
@@ -1411,7 +1430,7 @@
         createTime: num(message.create_time)
       });
     }
-    return out;
+    return out.slice(-MAX_CALLS);
   }
 
   /** "/Chat On Steroids Core/link_…/read" -> "read", or null if that is not a name. */
@@ -1807,7 +1826,7 @@
    */
   function messagesFromTurnView(turn) {
     if (!turn || typeof turn !== 'object' || !Array.isArray(turn.items) || turn.items.length > MAX_TURN_ITEMS) return null;
-    const out = [], seen = new Set(), interim = { remaining: MAX_TRACE_TEXT };
+    const out = [], seen = new Set(), interim = { bytes: 0, items: [] };
     let messagesComplete = true;
     const topLevel = new Set(turn.items.filter(item => item?.type === 'assistant-message').map(item => str(item.messageId) || str(item.latestMessageId)).filter(Boolean));
     const assistant = (item, nested) => {
@@ -1815,29 +1834,31 @@
       if (!id || seen.has(id) || (nested && topLevel.has(id))) return;
       const rawContent = typeof item.content === 'string' ? item.content : '';
       // Interim updates share a small text budget, so they cannot use up the turn's own for its final answer.
-      const body = nested ? budgetedText(rawContent, interim, MAX_TRACE_SAY)
-        : rawContent.slice(0, MAX_RENDERED_TEXT);
-      if (nested && rawContent && !ONLY_CONTENT_REFERENCES.test(rawContent) && !body) messagesComplete = false;
+      const body = nested ? rawContent : rawContent.slice(0, MAX_RENDERED_TEXT);
       if (nested && (!body || ONLY_CONTENT_REFERENCES.test(body))) return;
       const phase = str(item.phase), complete = item.completed === true;
       const terminal = !nested && complete && phase === 'final_answer' && turn.status === 'complete';
       const exchange = str(item.turnExchangeId);
       seen.add(id);
-      out.push({
+      const message = {
         id, author: { role: 'assistant' }, recipient: 'all',
         ...(!nested && phase === 'final_answer' ? { channel: 'final' } : nested ? { channel: 'commentary' } : {}),
         ...(num(item.sentAtMs) !== null ? { create_time: item.sentAtMs / 1000 } : {}),
         status: complete ? 'finished_successfully' : 'in_progress', end_turn: terminal,
         content: { content_type: 'text', parts: body ? [body] : [] },
         metadata: { message_type: 'next', ...(exchange ? { turn_exchange_id: exchange } : {}) }
-      });
+      };
+      if (nested) {
+        if (!retainRecentInterim(out, interim, message, body)) messagesComplete = false;
+      } else out.push(message);
     };
     let work = 0;
-    // Working rows are read until the row limit; the turn's own items always are.
+    // Tool rows and public prose have independent budgets. The live answer must
+    // stay readable even after hundreds of tool calls in the same exchange.
     const working = items => {
       if (!Array.isArray(items)) return;
       for (const item of items) {
-        if (++work > MAX_ROWS) { messagesComplete = false; return; }
+        if (++work > MAX_TURN_ITEMS) { messagesComplete = false; return; }
         if (!item || typeof item !== 'object') continue;
         if (item.type === 'chatgpt-reasoning-group') working(item.items);
         else if (item.type === 'assistant-message') assistant(item, true);
@@ -1980,7 +2001,7 @@
     if (conversation.conflict) return [];
     const entry = shell.entry;
     const ids = entry.turn.messageIds;
-    if (!Array.isArray(ids) || ids.length > MAX_ROWS || new Set(ids).size !== ids.length) return [];
+    if (!Array.isArray(ids) || ids.length > MAX_TURN_ITEMS || new Set(ids).size !== ids.length) return [];
     let live;
     try { live = shellLiveMapping(fiber, entry); } catch { return []; }
     if (live === false) return [];
@@ -2087,7 +2108,7 @@
       Array.isArray(item.items) && item.reasoningRecap?.type !== 'hide_all' ? item.items : []).filter(item => item?.type === 'reasoning' &&
         item.isTransient !== true && ['thought', 'preamble'].includes(item.presentation) && typeof item.content === 'string');
     const ids = shell.entry.turn.messageIds;
-    const order = new Map(Array.isArray(ids) && ids.length <= MAX_ROWS ? ids.map((id, index) => [id, index]) : []);
+    const order = new Map(Array.isArray(ids) && ids.length <= MAX_TURN_ITEMS ? ids.map((id, index) => [id, index]) : []);
     for (const message of rendered) if (order.has(message.rawMessageId)) message.order = order.get(message.rawMessageId);
     const events = [];
     const blocks = [...section.querySelectorAll('[data-markdown-text-style="assistant-message"]')]
@@ -2337,8 +2358,7 @@
     const topLevel = new Set(entry.turn.items.filter(item => item?.type === 'assistant-message').map(item => str(item.messageId)).filter(Boolean));
     let work = 0;
     let messagesComplete = true;
-    const interim = { remaining: MAX_TRACE_TEXT };
-    const interimText = value => typeof value === 'string' && value ? budgetedText(value, interim, MAX_TRACE_SAY) : '';
+    const interim = { bytes: 0, items: [] };
     // ChatGPT's own times for this turn (#2005): a question found in older history was recorded at the
     // moment it was read, hours or months late. The question was sent when the turn's work started
     // (its own `sentAtMs` once ChatGPT keeps it), and a finished answer was written when it completed.
@@ -2400,20 +2420,14 @@
       } else {
         const steps = item?.type === 'chatgpt-reasoning-group' && Array.isArray(item.items) ? item.items : [item];
         for (const step of steps) {
-          // Past the row limit the working rows are not reported; the turn's own questions and answers
-          // (the top-level items) always are, so a long turn can still end (#2157). Their identities are
-          // still checked, so a repeated one refuses the turn however far down it sits.
-          if (++work > MAX_ROWS) {
-            if (work > MAX_TURN_ITEMS) return null;
-            if (step?.type === 'assistant-message') messagesComplete = false;
+          // Public prose has its own text budget; tool traffic cannot exhaust it.
+          // Retain the total traversal bound and check duplicate call identities.
+          if (++work > MAX_TURN_ITEMS) return null;
+          if (work > MAX_ROWS && step?.type !== 'assistant-message' && step?.type !== 'mcp-tool-call' && step?.type !== 'dynamic-tool-call') {
             if (step?.type === 'generated-image') {
               anyImageSkipped = true;
               if (step.status !== 'completed' || step.isPreview === true) unfinishedImageSkipped = true;
             }
-            const counted = step?.type === 'dynamic-tool-call' ? step.tool === 'exec'
-              : step?.type === 'mcp-tool-call' && ownServerName(step.invocation?.server);
-            const spare = counted ? str(step.callId) : null;
-            if (spare && !remember(spare)) return null;
             continue;
           }
           if (step?.type === 'generated-image') {
@@ -2427,21 +2441,16 @@
             // An empty or reference-only copy reserves nothing, so a later copy with text is still read.
             const shown = shellItemText(step);
             if (!shown || ONLY_CONTENT_REFERENCES.test(shown)) continue;
-            const text = interimText(shown);
-            if (!text) {
-              messagesComplete = false;
-              continue;
-            }
             if (!remember(id)) continue;
-            messages.push({ id, author: { role: 'assistant' }, content: { content_type: 'text', parts: [text] },
-              channel: 'commentary', end_turn: false, status: step.completed === true ? 'finished_successfully' : 'in_progress', metadata: {} });
+            if (!retainRecentInterim(messages, interim, { id, author: { role: 'assistant' }, content: { content_type: 'text', parts: [] },
+              channel: 'commentary', end_turn: false, status: step.completed === true ? 'finished_successfully' : 'in_progress', metadata: {} }, shown)) messagesComplete = false;
             continue;
           }
           if (step?.type === 'dynamic-tool-call' && step.tool === 'exec') {
             const id = str(step.callId);
             if (!id) continue;
             if (!remember(id)) return null; // a repeated identity is never trusted
-            if (executionIds.length >= MAX_CALLS) continue;
+            if (executionIds.length >= MAX_CALLS) executionIds.shift();
             executionIds.push(id);
             continue;
           }
@@ -2449,7 +2458,9 @@
           const id = str(step.callId), tool = toolName(step.invocation?.tool);
           if (!id || !tool) continue;
           if (!remember(id)) return null;
-          if (calls.length >= MAX_CALLS) continue;
+          if (calls.length >= MAX_CALLS) {
+            callSources.delete(calls.shift().messageId);
+          }
           calls.push({ messageId: id, tool, order: calls.length, answered: step.completed === true, requestId: null, createTime: null });
           callSources.set(id, { id: str(step.widgetStateSource?.messageId), server: step.invocation.server });
         }
@@ -2467,6 +2478,7 @@
       images.has(lastAnswer) && generatedImages.length > 0 && generatedImages.every(item =>
         images.has(item) && item.status === 'completed' && item.isPreview !== true)
       ? lastAnswer.chatGptMessageId : null;
+    calls.forEach((call, index) => { call.order = index; });
     return { entry, place, messages, calls, slots, callSources, executionIds, images,
       messagesComplete,
       hasGeneratedImage: generatedImages.length > 0 || anyImageSkipped,
@@ -3253,11 +3265,102 @@
     return edits.length;
   }
 
+  function currentRenameAccount() {
+    const rail = document.querySelectorAll('nav[data-app-navigation-rail]');
+    if (rail.length !== 1) return null;
+    const buttons = rail[0].querySelectorAll('button[aria-haspopup="menu"]');
+    if (buttons.length > 64) return null;
+    let identity = null;
+    for (const button of buttons) {
+      for (let fiber = fiberOf(button), i = 0; fiber && i < 16; fiber = fiber.return, i++) {
+        for (let context = fiber.dependencies?.firstContext, j = 0; context && j < 20; context = context.next, j++) {
+          const { accountId, userId } = context.memoizedValue ?? {};
+          if (typeof accountId !== 'string' || !/^[0-9a-f-]{36}$/i.test(accountId) ||
+              typeof userId !== 'string' || !/^user-[A-Za-z0-9_-]{12,80}$/.test(userId)) continue;
+          if (identity && (identity.accountId !== accountId || identity.userId !== userId)) return null;
+          identity ??= { accountId, userId };
+        }
+      }
+    }
+    return identity;
+  }
+
+  /** A new personal chat can reach the rendered account sidebar before its preload catches up. */
+  function renderedRenameAccount(id) {
+    const rows = document.querySelectorAll(`[role="group"][data-sidebar-archive-chatgpt-id="${id}"]`);
+    const visible = [...rows].filter(row => row.getClientRects().length > 0 &&
+      !row.closest('[hidden],[aria-hidden="true"],[inert]'));
+    if (visible.length !== 1) return null;
+    let workspaceId;
+    for (let fiber = fiberOf(visible[0]), depth = 0; fiber && depth < 140; fiber = fiber.return, depth++) {
+      const props = fiber.memoizedProps;
+      if (props?.conversationId === id && props.conversation?.id === id) {
+        const workspace = props.conversation.workspace_id;
+        if (props.conversation.is_temporary_chat !== false) return null;
+        if (workspace !== null && (typeof workspace !== 'string' || !workspace)) return null;
+        if (workspaceId !== undefined && workspaceId !== workspace) return null;
+        workspaceId = workspace;
+      }
+      if (typeof props?.accountKey === 'string' && fiber.key === props.accountKey) {
+        if (workspaceId === undefined || props.isPeek === true || props.isPreview === true) return null;
+        const accountId = /^chatgpt:([0-9a-f-]{36})$/i.exec(props.accountKey)?.[1];
+        return accountId ? { accountId, workspaceId } : null;
+      }
+    }
+    return null;
+  }
+
+  /** Match the active signed-in profile against the provider's account-scoped sidebar. */
+  async function renameAccountProof(id) {
+    const unconfirmed = { reason: 'account-unconfirmed' };
+    const route = location.pathname;
+    if (!/^[0-9a-f-]{36}$/i.test(id) || /^\/(?:g\/[^/]+\/)?c\/([a-f0-9-]{36})\/?$/i.exec(route)?.[1] !== id)
+      return unconfirmed;
+    const readHistory = () => window.__reactRouterDataRouter?.state?.loaderData?.['authenticated-layout.route']?.sidebarHistory;
+    const history = readHistory(), identity = currentRenameAccount();
+    if (!history || !identity || typeof history.accountId !== 'string') return unconfirmed;
+    if (history.accountId !== identity.accountId) return { reason: 'account-mismatch' };
+    let timer;
+    const chats = await Promise.race([Promise.resolve(history.chats), new Promise(resolve => { timer = setTimeout(() => resolve(null), 650); })])
+      .finally(() => clearTimeout(timer));
+    if (!Array.isArray(chats?.items) || chats.items.length > 500) return unconfirmed;
+    const matches = chats.items.filter(chat => chat?.id === id);
+    if (matches.length > 1) return unconfirmed;
+    const checkRendered = () => {
+      const rendered = renderedRenameAccount(id);
+      if (!rendered) return unconfirmed;
+      if (rendered.accountId !== identity.accountId) return { reason: 'account-mismatch' };
+      if (rendered.workspaceId !== null) {
+        return rendered.workspaceId === identity.accountId ? { reason: 'workspace-chat' } : unconfirmed;
+      }
+    };
+    if (!matches.length) {
+      const refusal = checkRendered();
+      if (refusal) return refusal;
+    } else if (matches[0].workspace_id !== null) {
+      // Shared workspace membership cannot prove who owns that chat.
+      const workspace = matches[0].workspace_id;
+      if (typeof workspace !== 'string' || !workspace) return unconfirmed;
+      return { reason: workspace === identity.accountId ? 'workspace-chat' : 'account-mismatch' };
+    }
+    const bytes = new TextEncoder().encode(`cos-web-rename-v1\0${identity.accountId}\0${identity.userId}`);
+    const digest = await window.crypto.subtle.digest('SHA-256', bytes);
+    const current = currentRenameAccount();
+    if (!current || route !== location.pathname) return unconfirmed;
+    if (current.accountId !== identity.accountId || current.userId !== identity.userId) return { reason: 'account-mismatch' };
+    if (history !== readHistory()) return unconfirmed;
+    if (!matches.length) {
+      const refusal = checkRendered();
+      if (refusal) return refusal;
+    }
+    return { accountKey: Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('') };
+  }
+
   const listener = (event) => {
     // Only this window, only our own request shape. Anything else is not ours to answer.
     if (event.source !== window) return;
     const data = event.data;
-    if (!data || typeof data !== 'object' || ![ASK, 'clf-picker-ask', 'clf-plugin-ask', 'clf-branch-ask', 'clf-edit-ask'].includes(data.source)) return;
+    if (!data || typeof data !== 'object' || ![ASK, 'clf-picker-ask', 'clf-plugin-ask', 'clf-branch-ask', 'clf-edit-ask', 'clf-rename-account-ask'].includes(data.source)) return;
     const nonce = typeof data.nonce === 'string' ? data.nonce.slice(0, 64) : '';
     if (!nonce) return;
     adoptAppNames(data.apps);
@@ -3265,6 +3368,12 @@
     const previousPaths = currentPaths;
     currentPaths = new WeakMap();
     try {
+    if (data.source === 'clf-rename-account-ask') {
+      const reply = proof => post({ source: 'clf-rename-account-reply', nonce, proof }, location.origin);
+      void renameAccountProof(typeof data.conversationId === 'string' ? data.conversationId : '')
+        .then(reply, () => reply({ reason: 'account-unconfirmed' }));
+      return;
+    }
     if (data.source === 'clf-branch-ask') {
       let marked = 0;
       try { marked = markBranchNewChat(nonce); } catch { /* An unknown menu shape marks nothing. */ }

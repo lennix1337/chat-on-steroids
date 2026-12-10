@@ -80,6 +80,12 @@
   "content_bootstrap_worker": {
     "message": "Voici $1 — l’instruction donnée à l’agent par l’application, pas un texte que vous avez saisi"
   },
+  "content_bootstrap_worker_http_error": {
+    "message": "ChatGPT a refusé la requête de l’agent (HTTP $1)"
+  },
+  "content_bootstrap_worker_network_error": {
+    "message": "ChatGPT n’a pas pu joindre le serveur pour démarrer l’agent"
+  },
   "content_bootstrap_wrong_conversation": {
     "message": "la page ouverte affichait une autre conversation"
   },
@@ -1177,6 +1183,12 @@
   },
   "content_goal_error_goal_browser_send_unconfirmed": {
     "message": "L’application n’a pas pu confirmer si ChatGPT a reçu l’invite de l’assistant. Vérifiez le chat de l’assistant avant de réessayer afin d’éviter un double envoi."
+  },
+  "content_goal_error_goal_continuation_send_failed": {
+    "message": "La continuation n’a pas été envoyée. Vérifiez le champ de saisie de ce chat, puis désactivez et réactivez Goal ou Loop pour réessayer."
+  },
+  "content_goal_error_goal_continuation_send_unconfirmed": {
+    "message": "L’application n’a pas pu confirmer que ChatGPT a reçu la continuation. Vérifiez ce chat avant de désactiver et réactiver Goal ou Loop afin d’éviter un double envoi."
   },
   "content_goal_error_goal_owned_elsewhere": {
     "message": "Un autre onglet du navigateur gère cette continuation. Consultez cet onglet pour suivre la progression."

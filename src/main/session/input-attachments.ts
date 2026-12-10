@@ -34,6 +34,7 @@ export function stageInputAttachments(sources: AttachmentSource[], retained: Ret
   return next;
 }
 async function stageBatch(sources: AttachmentSource[], retained: RetainedAttachments): Promise<InputAttachment[]> {
+  if (!sources.length || sources.length > 20) throw new Error('Attach up to 20 files per message');
   const dir = directory();
   await fs.mkdir(dir, { recursive: true });
   let used = 0, keptExpired = 0;
@@ -51,10 +52,12 @@ async function stageBatch(sources: AttachmentSource[], retained: RetainedAttachm
   }
   if (keptExpired) logInfo(`attachment cleanup: kept ${keptExpired} expired attachment(s) still referenced by a draft or the outbox`);
   const attachments: InputAttachment[] = [];
+  let batchBytes = 0;
   try {
     for (const source of sources) {
-      const staged = await stageOne(source, used);
+      const staged = await stageOne(source, used, MAX_ATTACHMENT_BYTES - batchBytes);
       used += staged.size;
+      batchBytes += staged.size;
       attachments.push(staged);
     }
     return attachments;
@@ -74,11 +77,25 @@ async function stageBatch(sources: AttachmentSource[], retained: RetainedAttachm
     throw error;
   }
 }
-async function stageOne(source: AttachmentSource, used: number): Promise<InputAttachment> {
+/** Release rejected imports under the same staging lock, never live draft or outbox originals. */
+export function discardUnreferencedInputAttachments(ids: string[], retained: RetainedAttachments): Promise<void> {
+  const next = staging.then(async () => {
+    for (const id of new Set(ids)) {
+      if (retained.has(id)) continue;
+      const file = fileFor(id);
+      await fs.unlink(file).catch((error: NodeJS.ErrnoException) => { if (error.code !== 'ENOENT') throw error; });
+      await fs.unlink(file + '.json').catch((error: NodeJS.ErrnoException) => { if (error.code !== 'ENOENT') throw error; });
+    }
+  });
+  staging = next.catch(() => undefined);
+  return next;
+}
+async function stageOne(source: AttachmentSource, used: number, remaining: number): Promise<InputAttachment> {
   const stat = typeof source === 'string' ? await fs.stat(source) : null;
   const size = typeof source === 'string' ? stat!.size : 'text' in source ? Buffer.byteLength(source.text) : source.bytes.byteLength;
   if (stat && !stat.isFile()) throw new Error('Attach files individually; folders cannot be uploaded');
   if (size > MAX_ATTACHMENT_BYTES) throw new Error('Each attachment must be 512 MB or smaller');
+  if (size > remaining) throw new Error('Attach up to 20 files and 512 MB per message');
   if (used + size > 2 * 1024 * 1024 * 1024) throw new Error('Attachment storage is full; finish or remove pending messages first');
   const name = typeof source === 'string' ? path.basename(source) : 'text' in source ? 'Attached text.txt' : path.basename(source.name);
   const types: Record<string, string> = { '.md': 'text/markdown', '.txt': 'text/plain', '.csv': 'text/csv', '.json': 'application/json', '.pdf': 'application/pdf', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.mp4': 'video/mp4', '.mp3': 'audio/mpeg' };
@@ -87,20 +104,23 @@ async function stageOne(source: AttachmentSource, used: number): Promise<InputAt
   try {
     if (typeof source === 'string') {
       // Stream a fixed snapshot with an explicit byte ceiling even if the source grows.
-      const input = await fs.open(source, 'r'), output = await fs.open(destination, 'wx');
+      const input = await fs.open(source, 'r');
       try {
-        const buffer = Buffer.alloc(ATTACHMENT_CHUNK_BYTES);
-        let offset = 0;
-        while (offset < size) {
-          const { bytesRead } = await input.read(buffer, 0, Math.min(buffer.length, size - offset), offset);
-          if (!bytesRead) throw new Error('The attachment changed while being read; attach it again');
-          let written = 0;
-          while (written < bytesRead) written += (await output.write(buffer, written, bytesRead - written, offset + written)).bytesWritten;
-          offset += bytesRead;
-        }
-        const after = await input.stat();
-        if (after.size !== size || after.mtimeMs !== stat!.mtimeMs) throw new Error('The attachment changed while being read; attach it again');
-      } finally { await input.close(); await output.close(); }
+        const output = await fs.open(destination, 'wx');
+        try {
+          const buffer = Buffer.alloc(ATTACHMENT_CHUNK_BYTES);
+          let offset = 0;
+          while (offset < size) {
+            const { bytesRead } = await input.read(buffer, 0, Math.min(buffer.length, size - offset), offset);
+            if (!bytesRead) throw new Error('The attachment changed while being read; attach it again');
+            let written = 0;
+            while (written < bytesRead) written += (await output.write(buffer, written, bytesRead - written, offset + written)).bytesWritten;
+            offset += bytesRead;
+          }
+          const after = await input.stat();
+          if (after.size !== size || after.mtimeMs !== stat!.mtimeMs) throw new Error('The attachment changed while being read; attach it again');
+        } finally { await output.close(); }
+      } finally { await input.close(); }
     } else await fs.writeFile(destination, 'text' in source ? source.text : source.bytes, { flag: 'wx' });
     if (attachment.mimeType.startsWith('image/') && size <= 12 * 1024 * 1024) {
       try {

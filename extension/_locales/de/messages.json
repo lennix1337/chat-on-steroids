@@ -80,6 +80,12 @@
   "content_bootstrap_worker": {
     "message": "Das ist $1 – die Anweisung dieser App an den Worker, nicht von dir getippt"
   },
+  "content_bootstrap_worker_http_error": {
+    "message": "ChatGPT hat die Worker-Anfrage abgelehnt (HTTP $1)"
+  },
+  "content_bootstrap_worker_network_error": {
+    "message": "ChatGPT konnte den Server zum Starten des Workers nicht erreichen"
+  },
   "content_bootstrap_wrong_conversation": {
     "message": "die dafür geöffnete Seite zeigte eine andere Unterhaltung"
   },
@@ -1144,6 +1150,12 @@
   },
   "content_goal_error_goal_browser_send_unconfirmed": {
     "message": "Die App konnte nicht bestätigen, ob ChatGPT den Prompt des Helfers erhalten hat. Prüfe den Helfer-Chat, bevor du es erneut versuchst, damit nichts doppelt gesendet wird."
+  },
+  "content_goal_error_goal_continuation_send_failed": {
+    "message": "Die Fortsetzung wurde nicht gesendet. Prüfe das Eingabefeld in diesem Chat und schalte Goal oder Loop aus und wieder ein, um es erneut zu versuchen."
+  },
+  "content_goal_error_goal_continuation_send_unconfirmed": {
+    "message": "Die App konnte nicht bestätigen, dass ChatGPT die Fortsetzung erhalten hat. Prüfe diesen Chat, bevor du Goal oder Loop aus- und wieder einschaltest, um eine doppelte Sendung zu vermeiden."
   },
   "content_goal_error_goal_owned_elsewhere": {
     "message": "Ein anderer Browser-Tab kümmert sich um diese Fortsetzung. Den Fortschritt siehst du in diesem Tab."

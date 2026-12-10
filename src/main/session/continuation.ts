@@ -65,8 +65,9 @@ import {
 } from '../agents.js';
 import { clearChatWorkspace, moveChatWorkspace, workspaceForChat } from '../workspace.js';
 import { clearGoalObjective, clearGoalSwitch, goalObjectiveFor, goalSwitchFor, moveGoalObjective, moveGoalSwitch, retireGoalDraftsFor } from '../goal.js';
-import { writeDurableNow, writeDurableSoon } from '../durable.js';
-import { handoffContinuationId, handoffMatchesContinuation, prepareHandoff, resumeBootstrapMatches } from './handoff.js';
+import { writeDurableNow, writeDurableSnapshotSoon } from '../durable.js';
+import { handoffAuthoredText, handoffContinuationId, handoffMatchesContinuation, prepareHandoff, resumeBootstrapMatches } from './handoff.js';
+import { noteOrchestrationLatency } from '../chats-at-once.js';
 import { ensureHandoffRecorded, recordHandoff, recordNote, rebindConversation } from './recorder.js';
 import { endResumeClaim, noteResumeClaim, noteResumeDispatch, resetResumeGate } from './resume-gate.js';
 import {
@@ -274,6 +275,14 @@ const byToken = new Map<string, Continuation>();
 const openingBySession = new Map<string, Promise<ContinuationView>>();
 const commitLocks = new Map<string, { to: string; promise: Promise<ContinuationCommitResult> }>();
 const checkpointLocks = new Map<string, Promise<unknown>>();
+// Every checkpoint writes the same whole ledger. Per-token locks protect the
+// decision; this queue protects snapshot construction through publication.
+let ledgerTail: Promise<unknown> = Promise.resolve();
+function withLedgerWrite<T>(work: () => Promise<T>): Promise<T> {
+  const next = ledgerTail.then(work, work);
+  ledgerTail = next.then(() => undefined, () => undefined);
+  return next;
+}
 export const CONTINUATIONS_STATE = 'continuations';
 const RESUME_SHADOW_COLLISION = 'the replacement chat already belongs to another local session';
 
@@ -359,11 +368,11 @@ export function snapshotContinuations(): ContinuationSnapshot {
 }
 
 function changed(): void {
-  writeDurableSoon(CONTINUATIONS_STATE, snapshotContinuations());
+  void withLedgerWrite(async () => { writeDurableSnapshotSoon(CONTINUATIONS_STATE, snapshotContinuations); });
 }
 
 async function changedNow(): Promise<void> {
-  await writeDurableNow(CONTINUATIONS_STATE, snapshotContinuations());
+  await withLedgerWrite(() => writeDurableNow(CONTINUATIONS_STATE, snapshotContinuations()));
 }
 
 function publishRecord(entry: Continuation, record: ContinuationRecord): void {
@@ -402,26 +411,22 @@ async function transitionNow(
   entry: Continuation,
   derive: (current: ContinuationRecord) => ContinuationRecord
 ): Promise<ContinuationRecord> {
-  const current = durableRecord(entry);
-  const next = derive(current);
-  // Any semantic transition is forward progress, so it renews the waiting deadline. Without this
-  // the stamp would only ever be set at open and the manual clock would be back to counting from
-  // there — the same bug in a new field.
-  if (JSON.stringify(next) !== JSON.stringify(current)) next.touchedAt = Date.now();
-  try {
-    // Persist the proposed semantic state before publishing it into the live transaction.
-    // If the durable boundary rejects, callers still see the previous state and can retry or
-    // abort safely instead of inheriting a half-published `committing`/handoff transition.
-    await writeDurableNow(CONTINUATIONS_STATE, snapshotWith(entry.token, next));
-  } catch (err) {
-    // writeDurableNow deliberately preserves a failed generation for retry. This staged
-    // transaction rejected that generation, so supersede it with the still-authoritative
-    // current snapshot before a background retry can publish a transition we never accepted.
-    writeDurableSoon(CONTINUATIONS_STATE, snapshotContinuations());
-    throw err;
-  }
-  publishRecord(entry, next);
-  return next;
+  return withLedgerWrite(async () => {
+    const current = durableRecord(entry);
+    const next = derive(current);
+    // Any semantic transition is forward progress, so it renews the waiting deadline.
+    if (JSON.stringify(next) !== JSON.stringify(current)) next.touchedAt = Date.now();
+    try {
+      // Persist the proposed state before publishing it into the live transaction.
+      await writeDurableNow(CONTINUATIONS_STATE, snapshotWith(entry.token, next));
+    } catch (err) {
+      // Supersede durable.ts's retained failed generation with the authoritative state.
+      writeDurableSnapshotSoon(CONTINUATIONS_STATE, snapshotContinuations);
+      throw err;
+    }
+    publishRecord(entry, next);
+    return next;
+  });
 }
 
 export type ContinuationCommitResult =
@@ -817,16 +822,17 @@ export async function openContinuationNow(
     if (source?.conversationId === fromConversationId && source.selectedModel?.conversationId === fromConversationId) {
       entry.requestedModel = requestedModel(source.selectedModel);
     }
-    try {
-      await writeDurableNow(CONTINUATIONS_STATE, snapshotWith(entry.token, durableRecord(entry)));
-    } catch (err) {
-      // Rejecting the staged open must supersede durable.ts's retained failed generation,
-      // otherwise its retry could resurrect a token the bridge never returned to the page.
-      writeDurableSoon(CONTINUATIONS_STATE, snapshotContinuations());
-      throw err;
-    }
-    byToken.set(entry.token, entry);
-    beginPrimeTransfer(fromConversationId);
+    await withLedgerWrite(async () => {
+      try {
+        await writeDurableNow(CONTINUATIONS_STATE, snapshotWith(entry.token, durableRecord(entry)));
+      } catch (err) {
+        // Rejecting the staged open must supersede durable.ts's retained failed generation.
+        writeDurableSnapshotSoon(CONTINUATIONS_STATE, snapshotContinuations);
+        throw err;
+      }
+      byToken.set(entry.token, entry);
+      beginPrimeTransfer(fromConversationId);
+    });
     logInfo(`continuation ${entry.token.slice(0, 8)} durably opened for session ${sessionId} in chat ${fromConversationId}`);
     return view(entry);
   })();
@@ -1125,7 +1131,8 @@ export async function attachSummary(token: string, text: string): Promise<Handof
       text: brief,
       continuationToken: entry.token,
       sourceConversationId: entry.from,
-      sourceTurnId: entry.sourceTurnId
+      sourceTurnId: entry.sourceTurnId,
+      sourceProjectId: entry.project
     })
   );
 }
@@ -1136,9 +1143,6 @@ export function earlierSummaryNote(createdAt: number): string {
     'Work may have continued after it in later chats. Before redoing anything, check the current state of the files, the version ' +
     'history, deployments and running services, and continue from what is actually there.';
 }
-
-/** The plan notice prepareHandoff appends; a reused brief gets the current one instead. */
-const PLAN_NOTICE_HEAD = '\n\nSaved task plan at handoff (reported progress, not verification evidence):\n';
 
 /**
  * Opens a new Compact & Resume from the summary an abandoned one already captured (#1215).
@@ -1165,8 +1169,7 @@ async function usableSummary(sessionId: string, handoffId: string): Promise<{ sa
   const source = saved.provenance?.sourceConversationId;
   const earlier = !!source && source !== session.conversationId;
   if (earlier && !session.chatIds.includes(source)) return null;
-  const cut = saved.text.lastIndexOf(PLAN_NOTICE_HEAD);
-  const written = (cut >= 0 ? saved.text.slice(0, cut) : saved.text).trim();
+  const written = handoffAuthoredText(saved)?.trim();
   if (!written) return null;
   return { saved, brief: earlier ? `${earlierSummaryNote(saved.createdAt)}\n\n${written}` : written };
 }
@@ -1188,7 +1191,14 @@ export async function reopenWithHandoffNow(sessionId: string, handoffId: string)
   const prior = saved.provenance?.continuationId
     ? [...byToken.values()].find((entry) => handoffContinuationId(entry.token) === saved.provenance?.continuationId)
     : undefined;
-  const opened = await openContinuationNow(sessionId, session.conversationId, false, prior?.project ?? null);
+  // The read above may have overlapped a new compaction or another recovery.
+  // The ordinary open operation joins an existing ticket; recovery must never
+  // mark that unrelated ticket's source Send as already sent.
+  const current = await getSession(sessionId);
+  if (current?.conversationId !== session.conversationId || current.lastHandoffId !== handoffId ||
+      openingBySession.has(sessionId) || [...byToken.values()].some(entry => entry.sessionId === sessionId && isOpen(entry))) return null;
+  const project = saved.provenance?.sourceProjectId !== undefined ? saved.provenance.sourceProjectId : prior?.project ?? null;
+  const opened = await openContinuationNow(sessionId, session.conversationId, false, project);
   const entry = byToken.get(opened.token);
   if (!entry || opened.state !== 'awaiting-summary') return null;
   const marked = await withCheckpointLock(entry.token, async () => {
@@ -1227,7 +1237,7 @@ async function capture(
   // even once the transaction it belonged to has expired or been abandoned. The brief is on
   // disk either way, and telling a retry "no such thing" would be a lie about durable state.
   if (entry.handoff) {
-    if (entry.handoff.text.trim() !== text.trim()) {
+    if (handoffAuthoredText(entry.handoff)?.trim() !== text.trim()) {
       logWarn(`continuation ${entry.token.slice(0, 8)} re-captured a different brief; keeping handoff ${entry.handoffId}`);
     }
     try {
@@ -1251,6 +1261,7 @@ async function capture(
   if (!isOpen(entry)) return null;
   if (entry.state !== 'awaiting-summary') return null;
   entry.capture = (async () => {
+    const captureStarted = performance.now();
     const handoff = await produce(entry);
     const accepted = await withCheckpointLock(token, async () => {
       if (!isOpen(entry) || entry.state !== 'awaiting-summary') return false;
@@ -1265,6 +1276,7 @@ async function capture(
       return true;
     });
     if (!accepted) return null;
+    noteOrchestrationLatency('handoffCapture', performance.now() - captureStarted);
     // The handoff file was written before the continuation WAL record, but it is deliberately
     // *not* in the session timeline yet. The WAL is the semantic commit for this capture: only
     // after it lands may `lastHandoffId` advertise the brief to unrelated recovery callers.
@@ -1490,6 +1502,7 @@ async function reconcileCommitting(entry: Continuation, toConversationId: string
   }
 
   let moved = false;
+  const commitStarted = performance.now();
   try {
     moved = await rebindSession(entry.sessionId, entry.from, toConversationId, entry.handoffId ?? undefined);
   } catch (err) {
@@ -1539,6 +1552,7 @@ async function reconcileCommitting(entry: Continuation, toConversationId: string
   // --- publish. Total map work only, after the authoritative durable attachment says B.
   publishCommittedProjection(entry, toConversationId, swarm === 'frozen' ? 'frozen' : 'absent');
   await finishCommittedRecord(entry, toConversationId);
+  noteOrchestrationLatency('handoffCommit', performance.now() - commitStarted);
   logInfo(
     `continuation ${entry.token.slice(0, 8)} committed: session ${entry.sessionId} is now chat ${toConversationId}`
   );
@@ -1728,7 +1742,7 @@ function noteAbandoned(entry: Continuation, reason: string): void {
 }
 
 /** Durable abort for user-visible cancellation paths. */
-export async function abortContinuationNow(token: string, reason: string, onlyWhileDestination?: readonly ContinuationSendState[]): Promise<boolean> {
+export async function abortContinuationNow(token: string, reason: string, onlyWhileDestination?: readonly ContinuationSendState[], onlyWhileAwaitingSummary = false): Promise<boolean> {
   return withCheckpointLock(token, async () => {
     const entry = byToken.get(token);
     if (!entry || entry.state === 'committing') return false;
@@ -1736,6 +1750,7 @@ export async function abortContinuationNow(token: string, reason: string, onlyWh
     // Read under the lock: a caller that decided from an earlier copy of the ticket must not end one whose new chat has
     // reported its message meanwhile (#2336).
     if (onlyWhileDestination && !onlyWhileDestination.includes(entry.destinationSend.state)) return false;
+    if (onlyWhileAwaitingSummary && (entry.state !== 'awaiting-summary' || entry.handoffId)) return false;
     if (entry.automatic) {
       const source = await getSession(entry.sessionId);
       // The dispatched handoff may already be a new turn. Refuse that current
@@ -1780,7 +1795,7 @@ export async function restoreContinuations(snapshot: ContinuationSnapshot | null
     'committed',
     'aborted'
   ]);
-  for (const raw of snapshot.entries.slice(0, 32)) {
+  for (const raw of snapshot.entries) {
     if (!raw) continue;
     // The retention window scales with the same per-ticket deadline the live sweep uses:
     // a Pro brief still inside its longer writing clock must survive a restart within it
@@ -1862,7 +1877,7 @@ export async function restoreContinuations(snapshot: ContinuationSnapshot | null
     if (entry.handoffId) {
       try {
         entry.handoff = await readHandoff(entry.sessionId, entry.handoffId);
-        if (entry.handoff && !handoffMatchesContinuation(entry.handoff, entry.token, entry.from, entry.sourceTurnId)) {
+        if (entry.handoff && !handoffMatchesContinuation(entry.handoff, entry.token, entry.from, entry.sourceTurnId, entry.project)) {
           handoffProvenanceConflict = true;
           logWarn(
             `continuation ${entry.token.slice(0, 8)} refused handoff ${entry.handoff.id}: stored provenance belongs to another transaction`

@@ -71,12 +71,14 @@ export async function mountChat(
   overrides: Record<string, unknown> = {},
   models: any[] = [],
   apiOverrides: Record<string, (...args: any[]) => any> = {},
-  initialGoal: Record<string, unknown> = {}
+  initialGoal: Record<string, unknown> = {},
+  storage: Record<string, string> = {}
 ): Promise<GoalMount> {
   const html = await fs.readFile(path.join(process.cwd(), 'src', 'renderer', 'index.html'), 'utf8');
   dom = new JSDOM(html, { url: 'https://local.test/', pretendToBeVisual: true });
   installDialog(dom.window);
   const w = dom.window;
+  for (const [key, value] of Object.entries(storage)) w.localStorage.setItem(key, value);
   w.HTMLElement.prototype.animate = vi.fn() as any;
   Object.assign(globalThis, { Event: w.Event });
   Object.assign(globalThis, {

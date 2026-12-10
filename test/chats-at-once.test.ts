@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { getConfig } from '../src/main/config.js';
 import {
-  automaticSendRefusal, chatsAtOnceStatus, noteChatLimit, resetChatsAtOnceForTests, restoreChatsAtOnce,
+  automaticSendRefusal, chatsAtOnceStatus, noteChatLimit, noteOrchestrationLatency, resetChatsAtOnceForTests, restoreChatsAtOnce,
   resumeAutomaticSends, setWorkerSlotSource, WORKER_ADMISSION_HOLD_MS, setWorkingChatsSource, workerSlotsRefusal, type WorkerSlotState
 } from '../src/main/chats-at-once.js';
 import * as durable from '../src/main/durable.js';
@@ -19,6 +19,7 @@ beforeEach(() => {
   working = new Set();
   setWorkingChatsSource(() => working);
   getConfig().multiAgent.chatsAtOnce = 2;
+  getConfig().multiAgent.adaptiveChatsAtOnce = false;
 });
 
 it('is off by default and then lets every automatic send go', () => {
@@ -175,4 +176,153 @@ it('holds a waking worker\'s slot for the whole revival window', () => {
   expect(automaticSendRefusal('input:x', 'x', 4 * 60_000)).toMatch(/1 chats are working/);
   expect(automaticSendRefusal('input:x', 'x', WORKER_ADMISSION_HOLD_MS - 1)).not.toBeNull();
   expect(automaticSendRefusal('input:x', 'x', WORKER_ADMISSION_HOLD_MS + 1)).toBeNull();
+});
+
+function claimWindow(now: number, durations: number[] = Array(8).fill(1_000)): void {
+  durations.forEach((ms, index) => noteOrchestrationLatency('inputClaim', ms, now + index));
+}
+
+it('retains the fixed cap unless explicitly enabled and ignores diagnostic stages as pressure', () => {
+  getConfig().multiAgent.chatsAtOnce = 4;
+  claimWindow(1_000);
+  expect(chatsAtOnceStatus(2_000)).toMatchObject({ limit: 4, effectiveLimit: 4, adaptive: false });
+  getConfig().multiAgent.adaptiveChatsAtOnce = true;
+  for (let i = 0; i < 16; i++) {
+    noteOrchestrationLatency('inputAck', 50_000, 3_000 + i);
+    noteOrchestrationLatency('events', 50_000, 3_000 + i);
+  }
+  claimWindow(4_000, [20, 20, 20, 20, 20, 20, 20, 50_000]);
+  expect(chatsAtOnceStatus(5_000)).toMatchObject({ limit: 4, effectiveLimit: 4, adaptive: true });
+});
+
+it('backs off under sustained local latency without revoking working or admitted chats', () => {
+  getConfig().multiAgent.chatsAtOnce = 4;
+  getConfig().multiAgent.adaptiveChatsAtOnce = true;
+  working = new Set(['a', 'b', 'c']);
+  expect(automaticSendRefusal('input:d', 'd', 1_000)).toBeNull();
+  claimWindow(2_000);
+  expect(chatsAtOnceStatus(3_000)).toMatchObject({ limit: 4, effectiveLimit: 3 });
+  expect(automaticSendRefusal('input:d', 'd', 3_000)).toBeNull();
+  expect(automaticSendRefusal('input:a', 'a', 3_000)).toBeNull();
+  expect(automaticSendRefusal('input:e', 'e', 3_000)).toMatch(/limit 3/);
+  expect(workerSlotsRefusal('a', ['worker'], 3_000)).toMatch(/limit is 3/);
+  working = new Set(['a', 'd']);
+  expect(automaticSendRefusal('input:e', 'e', 5_000)).toBeNull();
+  expect(chatsAtOnceStatus(5_000).latencies.queueWait.p95Ms).toBe(2_000);
+  claimWindow(6_000);
+  expect(chatsAtOnceStatus(7_000).effectiveLimit).toBe(3); // cooldown
+  claimWindow(63_000);
+  expect(chatsAtOnceStatus(64_000).effectiveLimit).toBe(2);
+  claimWindow(124_000);
+  claimWindow(185_000);
+  expect(chatsAtOnceStatus(186_000).effectiveLimit).toBe(1);
+});
+
+it('reopens one slot only after two recent clean windows and honors a new configured cap immediately', () => {
+  getConfig().multiAgent.chatsAtOnce = 4;
+  getConfig().multiAgent.adaptiveChatsAtOnce = true;
+  claimWindow(1_000);
+  expect(chatsAtOnceStatus(2_000).effectiveLimit).toBe(3);
+  claimWindow(62_000, Array(8).fill(40));
+  expect(chatsAtOnceStatus(63_000).effectiveLimit).toBe(3);
+  claimWindow(200_000, Array(8).fill(40)); // old healthy window is stale
+  expect(chatsAtOnceStatus(201_000).effectiveLimit).toBe(3);
+  claimWindow(202_000, Array(8).fill(40));
+  expect(chatsAtOnceStatus(203_000).effectiveLimit).toBe(4);
+  claimWindow(264_000);
+  expect(chatsAtOnceStatus(265_000).effectiveLimit).toBe(3);
+  getConfig().multiAgent.chatsAtOnce = 2;
+  expect(chatsAtOnceStatus(266_000).effectiveLimit).toBe(2);
+  getConfig().multiAgent.chatsAtOnce = 0;
+  expect(chatsAtOnceStatus(267_000)).toMatchObject({ limit: 0, effectiveLimit: 0, adaptive: false });
+  expect(automaticSendRefusal('input:new', 'new', 267_000)).toBeNull();
+});
+
+it('keeps the existing account pause authoritative and discards evidence across it', async () => {
+  getConfig().multiAgent.chatsAtOnce = 4;
+  getConfig().multiAgent.adaptiveChatsAtOnce = true;
+  claimWindow(1_000, Array(7).fill(1_000));
+  noteChatLimit('a', null, 2_000, 2_000);
+  noteChatLimit('b', null, 2_000, 2_000);
+  claimWindow(3_000);
+  expect(chatsAtOnceStatus(4_000).effectiveLimit).toBe(4);
+  expect(automaticSendRefusal('input:x', 'x', 4_000)).toMatch(/slow down/);
+  expect(await resumeAutomaticSends(5_000)).toBe(true);
+  claimWindow(6_000, Array(7).fill(1_000));
+  expect(chatsAtOnceStatus(7_000).effectiveLimit).toBe(4);
+  noteOrchestrationLatency('inputClaim', 1_000, 8_000);
+  expect(chatsAtOnceStatus(9_000).effectiveLimit).toBe(3);
+});
+
+it('bounds each local timing window and discards stale or invalid samples', () => {
+  for (let i = 0; i < 100; i++) noteOrchestrationLatency('events', i, 10_000 + i);
+  noteOrchestrationLatency('events', Infinity, 11_000);
+  noteOrchestrationLatency('events', -1, 11_000);
+  expect(chatsAtOnceStatus(11_000).latencies.events).toEqual({ count: 64, p50Ms: 67, p95Ms: 96 });
+  expect(chatsAtOnceStatus(10_100 + 10 * 60_000).latencies.events).toEqual({ count: 0, p50Ms: null, p95Ms: null });
+});
+
+it('records each observed handoff or worker startup independently without changing concurrency', () => {
+  getConfig().multiAgent.chatsAtOnce = 4;
+  getConfig().multiAgent.adaptiveChatsAtOnce = true;
+  const stages = ['handoffCapture', 'handoffCommit', 'workerStartup'] as const;
+  for (const [index, stage] of stages.entries()) {
+    for (let i = 0; i < 100; i++) noteOrchestrationLatency(stage, 10_000 * (index + 1) + i, 10_000 + i);
+    noteOrchestrationLatency(stage, -1, 11_000);
+    noteOrchestrationLatency(stage, NaN, 11_000);
+  }
+  const status = chatsAtOnceStatus(11_000);
+  expect(status.effectiveLimit).toBe(4);
+  expect(status.latencies.handoffCapture).toEqual({ count: 64, p50Ms: 10_067, p95Ms: 10_096 });
+  expect(status.latencies.handoffCommit).toEqual({ count: 64, p50Ms: 20_067, p95Ms: 20_096 });
+  expect(status.latencies.workerStartup).toEqual({ count: 64, p50Ms: 30_067, p95Ms: 30_096 });
+  for (const stage of stages) expect(chatsAtOnceStatus(610_100).latencies[stage]).toEqual({ count: 0, p50Ms: null, p95Ms: null });
+});
+
+it('measures only observed refusals of exact input rows through their first grant', () => {
+  getConfig().multiAgent.chatsAtOnce = 1;
+  expect(automaticSendRefusal('input:immediate', 'a', 1_000)).toBeNull();
+  expect(chatsAtOnceStatus(1_000).latencies.queueWait.count).toBe(0);
+  working = new Set(['a']);
+  expect(automaticSendRefusal('input:wait', 'b', 2_000)).not.toBeNull();
+  expect(automaticSendRefusal('input:wait', 'b', 3_000)).not.toBeNull();
+  working = new Set(['b']); // no new slot needed once the destination itself is working
+  expect(automaticSendRefusal('input:wait', 'b', 5_000)).toBeNull();
+  expect(automaticSendRefusal('input:wait', 'b', 5_001)).toBeNull();
+  expect(chatsAtOnceStatus(5_001).latencies.queueWait).toEqual({ count: 1, p50Ms: 3_000, p95Ms: 3_000 });
+  expect(automaticSendRefusal('goal:conversation', 'c', 6_000)).not.toBeNull();
+  expect(automaticSendRefusal('input:stale', 'd', 6_001)).not.toBeNull();
+  working = new Set(['c']);
+  expect(automaticSendRefusal('goal:conversation', 'c', 7_000)).toBeNull();
+  working = new Set();
+  expect(automaticSendRefusal('input:stale', 'd', 130_000)).toBeNull();
+  expect(chatsAtOnceStatus(130_000).latencies.queueWait.count).toBe(1);
+});
+
+it('reports the effective local capacity, unobserved reservations and only live waiters', () => {
+  getConfig().multiAgent.chatsAtOnce = 3;
+  getConfig().multiAgent.adaptiveChatsAtOnce = true;
+  claimWindow(1_000);
+  working = new Set(['working']);
+  expect(automaticSendRefusal('input:reserved', 'reserved', 2_000)).toBeNull();
+  expect(automaticSendRefusal('input:waiting', 'waiting', 2_001)).toMatch(/limit 2; adaptive local capacity, configured 3/);
+  expect(chatsAtOnceStatus(2_001)).toMatchObject({ limit: 3, effectiveLimit: 2, working: 1, reserved: 1, free: 0, waiting: 1,
+    lastCapacityChange: { at: 1_007, from: 3, to: 2, reason: 'slow-local-claims' } });
+  expect(chatsAtOnceStatus(123_000)).toMatchObject({ working: 1, reserved: 0, free: 1, waiting: 0 });
+  getConfig().multiAgent.adaptiveChatsAtOnce = false;
+  expect(chatsAtOnceStatus(123_000)).toMatchObject({ effectiveLimit: 3, lastCapacityChange: null, free: 2 });
+});
+
+it('a waiter returning after two minutes during a pause cannot jump the live queue', async () => {
+  getConfig().multiAgent.chatsAtOnce = 1;
+  working = new Set(['working']);
+  expect(automaticSendRefusal('input:old', 'old', 1_000)).not.toBeNull();
+  noteChatLimit('a', null, 2_000, 2_000);
+  noteChatLimit('b', null, 2_000, 2_000);
+  expect(automaticSendRefusal('input:live', 'live', 122_000)).not.toBeNull();
+  expect(automaticSendRefusal('input:old', 'old', 123_000)).not.toBeNull();
+  expect(await resumeAutomaticSends(124_000)).toBe(true);
+  working = new Set();
+  expect(automaticSendRefusal('input:old', 'old', 125_000)).toMatch(/2 in line/);
+  expect(automaticSendRefusal('input:live', 'live', 126_000)).toBeNull();
 });

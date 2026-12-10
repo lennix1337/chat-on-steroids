@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { initSessionStore, resetSessionStoreForTests } from '../src/main/session/store.js';
-import { stageInputAttachment, stageInputAttachments, validateInputAttachments } from '../src/main/session/input-attachments.js';
+import { discardUnreferencedInputAttachments, stageInputAttachment, stageInputAttachments, validateInputAttachments } from '../src/main/session/input-attachments.js';
 
 let directory: string;
 beforeEach(async () => {
@@ -23,6 +23,13 @@ it('does not retain undisclosed staged bytes after a multi-file selection fails'
   ], new Set())).rejects.toMatchObject({ code: 'ENOENT' });
   const leftovers = await fs.readdir(path.join(directory, 'input-attachments'));
   expect(leftovers).toEqual([]);
+});
+it('discards rejected staged originals without deleting a retained draft or outbox member', async () => {
+  const [discard, draft, queued] = await stageInputAttachments([{ text: 'discard' }, { text: 'draft' }, { text: 'queued' }], new Set());
+  const retained = new Set([draft!.id, queued!.id]);
+  await discardUnreferencedInputAttachments([discard!.id, draft!.id, queued!.id, discard!.id], retained);
+  await validateInputAttachments([draft!, queued!]);
+  expect((await fs.readdir(path.join(directory, 'input-attachments'))).sort()).toEqual([...retained].flatMap(id => [id, id + '.json']).sort());
 });
 
 it('rolls back a quota-refused batch without removing earlier draft or outbox attachments', async () => {

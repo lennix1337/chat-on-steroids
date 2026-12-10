@@ -19,6 +19,8 @@ const explanations: Readonly<Record<string, string>> = {
   goal_browser_send_failed: 'The helper prompt could not be delivered to ChatGPT. Open the helper chat and check its composer or visible error before trying again.',
   goal_helper_model_unconfirmed: "ChatGPT's picker did not confirm the helper's model. Goal asks again on ChatGPT's current selection.",
   goal_browser_send_unconfirmed: 'The app could not confirm whether ChatGPT received the helper prompt. Check the helper chat before retrying to avoid sending it twice.',
+  goal_continuation_send_failed: 'The continuation was not sent. Check the composer in this chat, then turn Goal or Loop off and on to retry.',
+  goal_continuation_send_unconfirmed: 'The app could not confirm that ChatGPT received the continuation. Check this chat before turning Goal or Loop off and on to avoid sending it twice.',
   goal_owned_elsewhere: 'Another browser tab is handling this continuation. Check that tab for progress.',
   goal_final_not_confirmed: 'The app has not confirmed a final answer eligible for automatic continuation. Check the source chat for ongoing work or an error.',
   astra_finish_only: 'This chat continues through the finish tool. A final browser answer does not trigger another message with the current setting.',

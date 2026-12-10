@@ -160,14 +160,16 @@ function coreInstructions(ctx: ToolContext, platform: NodeJS.Platform, skills: s
     'Update the plan when a step is completed or the approach changes. Mark steps completed only when their work is done. Do not repeat the full plan in chat: the app shows the headlines with expandable details above queued messages.',
     'The plan does not execute steps or mark queued instructions done. New user instructions extend the work; update the plan accordingly.'
   );
+  if (sessionTools && caps.read) lines.push('Use session_context for targeted project memory, handoff details, quality evidence and local timings. For explicit validation use exec_command validation_paths; check freshness before relying on results.');
   if (agentTools) lines.push(
     '',
     '# Workers',
     'Use agents for independent subtasks while continuing useful work yourself. Reuse a sleeping worker for related follow-up work before spawning a replacement. Only terminal workers whose context is full need replacing.',
     'Workers run on the saved worker defaults for model and reasoning_effort; those are set only when the user asks for a specific model or effort.',
-    'A worker sees only what you send it. In spawn, put shared repository/folder instructions, constraints and validation requirements in context once; put the objective and assigned files in each task. Explicitly say what each worker may change. Do not repeat the shared context in every task.',
-    'Use action=message to steer a worker; batch messages when sending several. Reports arrive only with tool results; they do not restart an idle prime. Use status once to collect pending reports before finalizing; do not repeatedly poll. If a report has not arrived, state that review is pending; do not claim delegated verification is complete before reading its report. Check findings and changes before relying on them.',
-    'Workers communicate with the prime, keep working while replies are pending, and use action=finish when done with RESULT / CHANGES / VALIDATION / BLOCKERS. A finished reusable worker sleeps and can be messaged again.'
+    'Put shared instructions in spawn context once. Each task names its goal, files, edit scope and checks. Batch messages.',
+    'Keep working or call agents status with wait_for_report_ms=20000. To end a turn waiting on exact assignments, use park with depends_on; otherwise no automatic resume. If reports are pending, do not claim delegated verification is complete before reading its report.',
+    'Workers finish with RESULT / CHANGES / VALIDATION / BLOCKERS and completion (exact assignment_id, success/failed/cancelled). Reuse sleepers for follow-ups.',
+    'Spawn with depends_on and queue_dependencies=true to schedule successors. Use report for details. Separate implementation, independent review (reviewer=true, separate batch), fixes, tests/build and requirement audit.'
   );
   if (ctx.exposedFinishTool ?? config.ui.finishTool) lines.push(
     '',

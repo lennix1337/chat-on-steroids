@@ -25,7 +25,7 @@ export type TurnTraceItem =
 
 export type TurnTrace = TurnTraceItem[];
 
-export const MAX_TRACE_ITEMS = 400;
+export const MAX_TRACE_ITEMS = 800;
 export const MAX_TRACE_SAY_CHARS = 8000;
 export const MAX_TRACE_RECAP_CHARS = 300;
 export const MAX_TRACE_TEXT_CHARS = 128 * 1024;

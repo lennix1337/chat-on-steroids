@@ -1994,7 +1994,7 @@ it('sends a marked shell handoff once and captures its exact completed brief ins
     if (m.sourceAttempt) { state = 'attempted-unresolved'; return { ok: true, data: { allowed: true } }; }
     if (m.sourceDispatch) { state = 'dispatched-unresolved'; return { ok: true, data: { armed: true } }; }
     if (m.sourceMessageId) { state = 'sent'; return { ok: true, data: {} }; }
-    if (typeof m.summary === 'string') { summaries.push(m.summary); return { ok: true, data: { job: { stage: 'opening', busy: true } } }; }
+    if (typeof m.summary === 'string') { summaries.push(m.summary); return { ok: true, data: { stored: true, job: { stage: 'opening', busy: true } } }; }
     return { ok: true, data: { token, ...(m.ticket ? {} : { prompt }), sourceSend: { state },
       job: { stage: 'handoff-pending', busy: true, automatic: false, sourceSend: { state } } } };
   } });
@@ -2223,7 +2223,7 @@ it('records a native shell conversation and UUID tool origin through the real is
   await hook.refreshFiber(); await hook.pullActivity(); hook.observe(); await hook.flush();
   const events = () => sent.filter(m => m.type === 'events').flatMap(m => m.entries.map((entry: any) => entry.event));
   await vi.waitFor(() => {
-    expect(events()).toContainEqual(expect.objectContaining({ kind: 'user_message', messageId: USER, text: 'hello' }));
+    expect(events(), JSON.stringify(events())).toContainEqual(expect.objectContaining({ kind: 'user_message', messageId: USER, text: 'hello' }));
     expect(events()).toContainEqual(expect.objectContaining({ kind: 'assistant_message', providerMessageId: ANSWER, text: 'Answer', final: true }));
     expect(events()).toContainEqual(expect.objectContaining({ kind: 'tool_evidence', calls: expect.arrayContaining([expect.objectContaining({ messageId: CALL, tool: 'read', answered: false })]) }));
   });

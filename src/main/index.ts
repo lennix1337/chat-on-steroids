@@ -21,6 +21,7 @@ import {
   disconnect,
   getStatus,
   onStatusChange,
+  onReinstallConnectionIntent,
   resumeConnectionLossNotices,
   setConnectionLossNotifier,
   shutdownConnection,
@@ -88,6 +89,7 @@ import {
   type SwarmSnapshot
 } from './agents.js';
 import { flushDurable, initDurableStore, readDurable, writeDurableNow, writeDurableSoon } from './durable.js';
+import { REINSTALL_CONNECTION_STATE, shouldConnectAtLaunch, type ReinstallConnectionIntent } from './reinstall-connection.js';
 import { performance } from 'node:perf_hooks';
 import { createStartupTiming, installStartupTiming, markStartup, STARTUP_STATE } from './startup-timing.js';
 import { loadConnectorIdentity } from './connector-identity.js';
@@ -130,6 +132,7 @@ import { resumeUpdateRefresh } from './update-all.js';
 import { UI_BASE_ZOOM, windowLayoutForDisplays, windowPlacementWasMaximized, titleBarOverlayForTheme, windowBackgroundForTheme } from './window-layout.js';
 import { openInPreferredBrowser } from './browser.js';
 import { loadedCosBrowser, onCosBrowserLoaded, syncCosBrowser } from './cos-browser/selection.js';
+import { wakeBrowserAtStartup } from './browser-startup.js';
 import {
   applyLoginStartup,
   isBackgroundLaunch,
@@ -853,6 +856,27 @@ void app.whenReady().then(async () => {
   // Deny every permission request; the UI needs none of them.
   session.defaultSession.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
 
+  // Preserve a live connector across an installer restart without enabling the ordinary
+  // auto-connect setting. A different Setup profile never inherits another profile's intent.
+  const launchProfile = getConfig().tunnel.profileId ?? 'default';
+  const savedReinstallConnection = await readDurable<ReinstallConnectionIntent>(REINSTALL_CONNECTION_STATE);
+  if (windowActivation.isDisabled()) return;
+  const connectAtLaunch = shouldConnectAtLaunch(getConfig().ui.autoConnect, process.argv, launchProfile, savedReinstallConnection);
+  let launchConnectAllowed = connectAtLaunch;
+  let lastReinstallIntent: ReinstallConnectionIntent | null = savedReinstallConnection;
+  const recordReinstallIntent = (profileId: string, active: boolean): void => {
+    if (!active) launchConnectAllowed = false;
+    if (lastReinstallIntent?.profileId === profileId && lastReinstallIntent.active === active) return;
+    const intent = { profileId, active };
+    lastReinstallIntent = intent;
+    void writeDurableNow(REINSTALL_CONNECTION_STATE, intent).catch(error => {
+      if (lastReinstallIntent === intent) lastReinstallIntent = null;
+      logWarn(`reinstall connection intent: ${String(error)}`);
+    });
+  };
+  onReinstallConnectionIntent(recordReinstallIntent);
+  if (!connectAtLaunch) recordReinstallIntent(launchProfile, false);
+
   // From here on a second launch may safely focus/recreate the window: renderer security policy
   // is installed and the renderer's fixed IPC methods already have handlers before it can load.
   // The same quit the tray's Quit performs. It has to go through `quitting` for the window's
@@ -906,14 +930,16 @@ void app.whenReady().then(async () => {
   // The CoS browser starts once the bridge listens: its extension looks for the app as soon as it
   // loads, and a miss would leave it waiting for its next retry.
   if (browserExtensionRequired(getConfig())) {
-    void startBridge().finally(() => void syncCosBrowser());
+    void startBridge().then(port => {
+      if (port !== null) return wakeBrowserAtStartup(() => !quitting && !windowActivation.isDisabled());
+    }).catch(error => logWarn(`browser startup: ${error.message}`)).finally(() => void syncCosBrowser());
   } else void syncCosBrowser();
   // Opt-in, and only once every fact it projects has been restored. ipc.ts starts and stops it
   // when the setting changes; a failed bind is logged and leaves the rest of the app untouched.
   if (getConfig().controlApi.enabled) {
     startControlApi().catch((error: Error) => logWarn(`control API did not start: ${error.message}`));
   }
-  if (getConfig().ui.autoConnect) void connect();
+  if (launchConnectAllowed && (getConfig().tunnel.profileId ?? 'default') === launchProfile) void connect();
   void resumeUpdateRefresh().catch((error: Error) => logWarn(`update refresh did not resume: ${error.message}`));
 
   // Never awaited: an unreachable GitHub, a slow download or a broken release must not delay a

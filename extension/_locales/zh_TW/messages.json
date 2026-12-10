@@ -80,6 +80,12 @@
   "content_bootstrap_worker": {
     "message": "這是 $1，是應用程式給子代理的指令，不是你輸入的內容"
   },
+  "content_bootstrap_worker_http_error": {
+    "message": "ChatGPT 拒絕了工作代理請求（HTTP $1）"
+  },
+  "content_bootstrap_worker_network_error": {
+    "message": "ChatGPT 無法連線至伺服器以啟動工作代理"
+  },
   "content_bootstrap_wrong_conversation": {
     "message": "為此開啟的頁面顯示的是另一個對話"
   },
@@ -1111,6 +1117,12 @@
   },
   "content_goal_error_goal_browser_send_unconfirmed": {
     "message": "應用程式無法確認 ChatGPT 是否收到輔助提示。重試前請先檢查輔助聊天，以避免重複傳送。"
+  },
+  "content_goal_error_goal_continuation_send_failed": {
+    "message": "續接訊息未傳送。請檢查此聊天的輸入框，然後關閉並重新開啟 Goal 或 Loop 以重試。"
+  },
+  "content_goal_error_goal_continuation_send_unconfirmed": {
+    "message": "應用程式無法確認 ChatGPT 是否收到了續接訊息。為避免重複傳送，請先檢查此聊天，再關閉並重新開啟 Goal 或 Loop。"
   },
   "content_goal_error_goal_owned_elsewhere": {
     "message": "另一個瀏覽器分頁正在處理這次續接。請到該分頁查看進度。"

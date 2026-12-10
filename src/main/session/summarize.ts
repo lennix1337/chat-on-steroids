@@ -512,7 +512,7 @@ function build(
           return {
             kind: 'agent',
             tone: 'good',
-            title: `Created ${plural(arr(args['workers']).length, 'worker agent')}`
+            title: args['queue_dependencies'] === true ? 'Requested dependent workers' : `Created ${plural(arr(args['workers']).length, 'worker agent')}`
           };
         case 'message': {
           // A batch names its recipients rather than reporting one of them; the count is
@@ -526,11 +526,13 @@ function build(
         }
         case 'finish':
           return { kind: 'agent', tone: 'good', title: 'Reported the finished task' };
+        case 'park':
+          return { kind: 'agent', tone: 'neutral', title: 'Requested worker wait' };
         default:
           return {
             kind: 'agent',
             tone: 'neutral',
-            title: 'Checked agent status',
+            title: typeof args['wait_for_report_ms'] === 'number' ? 'Waited for worker reports' : 'Checked agent status',
             ...(evidence.count !== null ? { detail: plural(evidence.count, 'message') } : {})
           };
       }

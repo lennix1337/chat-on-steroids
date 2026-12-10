@@ -24,7 +24,7 @@ vi.mock('electron', () => ({
   shell: { openExternal: async () => undefined }
 }));
 
-const { defaultConfig, initConfigPath, saveConfig } = await import('../src/main/config.js');
+const { defaultConfig, getConfig, initConfigPath, saveConfig } = await import('../src/main/config.js');
 const {
   beginPrimeTransfer,
   bindConversation,
@@ -132,12 +132,15 @@ afterAll(async () => {
 });
 
 beforeEach(async () => {
+  await store.flushSessions();
   resetContinuationsForTests();
   resetAgentsForTests();
   resetRecorderForTests();
   resetWorkspaces();
   resetGoalStateForTests();
   await resetSessionStoreForTests();
+  // Each test has its own history. Reused CHAT_A/B fixtures must not resolve to a prior case.
+  await fs.rm(sessionsRoot(), { recursive: true, force: true, maxRetries: 5 });
 });
 
 afterEach(() => {
@@ -192,6 +195,45 @@ describe('reopening from a saved summary (#1215)', () => {
     expect(await commitContinuation(reopened!.token, CHAT_B)).toBe(true);
   });
 
+  it('retains the Project of a saved summary after its terminal ticket was pruned', async () => {
+    const project = 'g-p-11111111222233334444555555555555';
+    const session = await createSession({ conversationId: CHAT_A });
+    const first = await openContinuationNow(session.id, CHAT_A, false, project);
+    const handoff = await attachSummary(first.token, SAMPLE_BRIEF);
+    expect(handoff?.provenance?.sourceProjectId).toBe(project);
+    expect(await abortContinuationNow(first.token, 'cancelled')).toBe(true);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.now() + CONTINUATION_TTL_MS * 2 + 1);
+    expect(continuationByToken(first.token)).toBeNull();
+    const reopened = await reopenWithHandoffNow(session.id, handoff!.id);
+    expect(reopened).toMatchObject({ state: 'awaiting-chat', project });
+  });
+
+  it('does not convert a concurrently opened fresh compaction into a saved-summary recovery', async () => {
+    const { sessionId, handoffId } = await abandonedAfterCapture();
+    const original = store.readHandoff;
+    let enter!: () => void, release!: () => void;
+    const reading = new Promise<void>(resolve => { enter = resolve; });
+    const pause = new Promise<void>(resolve => { release = resolve; });
+    const read = vi.spyOn(store, 'readHandoff').mockImplementationOnce(async (...args) => {
+      enter(); await pause; return original(...args);
+    });
+    const pending = reopenWithHandoffNow(sessionId, handoffId);
+    await reading;
+    const fresh = await openContinuationNow(sessionId, CHAT_A, true);
+    release();
+    expect(await pending).toBeNull();
+    expect(continuationByToken(fresh.token)).toMatchObject({ state: 'awaiting-summary', sourceSend: { state: 'not-attempted' }, handoffId: null });
+    expect(await handoffCount(sessionId)).toBe(1);
+    read.mockRestore();
+  });
+
+  it('refuses the saved-summary replacement guard once the current brief has been stored', async () => {
+    const { token } = await readyContinuation();
+    expect(await abortContinuationNow(token, 'cancelled', undefined, true)).toBe(false);
+    expect(continuationByToken(token)?.state).toBe('awaiting-chat');
+  });
+
   it('refuses while a run is open, for an older summary, and once the session moved on', async () => {
     const { sessionId, token } = await readyContinuation();
     const handoffId = (await getSession(sessionId))!.lastHandoffId!;
@@ -222,6 +264,72 @@ describe('reopening from a saved summary (#1215)', () => {
     expect(claim!.summary).toContain(SAMPLE_BRIEF.trim().slice(0, 60));
     expect(await commitContinuation(again!.token, CHAT_C)).toBe(true);
     expect(await attachedChat(sessionId)).toBe(CHAT_C);
+  });
+});
+
+describe('shared continuation ledger', () => {
+  it('serializes simultaneous opens and source Send checkpoints across independent sessions', async () => {
+    const a = await createSession({ conversationId: CHAT_A });
+    const b = await createSession({ conversationId: CHAT_B });
+    const durable = await import('../src/main/durable.js');
+    const snapshots: ReturnType<typeof snapshotContinuations>[] = [];
+    let release!: () => void;
+    let entered!: () => void;
+    let gate = new Promise<void>(resolve => { release = resolve; });
+    let firstWrite = new Promise<void>(resolve => { entered = resolve; });
+    let block = true;
+    const write = vi.spyOn(durable, 'writeDurableNow').mockImplementation(async (name, value) => {
+      if (name !== 'continuations') return;
+      const snapshot = structuredClone(value) as ReturnType<typeof snapshotContinuations>;
+      if (block) { block = false; entered(); await gate; }
+      snapshots.push(snapshot);
+    });
+    const openA = openContinuationNow(a.id, CHAT_A);
+    await firstWrite;
+    const readSession = store.getSession;
+    let secondRead!: () => void;
+    const bRead = new Promise<void>(resolve => { secondRead = resolve; });
+    const read = vi.spyOn(store, 'getSession').mockImplementation(async (...args) => {
+      const result = await readSession(...args);
+      if (args[0] === b.id) secondRead();
+      return result;
+    });
+    const openB = openContinuationNow(b.id, CHAT_B);
+    await bRead;
+    await Promise.resolve();
+    release();
+    const [ticketA, ticketB] = await Promise.all([openA, openB]);
+    read.mockRestore();
+    expect(snapshots.at(-1)?.entries.map(entry => entry.token)).toEqual([ticketA.token, ticketB.token]);
+    await beginContinuationSourceSendNow(ticketA.token);
+    await beginContinuationSourceSendNow(ticketB.token);
+    gate = new Promise<void>(resolve => { release = resolve; });
+    firstWrite = new Promise<void>(resolve => { entered = resolve; });
+    block = true;
+    const sendA = dispatchContinuationSourceSendNow(ticketA.token);
+    await firstWrite;
+    const sendB = dispatchContinuationSourceSendNow(ticketB.token);
+    release();
+    expect(await Promise.all([sendA, sendB])).toEqual([true, true]);
+    const persisted = snapshots.at(-1)!;
+    expect(persisted.entries.map(entry => entry.sourceSend?.state)).toEqual(['dispatched-unresolved', 'dispatched-unresolved']);
+    write.mockRestore();
+    resetContinuationsForTests();
+    await restoreContinuations(persisted);
+    expect(await dispatchContinuationSourceSendNow(ticketA.token)).toBe(false);
+    expect(await dispatchContinuationSourceSendNow(ticketB.token)).toBe(false);
+  });
+
+  it('restores live obligations even after the first 32 ledger entries', async () => {
+    const first = await createSession({ conversationId: CHAT_A });
+    const ticket = await openContinuationNow(first.id, CHAT_A, true);
+    const sample = snapshotContinuations().entries[0]!;
+    const terminals = Array.from({ length: 40 }, (_, i) => ({ ...sample, token: `terminal-token-${String(i).padStart(3, '0')}`,
+      state: 'aborted' as const, error: 'cancelled' }));
+    const saved = { ...snapshotContinuations(), entries: [...terminals, sample] };
+    resetContinuationsForTests();
+    await restoreContinuations(saved);
+    expect(continuationByToken(ticket.token)).toMatchObject({ state: 'awaiting-summary', automatic: true });
   });
 });
 
@@ -605,8 +713,7 @@ describe('claiming', () => {
     });
 
     const commit = commitContinuation(token, CHAT_B);
-    await Promise.resolve();
-    expect(continuationForSession(sessionId)?.state).toBe('committing');
+    await vi.waitFor(() => expect(continuationForSession(sessionId)?.state).toBe('committing'));
 
     // The retrying claimant wants its brief; what it must not get is the state put back to
     // `claimed`, which was the one way a second commit could enter behind the first.
@@ -698,6 +805,26 @@ describe('committing', () => {
     expect(await commitContinuation(token, CHAT_B)).toBe(true);
     expect(await commitContinuation(token, CHAT_B)).toBe(true);
     expect((await getSession(sessionId))?.chatIds).toEqual([CHAT_A, CHAT_B]);
+  });
+
+  it('keeps the manual title on Compact & Resume without offering a Web rename', async () => {
+    const { sessionId, token } = await readyContinuation();
+    const prior = getConfig();
+    const webTitle = await import('../src/main/web-chat-title.js');
+    const nativeRename = vi.spyOn(webTitle, 'renameWebChatTitle');
+    try {
+      await saveConfig({ ...prior, sessions: { ...prior.sessions, renameWebChatTitles: true } });
+      await store.renameSession(sessionId, 'My manual title', 'manual');
+      await claimContinuationNow(token, 'tab-1');
+      expect(await commitContinuation(token, CHAT_B)).toBe(true);
+      expect(await getSession(sessionId)).toMatchObject({
+        conversationId: CHAT_B, title: 'My manual title', titleSource: 'manual'
+      });
+      expect(nativeRename).not.toHaveBeenCalled();
+      expect(webTitle.offerWebChatTitleCheck('browser')).toBeUndefined();
+    } finally {
+      await saveConfig(prior);
+    }
   });
 
   it('records the sent resume message of the committed chat when its first call committed first', async () => {

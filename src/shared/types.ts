@@ -275,6 +275,7 @@ export interface SessionSettings {
   /** Compatibility projection. Canonical value is 0: recordings do not expire by age. */
   retainDays: number;
   checkWebChatTitles?: boolean;
+  renameWebChatTitles?: boolean;
   /** Estimated tokens at which the app starts suggesting a compaction. */
   advisoryTokens: number;
   /** Estimated tokens at which that suggestion becomes urgent. */
@@ -425,6 +426,8 @@ export interface MultiAgentSettings {
   globalMaxWorkers?: number;
   /** Chats working at once (#1694): 0 is off; 1–10 holds the app's automatic sends beyond that many working chats. */
   chatsAtOnce?: number;
+  /** Adapt the automatic-send ceiling using observed local claim latency, never above chatsAtOnce. */
+  adaptiveChatsAtOnce?: boolean;
   /** Permit self-contained calls when browser evidence cannot identify their conversation. */
   allowUnattributedCalls: boolean;
   /** Default-deny local tools to exact trusted conversations. */
@@ -675,6 +678,15 @@ export interface LogEntry {
 
 /** What the renderer needs to know about the extension bridge, without any secrets. */
 export interface BridgeStatus {
+  /** Local transport only: no page, provider, or native Send health inference. */
+  transportHealth?: {
+    wake: { connected: number; authenticating: number; oldestReplyAgeMs: number | null;
+      authenticated: number; pongs: number; lastRoundTripMs: number | null;
+      dropped: { timeout: number; backpressure: number; transport: number; protocol: number } } | null;
+    phases: Record<string, { count: number; p50Ms: number | null; p95Ms: number | null;
+      outcomes: { accepted: number; refused: number; retryable: number; error: number; interrupted: number } }>;
+    pendingCommands: number; leasedCommands: number; retainedReceipts: number;
+  };
   /** "Chats working at once" (#1694): ChatGPT asked the app to slow down; automatic sends wait until then. Null otherwise. */
   automaticPauseUntil?: number | null;
   /** Effective environment override, independent of the saved Settings choice. */
@@ -758,7 +770,7 @@ export interface CompanionEnvironment {
   /** ChatGPT tabs by state. */
   tabs: { open: number; discarded: number; frozen: number; loading: number; grouped: number; inBackgroundWindow: number };
   /** Which of ChatGPT's controls the most recently used awake ChatGPT tab still has. */
-  page: { composer: boolean; sendArea: boolean; modelMenu: boolean; plusMenu: boolean; language: string | null } | null;
+  page: { composer: boolean; sendArea: boolean; modelMenu: boolean; plusMenu: boolean; renameControl?: boolean; language: string | null } | null;
 }
 
 export interface CompanionTraceEntry {
@@ -837,6 +849,9 @@ export interface CompanionTabDiagnostics {
 export interface UpdateStatus {
   current: string;
   latest: string | null;
+  /** A local fork must review and integrate source rather than install upstream binaries. */
+  reviewOnly?: boolean;
+  releaseNotes?: string | null;
   stage: 'idle' | 'checking' | 'downloading' | 'ready' | 'failed';
   error: string | null;
   /** When the release API last answered, as epoch ms. Null until it has. */
@@ -847,7 +862,7 @@ export interface UpdateStatus {
 
 /** Receipt only; authoritative component state still establishes completion. */
 /** `confirm`: the update is downloaded; the app asks the person, then calls again with that version. */
-export type UpdateAllResult = 'restarting' | 'manual' | 'checking-connectors' | 'confirm';
+export type UpdateAllResult = 'restarting' | 'manual' | 'checking-connectors' | 'confirm' | 'review-upstream';
 
 /** Where an installation that cannot update itself gets the new version by hand. */
 export const RELEASES_PAGE = 'https://github.com/totec448-spec/chat-on-steroids/releases/latest';

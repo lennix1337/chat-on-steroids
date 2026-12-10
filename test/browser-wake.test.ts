@@ -8,7 +8,7 @@ import * as logger from '../src/main/logger.js';
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const close of cleanup.splice(0)) await close(); });
 async function setup(auth: (token: string) => Promise<boolean> = async token => token === 'paired', changed: () => void = () => undefined,
-  options: { quietReconnectMs?: number; summaryMs?: number } = {}) {
+  options: { quietReconnectMs?: number; summaryMs?: number; heartbeatMs?: number; replyMs?: number } = {}) {
   const server = http.createServer();
   const bridge = attachBrowserWake(server, req => req.headers.origin === 'chrome-extension://test', auth, changed, options);
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
@@ -146,18 +146,88 @@ describe('authenticated wake-only browser transport', () => {
 
   it('says when it dropped a browser that stopped answering its heartbeat', async () => {
     const logged = vi.spyOn(logger, 'logInfo').mockImplementation(() => undefined);
-    vi.useFakeTimers({ toFake: ['setInterval', 'Date'] });
     try {
-      const h = await setup();
+      const h = await setup(undefined, undefined, { heartbeatMs: 50, replyMs: 100 });
       const silent = h.client(undefined, 'browser'); await once(silent, 'open');
       const ready = once(silent, 'message'); silent.send('paired'); await ready;
       const closed = once(silent, 'close');
-      vi.advanceTimersByTime(60_000);
+      expect(h.bridge.connected()).toBe(true);
+      const ping = once(silent, 'message'); expect(String((await ping)[0])).toBe('ping');
       await closed;
       await new Promise(resolve => setTimeout(resolve, 20));
-      expect(logged.mock.calls.map(([line]) => line)).toContain('bridge: browser wake channel (browser) disconnected: no answer for 60 s');
+      expect(logged.mock.calls.map(([line]) => line)).toContain('bridge: browser wake channel (browser) disconnected: no answer for 0 s');
       expect(h.bridge.connected()).toBe(false);
-    } finally { vi.useRealTimers(); logged.mockRestore(); }
+      expect(h.bridge.health().dropped.timeout).toBe(1);
+    } finally { logged.mockRestore(); }
+  });
+  it('only credits a pong for an outstanding authenticated ping and cancels its deadline', async () => {
+      const h = await setup(undefined, undefined, { heartbeatMs: 200, replyMs: 400 });
+      const client = h.client(); await once(client, 'open');
+      const ready = once(client, 'message'); client.send('paired'); await ready;
+      client.send('pong');
+      // A wake hint cannot create an outstanding heartbeat or count as a reply.
+      const hint = once(client, 'message'); wakeBrowserWork(); await hint;
+      expect(h.bridge.health().pongs).toBe(0);
+      const ping = once(client, 'message');
+      expect(String((await ping)[0])).toBe('ping');
+      client.send('pong');
+      await vi.waitFor(() => expect(h.bridge.health()).toMatchObject({ pongs: 1, connected: 1 }));
+      expect(h.bridge.health().lastRoundTripMs).toBeLessThan(400);
+      client.on('message', bytes => { if (String(bytes) === 'ping') client.send('pong'); });
+      await new Promise(resolve => setTimeout(resolve, 450));
+      expect(h.bridge.connected()).toBe(true);
+      expect(h.bridge.health().dropped.timeout).toBe(0);
+  });
+  it('drops a backed-up peer before any further wake and reconnects with one current-work hint', async () => {
+    const h = await setup(); const client = h.client(); await once(client, 'open');
+    const ready = once(client, 'message'); client.send('paired'); await ready;
+    const getter = vi.spyOn(WebSocket.prototype, 'bufferedAmount', 'get').mockReturnValue(1024);
+    try {
+      const closed = once(client, 'close'); wakeBrowserWork(); wakeBrowserWork(); await closed;
+      expect(h.bridge.health()).toMatchObject({ connected: 0, dropped: { backpressure: 1 } });
+    } finally { getter.mockRestore(); }
+    const replacement = h.client(); await once(replacement, 'open');
+    const next = once(replacement, 'message'); replacement.send('paired');
+    expect(String((await next)[0])).toBe('wake');
+    expect(h.bridge.health()).toMatchObject({ connected: 1, authenticated: 2 });
+  });
+  it('contains a synchronous wake write failure without affecting a different peer', async () => {
+    const h = await setup(); const first = h.client(); const second = h.client();
+    await Promise.all([once(first, 'open'), once(second, 'open')]);
+    const firstReady = once(first, 'message'); first.send('paired'); await firstReady;
+    const secondReady = once(second, 'message'); second.send('paired'); await secondReady;
+    const original = WebSocket.prototype.send;
+    const send = vi.spyOn(WebSocket.prototype, 'send').mockImplementationOnce(() => { throw new Error('injected write error'); });
+    try {
+      const closed = once(first, 'close'); const next = once(second, 'message');
+      wakeBrowserWork(); await closed;
+      expect(String((await next)[0])).toBe('wake');
+      expect(h.bridge.health()).toMatchObject({ connected: 1, dropped: { transport: 1 } });
+      expect(send).toHaveBeenCalledTimes(2);
+    } finally { send.mockRestore(); }
+    expect(WebSocket.prototype.send).toBe(original);
+  });
+  it('retires a peer when its asynchronous wake write fails', async () => {
+    const h = await setup(); const client = h.client(); await once(client, 'open');
+    const ready = once(client, 'message'); client.send('paired'); await ready;
+    const send = vi.spyOn(WebSocket.prototype, 'send').mockImplementationOnce((...args) => {
+      const callback: unknown = args.at(-1);
+      if (typeof callback === 'function') setImmediate(() => callback(new Error('injected callback error')));
+    });
+    try {
+      const closed = once(client, 'close'); wakeBrowserWork(); await closed;
+      expect(h.bridge.health()).toMatchObject({ connected: 0, dropped: { transport: 1 } });
+    } finally { send.mockRestore(); }
+  });
+  it('refuses a stale peer before the heartbeat sweep can run', async () => {
+    const h = await setup(); const client = h.client(); await once(client, 'open');
+    const ready = once(client, 'message'); client.send('paired'); await ready;
+    const now = Date.now(); const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 45_000);
+    try {
+      expect(h.bridge.connected()).toBe(false);
+      const closed = once(client, 'close'); wakeBrowserWork(); await closed;
+      expect(h.bridge.health().dropped.timeout).toBe(1);
+    } finally { clock.mockRestore(); }
   });
   it('rejects ordinary web origins before authentication', async () => {
     const h = await setup(); const client = h.client('https://chatgpt.com');

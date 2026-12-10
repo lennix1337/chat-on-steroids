@@ -469,6 +469,26 @@ var CLF_DOM = (() => {
     }, '');
   }
 
+  const CHAT_TITLE_LINK = 'a[data-sidebar-item="true"][href], nav a[href], [role="navigation"] a[href], a[aria-current="page"][href]';
+
+  function chatTitleLinkId(link) {
+    const url = new URL(link.href, location.href);
+    return url.origin === location.origin ? conversationFromPath(url.pathname) : null;
+  }
+
+  function chatTitleVisible(node) {
+    return node.getClientRects().length > 0 && !node.closest('[hidden],[aria-hidden="true"],[inert]');
+  }
+
+  function sidebarLinkTitle(link) {
+    if (link.querySelector('input,textarea,[contenteditable="true"]')) return null;
+    const label = link.querySelector('[dir="auto"]') ?? link;
+    const visibleTitle = label.textContent?.trim();
+    const attributeTitle = link.getAttribute('title')?.trim();
+    if (visibleTitle && attributeTitle && visibleTitle !== attributeTitle) return null;
+    return visibleTitle || attributeTitle || null;
+  }
+
   /** Confirm the current page title against the sidebar link for this exact chat. */
   function confirmedConversationTitle(expected) {
     return safe(() => {
@@ -477,22 +497,118 @@ var CLF_DOM = (() => {
       if (conversationId() !== expected) return null;
       const title = conversationTitle();
       if (!title) return null;
-      const selector = 'a[data-sidebar-item="true"][href], nav a[href], [role="navigation"] a[href], a[aria-current="page"][href]';
-      const rows = [...document.querySelectorAll(selector)].filter(link => {
-        const target = new URL(link.href, location.href);
-        return target.origin === location.origin && conversationFromPath(target.pathname) === expected &&
-          !link.closest('[hidden],[aria-hidden="true"],[inert]') && link.getClientRects().length > 0;
-      });
-      if (!rows.length || !rows.every(link => {
-        if (link.querySelector('input,textarea,[contenteditable="true"]')) return false;
-        const label = link.querySelector('[dir="auto"]') ?? link;
-        const visibleTitle = label.textContent?.trim();
-        const attributeTitle = link.getAttribute('title')?.trim();
-        if (visibleTitle && attributeTitle && visibleTitle !== attributeTitle) return false;
-        return (visibleTitle || attributeTitle) === title;
-      })) return null;
+      const rows = [...document.querySelectorAll(CHAT_TITLE_LINK)].filter(link =>
+        chatTitleLinkId(link) === expected && chatTitleVisible(link));
+      if (!rows.length || !rows.every(link => sidebarLinkTitle(link) === title)) return null;
       return title;
     }, null);
+  }
+
+  /** undefined for older sidebar markup, null for an ambiguous or inactive marked row. */
+  function nativeRenameSidebarLink(expected) {
+    const rows = [...document.querySelectorAll('[role="group"][data-sidebar-archive-chatgpt-id]')]
+      .filter(row => row.getAttribute('data-sidebar-archive-chatgpt-id') === expected && chatTitleVisible(row));
+    if (!rows.length) return undefined;
+    if (rows.length !== 1) return null;
+    const links = [...rows[0].querySelectorAll('a[href]')].filter(chatTitleVisible);
+    return links.length === 1 && links[0].getAttribute('aria-current') === 'page' &&
+      chatTitleLinkId(links[0]) === expected ? links[0] : null;
+  }
+
+  /** Read the active native row's title even when the tab caption still describes another chat. */
+  function nativeConversationTitle(expected) {
+    return safe(() => {
+      if (conversationId() !== expected) return null;
+      const link = nativeRenameSidebarLink(expected);
+      if (link === undefined) return confirmedConversationTitle(expected);
+      const title = link && sidebarLinkTitle(link);
+      return title && title.length <= 200 ? title : null;
+    }, null);
+  }
+
+  const CHAT_RENAME_LABELS = new Set([
+    'rename', 'cambiar nombre', 'cambiar el nombre', 'renombrar', 'umbenennen', 'renommer', '名前を変更', '이름 바꾸기',
+    '이름 변경', 'renomear', 'переименовать', 'yeniden adlandır', 'đổi tên', '重命名', '重新命名'
+  ]);
+
+  function nativeChatRenameControl(expected, oldTitle) {
+    if (nativeConversationTitle(expected) !== oldTitle) return null;
+    const nativeLink = nativeRenameSidebarLink(expected);
+    const links = nativeLink ? [nativeLink] : document.querySelectorAll(CHAT_TITLE_LINK);
+    const eligible = new Map();
+    for (const link of links) {
+      if (!chatTitleVisible(link) || chatTitleLinkId(link) !== expected) continue;
+      // Some sidebars put the options inside the link. Others put it next to the link in
+      // the row wrapper, which can also outlive the link when the editor replaces it.
+      const rows = new Set([link, link.parentElement, link.parentElement?.parentElement, link.closest('[role="group"]')]);
+      for (const row of rows) {
+        if (!row || row.matches('nav,[role="navigation"],body')) continue;
+        const links = row === link ? [link] : [...row.querySelectorAll('a[href]')].filter(chatTitleVisible);
+        if (links.length !== 1 || links[0] !== link) continue;
+        const triggers = [...row.querySelectorAll('button[aria-haspopup="menu"],[role="button"][aria-haspopup="menu"],button[data-testid^="history-item-"][data-testid$="-options"]')]
+          .filter(button => !button.disabled && button.getAttribute('aria-disabled') !== 'true' &&
+            button.getAttribute('aria-expanded') !== 'true' && chatTitleVisible(button));
+        if (triggers.length === 1) eligible.set(triggers[0], { trigger: triggers[0], row });
+      }
+    }
+    return eligible.size === 1 ? eligible.values().next().value : null;
+  }
+
+  function nativeChatRenameItem(trigger) {
+    const menuId = trigger.getAttribute('aria-controls');
+    if (!trigger.isConnected) return null;
+    const menus = [...document.querySelectorAll('[role="menu"]')].filter(menu =>
+      chatTitleVisible(menu) && (menuId && menu.id === menuId ||
+        trigger.id && menu.getAttribute('aria-labelledby') === trigger.id));
+    if (menus.length !== 1) return null;
+    const [menu] = menus;
+    const items = [...menu.querySelectorAll('[role="menuitem"]')].filter(item => {
+      if (item.closest('[role="menu"]') !== menu || item.getAttribute('aria-disabled') === 'true' ||
+          item.disabled || !chatTitleVisible(item)) return false;
+      if (item.matches('[data-testid="rename-chat"],[data-testid="rename-chat-menu-item"]')) return true;
+      // Some native menus expose no action id. Keep the localized caption fallback limited
+      // to the exact row's menu and require a unique match (covered with Spanish captions).
+      const label = item.cloneNode(true);
+      label.querySelectorAll('[aria-hidden="true"],kbd').forEach(node => node.remove());
+      return CHAT_RENAME_LABELS.has(label.textContent.trim().replace(/\s+/g, ' ').toLowerCase());
+    });
+    return items.length === 1 ? items[0] : null;
+  }
+
+  function nativeChatRenameInput(row, expected, oldTitle, previousInputs) {
+    if (!row.isConnected || conversationId() !== expected) return null;
+    const marked = row.getAttribute('data-sidebar-archive-chatgpt-id');
+    if (marked === null ? conversationTitle() !== oldTitle : marked !== expected) return null;
+    const inputs = [...row.querySelectorAll('input:not([type]),input[type="text"]')].filter(input =>
+      !previousInputs.has(input) && !input.disabled && !input.readOnly && chatTitleVisible(input));
+    const active = document.activeElement;
+    return inputs.length === 1 && inputs[0].value === oldTitle &&
+      (active === inputs[0] || active === document.body || row.contains(active)) ? inputs[0] : null;
+  }
+
+  function readRenameAccount(conversation) {
+    return new Promise(resolve => {
+      const nonce = crypto.randomUUID();
+      const finish = proof => {
+        clearTimeout(timer);
+        window.removeEventListener('message', receive);
+        resolve(proof);
+      };
+      const receive = event => {
+        const data = event.data;
+        if (event.source !== window || event.origin !== location.origin ||
+            data?.source !== 'clf-rename-account-reply' || data.nonce !== nonce) return;
+        const key = data.proof?.accountKey;
+        if (typeof key === 'string' && /^[a-f0-9]{64}$/.test(key)) finish({ accountKey: key });
+        else {
+          const reason = data.proof?.reason;
+          finish({ reason: reason === 'account-mismatch' || reason === 'workspace-chat' ? reason : 'account-unconfirmed' });
+        }
+      };
+      const timer = setTimeout(() => finish({ reason: 'account-unconfirmed' }), 1000);
+      window.addEventListener('message', receive);
+      window.postMessage({ source: 'clf-rename-account-ask', nonce, conversationId: conversation }, location.origin);
+    });
   }
 
   /**
@@ -863,32 +979,100 @@ var CLF_DOM = (() => {
     }, []);
   }
 
+  // Focusing a page, placing the caret or selecting/reading text is not an edit.
+  // Keep actual editor input and activation of native controls as revocation evidence.
+  function passiveKey(event) {
+    return ['Shift', 'Control', 'Alt', 'Meta', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown', 'Tab'].includes(event.key);
+  }
+
+  function interactivePointer(event) {
+    const target = event.target?.nodeType === 1 ? event.target : event.target?.parentElement;
+    const control = target?.closest('a[href],button,input,select,textarea,label,summary,[role="button"],[role="link"],[role="menuitem"],[role="option"],[role="checkbox"],[role="switch"]');
+    const chip = target?.closest('[contenteditable="false"]');
+    return !!control || !!(chip && composer()?.contains(chip));
+  }
+
   /** A pre-Send draft lease lasts only for this operation and these exact DOM nodes. */
-  function captureComposerDraft(value, stillCurrent = () => true) {
+  function captureComposerDraft(value, stillCurrent = () => true, beforeUpload = false, replaceable = false) {
     let box = composer(), host = composerBox() || composerActions()?.host;
     let rebound = false, withdrawRebound = false;
     // Native rich-text normalization moves line breaks into paragraph structure.
     // Keep the same text comparison used by send receipts; editor identity and
     // trusted edits still revoke the lease even when a user only changes spacing.
     const compact = text => String(text || '').replace(/[\u200b-\u200d\u2060\ufeff\s]+/g, '');
-    const insertedText = compact(editorText(box));
+    const initialText = compact(editorText(box));
+    let insertedText = initialText;
+    let ownsText = !beforeUpload;
+    let inserting = false;
     let touched = false;
     let files = [];
     const events = ['input', 'change', 'keydown', 'pointerdown', 'paste', 'drop'];
-    const changed = event => { if (event.isTrusted) touched = true; };
-    for (const name of events) host?.addEventListener(name, changed, true);
-    const same = () => !touched && stillCurrent() && composer() === box && box?.isConnected && compact(editorText(box)) === insertedText;
+    // Observe trusted edits even in the replacement form, before the upload
+    // observer has had a chance to adopt its editor.
+    const changed = event => {
+      if (!event.isTrusted || !event.target?.nodeType ||
+          !(host?.contains(event.target) || composerBox()?.contains(event.target))) return;
+      // The synchronous native edit below can itself emit trusted input.
+      if (inserting && event.type === 'input' && box?.contains(event.target)) return;
+      // Clicking inside the editor to inspect a pending draft, or moving the
+      // caret, is not an edit. Actual input/paste/drop and attachment/Send
+      // controls still immediately revoke our ownership.
+      if (event.type === 'pointerdown' && !interactivePointer(event)) return;
+      if (event.type === 'keydown' && passiveKey(event)) return;
+      touched = true;
+    };
+    for (const name of events) document.addEventListener(name, changed, true);
+    // Keep the existing refusal conditions, but distinguish them in upload diagnostics.
+    // These fixed codes never include draft text, file names or event contents.
+    const untouchedFailure = () => {
+      if (touched) return 'attachment-draft-changed-trusted-interaction';
+      if (!stillCurrent()) return 'attachment-draft-changed-target-revoked';
+      const current = composer();
+      if (current !== box) return current ? 'attachment-draft-changed-editor-replaced' : 'attachment-draft-changed-editor-missing';
+      if (!box?.isConnected) return 'attachment-draft-changed-editor-missing';
+      if (compact(editorText(box)) !== insertedText) return 'attachment-draft-changed-text';
+      return null;
+    };
+    const same = () => !untouchedFailure();
     const ownsAttachments = () => {
-      if (!same() || !host) return false;
+      if (!same() || !host || (composerBox() || composerActions()?.host) !== host) return false;
       const current = [...host.querySelectorAll('button[aria-label]')].filter(node => composerFileName(node));
       return current.length === files.length && current.every(node => files.includes(node)) &&
         !host.querySelector('[aria-busy="true"], [role="progressbar"], [data-inline-file-uploading]');
     };
     return {
       attachments(nodes) { if (same()) files = [...nodes]; },
-      touched: () => touched,
       untouched: same,
+      untouchedFailure,
       current: ownsAttachments,
+      insertAfterUpload(text, mode, failure) {
+        if (!ownsAttachments()) return false;
+        inserting = true;
+        try {
+          if (!insertPrompt(text, mode, failure)) return false;
+          value = text;
+          insertedText = compact(editorText(box));
+          ownsText = true;
+          return ownsAttachments();
+        } finally { inserting = false; }
+      },
+      uploadState() {
+        if (touched) return 'user-edited';
+        if (files.length || !stillCurrent()) return 'changed';
+        const next = composer(), nextHost = composerBox() || composerActions()?.host;
+        if (!next?.isConnected || !nextHost) return 'waiting';
+        const nextText = compact(editorText(next));
+        // The first attachment can remount the editor with an empty paragraph
+        // before React restores its text. Wait for the exact draft; never type
+        // into the replacement or accept a different nonempty draft.
+        if (!ownsText && replaceable && (nextText === '' || nextText === initialText)) {
+          // The elected opening/known app residue may be reset by native hydration.
+          // Never adopt another nonempty draft, or any trusted edit.
+          insertedText = nextText;
+        } else if (nextText !== insertedText) return nextText === '' ? 'waiting' : 'changed';
+        box = next; host = nextHost;
+        return same() ? 'ready' : 'changed';
+      },
       async clear() {
         if (!ownsAttachments() || !host) return false;
         const current = [...host.querySelectorAll('button[aria-label]')].filter(node => composerFileName(node));
@@ -906,7 +1090,7 @@ var CLF_DOM = (() => {
           observer.observe(host, { childList: true, subtree: true, attributes: true });
           timer = setTimeout(finish, 1500); check();
         });
-        return same() && !hasComposerAttachments() && clearPromptExact(value);
+        return same() && !hasComposerAttachments() && (ownsText ? clearPromptExact(value) : current.length > 0);
       },
       /*
        * #744: React can remount the composer between insertion and Send and keep the exact text.
@@ -914,13 +1098,11 @@ var CLF_DOM = (() => {
        * it: no trusted edit, no attachment on either side, the same compact text. Callers allow
        * this only before Send authorization, where a fresh press cannot deliver twice.
        */
-      rebind(allowAttachments = false) {
+      rebind() {
         if (rebound || touched || files.length || !stillCurrent() || same()) return false;
         const next = composer(), nextHost = composerBox() || composerActions()?.host;
-        if (!next?.isConnected || next === box || compact(editorText(next)) !== insertedText || (!allowAttachments && hasComposerAttachments())) return false;
-        for (const name of events) host?.removeEventListener(name, changed, true);
+        if (!next?.isConnected || next === box || compact(editorText(next)) !== insertedText || hasComposerAttachments()) return false;
         box = next; host = nextHost; rebound = true;
-        for (const name of events) host?.addEventListener(name, changed, true);
         return same();
       },
       /**
@@ -930,21 +1112,19 @@ var CLF_DOM = (() => {
        * attachments, and follows at most one React composer remount before deleting anything.
        */
       withdraw() {
-        if (touched || files.length || hasComposerAttachments()) return false;
+        if (!ownsText || touched || files.length || hasComposerAttachments()) return false;
         let current = composer();
         if (!current?.isConnected || compact(editorText(current)) !== insertedText) return false;
         if (current !== box) {
           if (withdrawRebound) return false;
           const nextHost = composerBox() || composerActions()?.host;
-          for (const name of events) host?.removeEventListener(name, changed, true);
           box = current; host = nextHost; withdrawRebound = true;
-          for (const name of events) host?.addEventListener(name, changed, true);
         }
         current = composer();
         if (touched || current !== box || !box?.isConnected || compact(editorText(box)) !== insertedText || hasComposerAttachments()) return false;
         return clearPromptExact(value);
       },
-      dispose() { for (const name of events) host?.removeEventListener(name, changed, true); }
+      dispose() { for (const name of events) document.removeEventListener(name, changed, true); }
     };
   }
 
@@ -2085,10 +2265,10 @@ var CLF_DOM = (() => {
    * until the person cleared or sent it by hand. Only a brief this page typed itself, unchanged, is
    * taken (a page reloaded since has none of its own); an attachment or a busy page keeps it.
    */
-  function clearResumeResidue() {
+  function clearResumeResidue(corePath = null) {
     // Only a brief the app typed itself, word for word, here or on an earlier page of this tab: one a person
     // added to stays (CodeRabbit on #2069). The page that typed it may be gone (#2115), so the record is stored.
-    return clearOwnResidue(OWN_RESIDUE, text => ownBrief(text), ownMentionFreeText);
+    return clearOwnResidue(OWN_RESIDUE, text => ownBrief(text), box => ownMentionFreeText(box, corePath), true);
   }
 
   /** An app mention chip's app/link id ("app://asdk_app_…" or "app://link_…"), or null. */
@@ -2103,29 +2283,33 @@ var CLF_DOM = (() => {
    * draft ends with names the app as it is called now, so an app renamed in ChatGPT shows under a name the app does
    * not list; the chip's id is what the app proved to be its own (#2159). Another app's chip stays in the text.
    */
-  function ownMentionFreeText(box) {
+  function ownMentionFreeText(box, corePath = null) {
     if (!box?.querySelector?.(APP_MENTION_CHIP) || typeof box.cloneNode !== 'function') return null;
     const own = new Set(ownApps.flatMap(app => (app.linkId ? [app.appId, app.linkId] : [app.appId])));
+    // The bootstrap may use the browser's verified Core sighting before the
+    // app has a connector attribution. Use that same identity for its residue.
+    if (typeof corePath === 'string' && /^app:\/\/asdk_app_[A-Za-z0-9_-]{1,160}$/.test(corePath)) own.add(corePath.slice(6));
     const clone = box.cloneNode(true);
-    let removed = 0;
-    const danglingAt = [];
-    for (const chip of clone.querySelectorAll(APP_MENTION_CHIP)) {
-      const id = chipAppId(chip);
-      if (id && own.has(id)) {
-        const prev = chip.previousSibling;
-        if (prev?.nodeType === 3 && prev.nodeValue?.endsWith('@')) danglingAt.push(prev);
-        chip.remove();
-        removed++;
-      }
-    }
-    // Another app's chip left in the text: its label must not pass for a connector name once ours is gone (CodeRabbit on #2185).
-    if (!removed || clone.querySelector(APP_MENTION_CHIP)) return null;
+    const chips = [...clone.querySelectorAll(APP_MENTION_CHIP)];
+    const top = chips.filter(chip => !chip.parentElement?.closest(APP_MENTION_CHIP));
+    // The app adds one trailing mention. Preserve extra or moved chips and
+    // any words the person appended, even if they name our own connector.
+    if (top.length !== 1 || !chips.every(chip => own.has(chipAppId(chip)))) return null;
+    const chip = top[0];
+    const tail = document.createRange();
+    tail.selectNodeContents(clone);
+    tail.setStartAfter(chip);
+    if (compactDraft(editorText(tail.cloneContents()))) return null;
+    const prev = chip.previousSibling;
+    chip.remove();
     const bare = compactDraft(editorLines(clone));
-    if (ownBrief(bare) || !danglingAt.length) return bare;
-    for (const node of danglingAt) {
-      if (node.nodeValue?.endsWith('@')) node.nodeValue = node.nodeValue.slice(0, -1);
+    if (ownBrief(bare, false)) return bare;
+    if (prev?.nodeType === 3 && prev.nodeValue?.endsWith('@')) {
+      prev.nodeValue = prev.nodeValue.slice(0, -1);
+      const withoutAt = compactDraft(editorLines(clone));
+      if (ownBrief(withoutAt, false)) return withoutAt;
     }
-    return compactDraft(editorLines(clone));
+    return null;
   }
 
   /**
@@ -2134,7 +2318,7 @@ var CLF_DOM = (() => {
    * knows it.
    */
   const residueKind = text => RESUME_RESIDUE.test(text) ? 'brief' : FIRST_MESSAGE_RESIDUE.test(text) ? 'context' : HANDOFF_RESIDUE.test(text) ? 'handoff' : null;
-  function draftEvidence() {
+  function draftEvidence(corePath = null) {
     return safe(() => {
       const box = composer();
       if (!box?.isConnected) return 'no-editor';
@@ -2145,8 +2329,9 @@ var CLF_DOM = (() => {
       if (!text) return 'empty';
       const kind = residueKind(text);
       if (!kind) return 'other';
-      const bare = ownMentionFreeText(box);
-      return `${kind}-${ownBrief(text) || (bare !== null && ownBrief(bare)) ? 'own' : 'foreign'}`;
+      const bare = ownMentionFreeText(box, corePath);
+      const owned = box.querySelector(APP_MENTION_CHIP) ? bare !== null && ownBrief(bare) : ownBrief(text);
+      return `${kind}-${owned ? 'own' : 'foreign'}`;
     }, 'unknown');
   }
   const mentionChipCount = () => safe(() => composer()?.querySelectorAll?.(APP_MENTION_CHIP).length ?? 0, 0);
@@ -2159,9 +2344,9 @@ var CLF_DOM = (() => {
    * proof: briefs older than the four newest are not listed. Only a draft of the app's kinds gets numbers, never a read-only, busy or
    * attachment reason.
    */
-  function draftSize() {
+  function draftSize(corePath = null) {
     return safe(() => {
-      if (!/^(brief|context|handoff)-/.test(draftEvidence())) return '';
+      if (!/^(brief|context|handoff)-/.test(draftEvidence(corePath))) return '';
       const box = composer();
       const text = box?.isConnected ? compactDraft(editorText(box)) : '';
       if (!text || !residueKind(text)) return '';
@@ -2180,7 +2365,9 @@ var CLF_DOM = (() => {
    */
   const TYPED_BRIEFS_KEY = 'clf-typed-briefs-v1';
   // Each Compact & Resume types two of the app's own texts, the handoff request and the brief.
-  const MAX_TYPED_BRIEFS = 48;
+  // A single busy browser can type dozens of worker/context messages between
+  // visits to a Project home. Keep exact fingerprints of older drafts too.
+  const MAX_TYPED_BRIEFS = 512;
   const typedBriefs = [];
   function briefFingerprint(text) {
     // cyrb53: a fast 53-bit hash. Identity, not security; two briefs sharing one is not a concern.
@@ -2199,17 +2386,15 @@ var CLF_DOM = (() => {
       return Array.isArray(raw) ? raw.filter(value => typeof value === 'string').slice(-MAX_TYPED_BRIEFS) : [];
     } catch { return []; }
   }
-  function ownBrief(text) {
+  function ownBrief(text, allowPlainLabel = true) {
     const known = [...typedBriefs, ...storedBriefs()];
     if (known.includes(briefFingerprint(text))) return true;
+    if (!allowPlainLabel) return false;
     // A typed first message plus the label of the mention that was added after it: exactly one of this
     // installation's connector names, nothing else (a person's note after it keeps the text theirs).
     const labels = connectorNames().map(compactDraft);
-    return known.some(fingerprint => {
-      const length = Number(fingerprint.split(':')[0]);
-      return Number.isInteger(length) && length > 0 && length < text.length &&
-        labels.includes(text.slice(length)) && briefFingerprint(text.slice(0, length)) === fingerprint;
-    });
+    return labels.some(label => label.length > 0 && label.length < text.length && text.endsWith(label) &&
+      known.includes(briefFingerprint(text.slice(0, -label.length))));
   }
   function rememberTypedBrief(value) {
     const text = compactDraft(value);
@@ -2235,7 +2420,7 @@ var CLF_DOM = (() => {
     return String(value).replace(/\\(?=\r?\n)/g, '').replace(/\\(?=[!-/:-@[-`{-~])/g, '').replace(/&#x20;/gi, ' ').replace(/[\u200b-\u200d\u2060\ufeff]/g, '').replace(/\s+/g, '');
   }
 
-  function clearOwnResidue(pattern, owned = () => true, withoutOwnMentions = () => null) {
+  function clearOwnResidue(pattern, owned = () => true, withoutOwnMentions = () => null, proveChips = false) {
     return safe(() => {
       const box = composer();
       if (!composerWritable() || generating() || stopButton() || hasComposerAttachments()) return false;
@@ -2244,7 +2429,7 @@ var CLF_DOM = (() => {
       // read as a different text and the app's own handoff counted as foreign.
       const text = compactDraft(editorLines(box));
       if (!text || !pattern.test(text)) return false;
-      if (!owned(text)) {
+      if ((proveChips && box.querySelector(APP_MENTION_CHIP)) || !owned(text)) {
         const bare = withoutOwnMentions(box);
         if (bare === null || !pattern.test(bare) || !owned(bare)) return false;
       }
@@ -2886,9 +3071,11 @@ var CLF_DOM = (() => {
         // A new chat's shell can redraw its first exchange without the question before any read
         // of the page sees it (#942). ChatGPT's own Send request, the first one after this click,
         // still names that question exactly; the caller decides whether to take its id.
-        if (acceptUserReceipt && sentRequest && clickedAt !== null) {
+        if (sentRequest && clickedAt !== null) {
           const sent = safe(() => sentRequest(clickedAt), null);
-          if (sent && !priorUserIds.has(sent.id) && acceptUserReceipt({ id: sent.id, role: 'user', sentRequest: true }, currentConversation)) {
+          if (sent && !priorUserIds.has(sent.id) && (acceptUserReceipt
+            ? acceptUserReceipt({ id: sent.id, role: 'user', sentRequest: true }, currentConversation)
+            : !!currentConversation && !beforeConversation)) {
             return true;
           }
         }
@@ -3106,6 +3293,20 @@ var CLF_DOM = (() => {
     const dot = original.lastIndexOf('.');
     if (dot <= 0 || !observed || !observed.startsWith(original.slice(0, dot)) || !observed.endsWith(original.slice(dot))) return false;
     return /^\([1-9]\d{0,5}\)$/.test(observed.slice(dot, observed.length - (original.length - dot)));
+  }
+  // Distinct original names must remain unambiguous; repeated copies of the
+  // same filename are a multiset, not competing owners of one native tile.
+  function matchesUploadNames(images, tiles) {
+    const counts = new Map();
+    for (const image of images) counts.set(image.name, (counts.get(image.name) || 0) + 1);
+    const names = [...counts.keys()];
+    for (const tile of tiles) {
+      const observed = composerFileName(tile);
+      const matches = names.filter(name => name === observed || collisionRenamedFile(name, observed));
+      if (matches.length !== 1 || counts.get(matches[0]) <= 0) return false;
+      counts.set(matches[0], counts.get(matches[0]) - 1);
+    }
+    return [...counts.values()].every(count => count === 0);
   }
   /**
    * This install's connector names in ChatGPT (core, desktop, plugins), as the app reports them.
@@ -3329,7 +3530,7 @@ var CLF_DOM = (() => {
     return null;
   }
 
-  async function uploadImages(images, stillCurrent = () => true, draft = null, files = [], onFailure = () => {}) {
+  async function uploadImages(images, stillCurrent = () => true, draft = null, files = [], onFailure = () => {}, beforeText = false) {
     // Only fixed reason codes leave the DOM; never file names or page content.
     const refuse = reason => { onFailure(reason); return false; };
     if (files.length) images = [...(images || []), ...files];
@@ -3339,16 +3540,9 @@ var CLF_DOM = (() => {
     if (hasComposerAttachments()) return refuse('attachment-draft-occupied');
     const png = files.length === 1 && images.length === 1 && files[0].type === 'image/png' &&
       /\.png$/i.test(files[0].name) ? files[0] : null;
-    // The current shell uses React-generated ids. Elect by the native upload kind
-    // inside this exact composer's form; a second matching input is ambiguous.
-    const host = composerBox();
-    const candidates = [...(host?.querySelectorAll('input[type="file"]') || [])].filter(node =>
-      !node.disabled && (files.length ? !node.accept : node.accept === 'image/*'));
-    const input = candidates.length === 1 ? candidates[0] : null;
-    if (!input) return refuse('attachment-input-unavailable');
-    const priorTiles = new Set((composerBox() || composerActions()?.host)?.querySelectorAll('button[aria-label]') || []);
-    const transfer = new DataTransfer();
+    let transfer;
     try {
+      transfer = new DataTransfer();
       for (const image of images) {
         if (image instanceof File) { transfer.items.add(image); continue; }
         if (typeof image.name !== 'string' || !/^data:image\/webp;base64,[A-Za-z0-9+/]+={0,2}$/.test(image.dataUrl) || image.dataUrl.length > 512100) return refuse('attachment-data-invalid');
@@ -3356,15 +3550,28 @@ var CLF_DOM = (() => {
         const bytes = Uint8Array.from(raw, (char) => char.charCodeAt(0));
         transfer.items.add(new File([bytes], image.name, { type: 'image/webp' }));
       }
-      input.files = transfer.files;
-      input.dispatchEvent(new Event('change', { bubbles: true }));
     } catch { return refuse('attachment-input-rejected'); }
+    // The native composer may mount before its upload inputs. Prefer the generic
+    // file control for originals, or the image control for normalized images.
+    // A unique alternate is valid only when it accepts every requested file.
+    const imageOnly = images.every(image => !(image instanceof File) || image.type.startsWith('image/'));
+    const uploadControl = host => {
+      const candidates = [...(host?.querySelectorAll('input[type="file"]') || [])].filter(node =>
+        !node.disabled && node.getAttribute('aria-disabled') !== 'true' && !node.closest('fieldset[disabled]'));
+      const generic = candidates.filter(node => !node.accept.trim());
+      const photos = imageOnly ? candidates.filter(node => node.accept.trim() === 'image/*') : [];
+      const preferred = files.length ? generic : photos;
+      const alternate = files.length ? photos : generic;
+      const chosen = preferred.length ? preferred : alternate;
+      return chosen.length === 1 ? chosen[0] : null;
+    };
     return new Promise((resolve) => {
       let observer, timer, reader;
+      let dispatched = false, priorTiles;
       let blobSource = null, blobMatch = null;
       let ownedTiles = null;
       let finished = false;
-      let waitingFor = 'attachment-tile-unconfirmed';
+      let waitingFor = 'attachment-input-unavailable';
       const finish = (ok, reason) => {
         if (finished) return;
         finished = true;
@@ -3376,13 +3583,37 @@ var CLF_DOM = (() => {
       const check = () => {
         if (finished) return;
         if (!stillCurrent()) return finish(false, 'attachment-target-changed');
-        if (draft?.untouched && !draft.untouched()) {
-          const nextComposer = composer();
-          if (nextComposer?.isConnected ? !draft.rebind?.(true) : draft.touched?.()) return finish(false, 'attachment-draft-changed');
-          if (!nextComposer?.isConnected) { waitingFor = 'attachment-composer-unavailable'; return; }
+        if (draft?.uploadState) {
+          const state = draft.uploadState();
+          if (state === 'user-edited' || state === 'changed') return finish(false,
+            draft.untouchedFailure?.() || 'attachment-draft-changed');
+          if (state === 'waiting') {
+            waitingFor = composer()?.isConnected ? 'attachment-draft-unrestored' : 'attachment-draft-changed-editor-missing';
+            return;
+          }
+        } else {
+          const draftFailure = draft?.untouchedFailure ? draft.untouchedFailure() :
+            draft?.untouched && !draft.untouched() ? 'attachment-draft-changed' : null;
+          if (draftFailure) return finish(false, draftFailure);
         }
         const host = composerBox() || composerActions()?.host;
         if (!host) { waitingFor = 'attachment-composer-unavailable'; return; }
+        if (!dispatched) {
+          // No native side effect until the exact draft is still ours, including
+          // edits that happened while staged bytes crossed the bridge.
+          if (hasComposerAttachments()) return finish(false, 'attachment-draft-occupied');
+          const input = uploadControl(host);
+          if (!input) { waitingFor = 'attachment-input-unavailable'; return; }
+          priorTiles = new Set(host.querySelectorAll('button[aria-label]'));
+          dispatched = true;
+          clearTimeout(timer);
+          timer = setTimeout(() => finish(false, waitingFor), files.length ? 600000 : 60000);
+          try {
+            input.files = transfer.files;
+            input.dispatchEvent(new Event('change', { bubbles: true }));
+          } catch { return finish(false, 'attachment-input-rejected'); }
+          return check();
+        }
         waitingFor = 'attachment-tile-unconfirmed';
         // ChatGPT's remove control names the complete filename. Each requested image
         // needs its own new tile; a substring or an old same-name tile is no upload ACK.
@@ -3400,15 +3631,11 @@ var CLF_DOM = (() => {
           })) ownedTiles = tiles;
         }
         if (!ownedTiles && draft?.untouched?.() && tiles.length === images.length) {
-          const matches = images.map(image => tiles.filter(tile => {
-            const name = composerFileName(tile);
-            return name === image.name || collisionRenamedFile(image.name, name);
-          }));
-          if (matches.every(group => group.length === 1) && new Set(matches.map(group => group[0])).size === images.length) ownedTiles = tiles;
+          if (matchesUploadNames(images, tiles)) ownedTiles = tiles;
         }
         if (!ownedTiles && (!png || tiles.length !== 1)) return;
         const ready = !host.querySelector('[aria-busy="true"], [role="progressbar"], [data-inline-file-uploading]') &&
-          sendButtonEnabled(sendButton());
+          (beforeText || sendButtonEnabled(sendButton()));
         if (!ownedTiles && ready) {
           // ChatGPT can timestamp a pasted PNG before it exposes the first tile. Local previews
           // (data:/blob:) must verify the original image bytes; an uploaded https: CDN preview on
@@ -3462,7 +3689,7 @@ var CLF_DOM = (() => {
       observer = new MutationObserver(check);
       // A file tile can reveal its filename by changing an existing text node.
       observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true, characterData: true });
-      timer = setTimeout(() => finish(false, waitingFor), files.length ? 600000 : 60000);
+      timer = setTimeout(() => finish(false, waitingFor), 15000);
       check();
     });
   }
@@ -3634,12 +3861,14 @@ var CLF_DOM = (() => {
   function pageChecks() {
     return safe(() => {
       const language = document.documentElement.getAttribute('lang') || '';
+      const chat = conversationId(), title = chat && nativeConversationTitle(chat);
       return {
         composer: Boolean(composer()),
         sendArea: Boolean(composerActions()),
         modelMenu: Boolean(modelPickerTrigger()),
         // The October 2026 composer marks it only as its add-context navigation target.
         plusMenu: Boolean(document.querySelector('[data-composer-navigation-target="add-context"],#composer-plus-btn,[data-testid="composer-plus-btn"]')),
+        ...(chat ? { renameControl: Boolean(title && nativeChatRenameControl(chat, title)) } : {}),
         language: /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/.test(language) ? language : null
       };
     }, { composer: false, sendArea: false, modelMenu: false, plusMenu: false, language: null });
@@ -4287,6 +4516,16 @@ var CLF_DOM = (() => {
     return /^\/g\/(g-p-[0-9a-f]{32})(?:-[^/]+)?\/project\/?$/i.exec(pathname)?.[1]?.toLowerCase() || null;
   }
 
+  // Derive the home only from the currently observed, exact source Project route.
+  // A generic /c route or a different Project cannot authorize this navigation.
+  function projectHomeFromSource(entry, pathname = location.pathname) {
+    const match = /^\/g\/((g-p-[0-9a-f]{32})(?:-[^/]+)?)\/c\/[^/]+\/?$/i.exec(pathname);
+    return match && match[2].toLowerCase() === entry?.id &&
+      conversationFromPath(pathname) === entry.sourceConversationId ? `/g/${match[1]}/project` : null;
+  }
+
+  const projectHomeHasTurns = () => turns().some(turn => !onKeptPage(turn.node));
+
   /**
    * How long the source chat may take to finish loading before the one native click. A large
    * Project chat is exactly the one Compact & Resume moves, and it hydrates slowly: #212 measured
@@ -4304,9 +4543,11 @@ var CLF_DOM = (() => {
    * The failure callback reports only which existing fail-closed boundary ended the attempt; it
    * does not change navigation, retry, ownership or Send behavior.
    */
-  async function enterProject(entry, stillCurrent = () => true, failure = () => {}) {
+  async function enterProject(entry, stillCurrent = () => true, failure = () => {}, corePath = null, directHome = false) {
     const reportFailure = reason => { try { failure(reason); } catch {} };
-    if (!entry || !/^g-p-[0-9a-f]{32}$/.test(entry.id) || conversationId() !== entry.sourceConversationId) {
+    if (!entry || !/^g-p-[0-9a-f]{32}$/.test(entry.id) || (directHome
+      ? projectHomeId() !== entry.id || !!conversationId()
+      : conversationId() !== entry.sourceConversationId)) {
       reportFailure('invalid-entry');
       return false;
     }
@@ -4315,40 +4556,64 @@ var CLF_DOM = (() => {
     // link itself moved outside both <header> and [role="banner"]. Do not bind navigation to
     // either wrapper. Instead reject quoted/transcript links and hidden kept pages, then require
     // one visible provider link to this exact Project. Ambiguity still fails closed.
-    const projectLinks = () => [...document.querySelectorAll('a[href]')].filter(link =>
-      !link.closest(`${OWN_SURFACES}, ${TURN}`) && composerCssVisible(link) &&
+    const entryVisible = node => !node.closest(`${OWN_SURFACES}, ${TURN},[hidden],[aria-hidden="true"],[inert],[contenteditable="true"]`) && composerCssVisible(node);
+    // Large source transcripts contain thousands of links. Search only those
+    // that could name this exact Project before reading styles or parsing URLs.
+    const projectLinks = () => [...document.querySelectorAll(`a[href*="${entry.id}" i]`)].filter(link =>
+      entryVisible(link) &&
       new URL(link.href, location.href).origin === location.origin &&
       projectHomeId(new URL(link.href, location.href).pathname) === entry.id);
     return new Promise(resolve => {
-      let clicked = false, done = false, lastObservation = 'source-not-ready', residueClears = 0, sourceResidueClears = 0;
+      let clicked = directHome, done = false, lastObservation = directHome ? 'composer-not-ready' : 'source-not-ready', residueClears = 0, sourceResidueClears = 0;
       // Where the source chat was when the link was clicked, and how many times its own route
       // rewrite has since taken that click away.
-      let clickedPath = '', reclicks = 0;
-      const interrupt = event => { if (event.isTrusted) finish(false, 'user-interrupted'); };
+      let clickedPath = '', reclicks = 0, sidebarRevealed = false, sectionExpanded = false, projectExpanded = false;
+      const sourceDeadline = Date.now() + PROJECT_SOURCE_READY_MS;
+      const interruptEvents = ['pointerdown', 'keydown', 'input', 'change', 'paste', 'drop'];
+      const interrupt = event => {
+        if (!event.isTrusted) return;
+        // Merely bringing this tab forward, selecting text, or inspecting the
+        // composer must not abandon a saved handoff. Actual navigation/control
+        // activation or editing still gives the person priority.
+        if (event.type === 'pointerdown' && !interactivePointer(event)) return;
+        if (event.type === 'keydown' && passiveKey(event)) return;
+        finish(false, 'user-interrupted');
+      };
       const finish = (result, reason = 'unknown') => {
         if (done) return;
         done = true; observer.disconnect(); clearTimeout(timer); clearInterval(routeWatch);
-        document.removeEventListener('pointerdown', interrupt, true);
-        document.removeEventListener('keydown', interrupt, true);
+        for (const name of interruptEvents) document.removeEventListener(name, interrupt, true);
         if (!result) reportFailure(reason);
         resolve(result);
+      };
+      const beginTransition = () => {
+        clicked = true;
+        clickedPath = location.pathname;
+        lastObservation = 'source-route';
+        clearTimeout(timer);
+        timer = setTimeout(() => finish(false, 'transition-timeout:last=' + lastObservation), PROJECT_TRANSITION_MS);
       };
       const check = () => {
         if (done) return;
         if (!stillCurrent()) return finish(false, 'current-lost');
+        if (directHome && projectHomeId() !== entry.id) return finish(false, 'wrong-route-after-click');
         // Since October 2026 ChatGPT keeps the same editor element from the chat to the Project
         // home, so a new editor is no evidence. The Project route with the source's turns gone and
         // an empty, writable editor is; the caller still refuses to send while a chat id remains.
         // Turns of the earlier pages ChatGPT keeps mounted, undisplayed, are not on this page.
+        // The exact native Project row can itself navigate to its home instead
+        // of revealing a separate link. That click has the same authority as
+        // the exact link, but never authorizes a different Project or a chat.
+        if (!clicked && projectExpanded && projectHomeId() === entry.id) beginTransition();
         if (clicked && projectHomeId() === entry.id) {
-          if (!composer()?.isConnected || !composerSubmitReady()) {
+          if (!composer()?.isConnected || !composerSubmitReady() || hasComposerAttachments()) {
             // An earlier brief of the app's own that ChatGPT kept in this Project home (#2068).
             // ChatGPT can restore the draft after it was emptied, so this may happen again, a few times only.
-            if (residueClears < 3 && clearResumeResidue()) { residueClears++; return check(); }
-            lastObservation = `composer-not-ready:draft=${draftEvidence()}:clears=${residueClears}:chips=${mentionChipCount()}${draftSize()}`;
+            if (residueClears < 3 && clearResumeResidue(corePath)) { residueClears++; return check(); }
+            lastObservation = `composer-not-ready:draft=${draftEvidence(corePath)}:clears=${residueClears}:chips=${mentionChipCount()}${draftSize(corePath)}`;
             return;
           }
-          if (turns().some(turn => !onKeptPage(turn.node))) {
+          if (projectHomeHasTurns()) {
             lastObservation = 'source-turns-remain';
             return;
           }
@@ -4386,26 +4651,56 @@ var CLF_DOM = (() => {
         if (!source?.isConnected || !composerSubmitReady() || hasComposerAttachments()) {
           // The source chat's composer can hold the app's own text that ChatGPT put back as a draft (the handoff
           // request it just sent): emptied like the Project home's, never a person's.
-          if (source?.isConnected && sourceResidueClears < 3 && clearResumeResidue()) { sourceResidueClears++; return check(); }
-          lastObservation = `source-not-ready:draft=${draftEvidence()}:clears=${sourceResidueClears}:chips=${mentionChipCount()}${draftSize()}`;
+          if (source?.isConnected && sourceResidueClears < 3 && clearResumeResidue(corePath)) { sourceResidueClears++; return check(); }
+          lastObservation = `source-not-ready:draft=${draftEvidence(corePath)}:clears=${sourceResidueClears}:chips=${mentionChipCount()}${draftSize(corePath)}`;
           return;
         }
         const links = projectLinks();
         if (links.length !== 1) {
           lastObservation = 'candidate-count-' + links.length;
+          if (links.length === 0) {
+            // The source header may no longer expose a Project-home link. The
+            // native sidebar can reveal the same exact target without guessing a URL.
+            if (!sidebarRevealed && revealSidebar()) { sidebarRevealed = true; return; }
+            if (!sectionExpanded) {
+              // Identify Projects by its native create marker, not a translated
+              // label. Only a unique collapsed control inside that section is
+              // eligible; never click another section or an arbitrary button.
+              const sections = [...document.querySelectorAll('[data-app-action-sidebar-section][data-app-action-sidebar-section-collapsed="true"]')]
+                .filter(section => entryVisible(section) && section.querySelector('[data-app-action-sidebar-project-create]'));
+              if (sections.length === 1) {
+                const toggles = [...sections[0].querySelectorAll('button[aria-expanded="false"][aria-controls]')]
+                  .filter(toggle => {
+                    const controlled = document.getElementById(toggle.getAttribute('aria-controls'));
+                    return entryVisible(toggle) && !toggle.disabled && toggle.getAttribute('aria-disabled') !== 'true' &&
+                      !toggle.closest('[data-app-action-sidebar-project-id]') && !toggle.hasAttribute('data-app-action-sidebar-project-create') &&
+                      !!controlled && sections[0].contains(controlled) && !!controlled.querySelector('[data-app-action-sidebar-project-create]');
+                  });
+                if (toggles.length === 1) { sectionExpanded = true; toggles[0].click(); return; }
+              }
+            }
+            if (!projectExpanded) {
+              const rows = [...document.querySelectorAll('[data-app-action-sidebar-project-id][data-app-action-sidebar-project-collapsed="true"][role="button"]')]
+                .filter(row => row.getAttribute('data-app-action-sidebar-project-id').toLowerCase() === entry.id &&
+                  entryVisible(row) && row.getAttribute('aria-disabled') !== 'true');
+              if (rows.length === 1) {
+                projectExpanded = true;
+                // The row may navigate asynchronously or merely reveal the link.
+                // Do not spend the final milliseconds of source hydration on its click.
+                clearTimeout(timer);
+                timer = setTimeout(() => finish(false, 'source-ready-timeout:last=' + lastObservation),
+                  Math.max(sourceDeadline - Date.now(), PROJECT_TRANSITION_MS));
+                rows[0].click();
+                return check();
+              }
+            }
+          }
           return;
         }
-        clicked = true;
-        clickedPath = location.pathname;
-        lastObservation = 'source-route';
         // Loading the source and following its link are separate page transitions.
         // Reuse the same deadline timer; source loading must not consume the budget
         // for observing the replacement editor after the one permitted click.
-        clearTimeout(timer);
-        timer = setTimeout(
-          () => finish(false, 'transition-timeout:last=' + lastObservation),
-          PROJECT_TRANSITION_MS
-        );
+        beginTransition();
         links[0].click();
         check();
       };
@@ -4414,11 +4709,10 @@ var CLF_DOM = (() => {
       // A route rewrite through history.replaceState changes no DOM by itself.
       const routeWatch = setInterval(check, 250);
       let timer = setTimeout(
-        () => finish(false, 'source-ready-timeout:last=' + lastObservation),
-        PROJECT_SOURCE_READY_MS
+        () => finish(false, (directHome ? 'transition-timeout:last=' : 'source-ready-timeout:last=') + lastObservation),
+        directHome ? PROJECT_TRANSITION_MS : PROJECT_SOURCE_READY_MS
       );
-      document.addEventListener('pointerdown', interrupt, true);
-      document.addEventListener('keydown', interrupt, true);
+      for (const name of interruptEvents) document.addEventListener(name, interrupt, true);
       check();
     });
   }
@@ -4526,15 +4820,15 @@ var CLF_DOM = (() => {
     }, null);
   }
 
-  /** Types a Project name the way React sees a person typing it. */
-  function fillProjectName(input, name) {
+  /** Sets a native text input the way React sees a person typing it. */
+  function fillNativeTextInput(input, value) {
     return safe(() => {
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
       if (!setter) return false;
       input.focus();
-      setter.call(input, name);
+      setter.call(input, value);
       input.dispatchEvent(new Event('input', { bubbles: true }));
-      return input.value === name;
+      return input.value === value;
     }, false);
   }
 
@@ -4587,8 +4881,10 @@ var CLF_DOM = (() => {
     revealSidebar,
     projectIdsShown,
     projectsShown,
-    fillProjectName,
+    fillNativeTextInput,
     projectHomeId,
+    projectHomeFromSource,
+    projectHomeHasTurns,
     sidebarListsProject,
     enterProject,
     visibleModelSelection,
@@ -4646,6 +4942,11 @@ var CLF_DOM = (() => {
     conversationFromPath,
     conversationTitle,
     confirmedConversationTitle,
+    nativeConversationTitle,
+    nativeChatRenameControl,
+    nativeChatRenameItem,
+    nativeChatRenameInput,
+    readRenameAccount,
     turns,
     presentationTurns,
     messages,

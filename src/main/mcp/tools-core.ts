@@ -1,5 +1,6 @@
 import { toolDeclaration } from './tool-declarations.js';
 import { registerPlanTool } from './plan-tool.js';
+import { registerSessionContextTool } from './session-context-tool.js';
 import { registerUserRequestTools } from './user-request-tools.js';
 import { goalWorkerChat, imageExportCapable } from '../bridge.js';
 import { exportImage, ImageExportError } from '../image-export.js';
@@ -43,6 +44,8 @@ import { currentWorkspace, primeWorkspace } from '../workspace.js';
 import { getSessionProject } from '../projects.js';
 import { acceptAgentMutation, measureSleepingWorkers, spawnAgentWorkers } from '../agent-admission.js';
 import { checkpointBeforePatch } from '../checkpoints/index.js';
+import { beginLocalPatchRead, noteLocalPatchRead, noteLocalPatchChanges, reserveLocalPatchPaths, staleLocalPatchPaths } from '../patch-coordination.js';
+import { captureValidationRevision } from '../validation-revision.js';
 import type { Capabilities, Root } from '../../shared/types.js';
 import { commandHasSameArguments, evaluateCommandAllowlist } from '../../shared/command-allowlist.js';
 import type { FileChange } from '../../shared/session.js';
@@ -129,29 +132,37 @@ import {
   requestWorkerBootstraps,
   requestWorkerRevivals,
   statusForCaller,
+  queuedDependentSpawnsForCaller,
+  waitForPrimeReport,
   stageFinishAgent,
+  workerReportForCaller,
   stageMessages,
   stagePrimeMessage,
   managedWorkerIsolationRequired,
   managedWorkerAllocationIdentity,
+  validProviderSessionKey,
+  hasActiveWorkers,
+  unidentifiedCallerError,
   swarmRunning,
   type Caller
 } from '../agents.js';
 import { repairPrimeFromResumeShadow } from '../session/continuation.js';
+import { filePrimeWorkerWait } from '../session/input.js';
 import {
   currentCall,
   currentCaller,
   noteChanges,
   noteCount,
   noteDetail,
-  noteExec
+  noteExec,
+  noteValidationRevision
 } from './call-context.js';
 import {
   awaitFreshCallOrigin,
   recordAgentMessage
 } from '../session/recorder.js';
 import { findSessionByConversation, readRecentEvents } from '../session/store.js';
-import { requestCorrelation } from '../session/correlation.js';
+import { providerSessionConflicting, requestCorrelation, requestCorrelationMatchesProviderSession } from '../session/correlation.js';
 import {
   adoptAgent,
   fail,
@@ -790,7 +801,8 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
             // Accepted and ignored on purpose; see MAX_OUTPUT_TOKENS_DESCRIPTION.
             max_output_tokens: unsignedIntegerNumber.optional().describe(MAX_OUTPUT_TOKENS_DESCRIPTION),
             shell: z.string().optional().describe(EXEC_COMMAND_SHELL_DESCRIPTION),
-            login: z.boolean().optional().describe(EXEC_COMMAND_LOGIN_DESCRIPTION)
+            login: z.boolean().optional().describe(EXEC_COMMAND_LOGIN_DESCRIPTION),
+            validation_paths: z.array(z.string().min(1).max(300)).min(1).max(12).optional().describe('Single local command: exact relative files for revision evidence.')
           })
           .strict()
           .superRefine((input, refinement) => {
@@ -800,6 +812,9 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
                 path: [],
                 message: 'exec_command requires exactly one of cmd or cmds'
               });
+            }
+            if (input.validation_paths && input.cmd === undefined) {
+              refinement.addIssue({ code: 'custom', path: ['validation_paths'], message: 'validation_paths requires a single cmd' });
             }
           }),
         outputSchema: unifiedExecOutputSchema
@@ -819,6 +834,7 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
             }
           }
           const server = dir.remote;
+          if (input.validation_paths && (!reg.caps.read || server)) return fail('VALIDATION_SCOPE_UNAVAILABLE: validation_paths requires Read permission and a local workdir. No command was run.');
           const shell = server
             ? SERVER_SHELL
             : input.shell === undefined ? defaultUserShell() : getShellByModelProvidedPath(input.shell, dir.real);
@@ -933,6 +949,7 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
                 return fail(`apply_patch verification failed: ${interceptedPatch.error.message}`);
               }
               if (interceptedPatch.kind === 'body') {
+                if (input.validation_paths) return fail('VALIDATION_SCOPE_UNAVAILABLE: a patch is not a validation command. No patch was applied.');
                 const patchRun = await runParsedPatch(interceptedPatch.args, ctx.roots, dir);
                 if (patchRun.result.isError || patchRun.content === null) return patchRun.result;
 
@@ -994,6 +1011,11 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
               : deriveExecArgs(shell,
                 withPosixPathPrefix(boundCommand, shell.shellType, ripgrep ? nodePath.dirname(ripgrep) : null), useLoginShell);
             await validatedWorkspace();
+            const validationBefore = input.validation_paths ? await captureValidationRevision(dir.virtual, input.validation_paths, dir.real) : null;
+            if (validationBefore && !validationBefore.revision) {
+              return fail(`VALIDATION_SCOPE_UNAVAILABLE: ${validationBefore.reason ?? 'unavailable'}. Check the named local files and read permission; no command was run.`);
+            }
+            await validatedWorkspace();
             const output = await unifiedExecManager.execCommand({
               classifyExit: (exitCode, rawOutput) => {
                 if (!batch) return nonZeroExitIsBenign(boundCommand, exitCode, rawOutput);
@@ -1042,6 +1064,12 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
               durationMs: output.wallTimeMs,
               benignExit: benign
             });
+            if (validationBefore && input.validation_paths) {
+              const validationAfter = output.processId === null && output.exitCode !== null
+                ? await captureValidationRevision(dir.virtual, input.validation_paths, dir.real) : null;
+              const evidence = noteValidationRevision(validationBefore, validationAfter, output.exitCode);
+              commandNotes.push(`Validation revision: ${evidence.state}. Only the named file set is covered. Inspect session_context quality for freshness.`);
+            }
             noteDetail(commandDetail.replace(/\s+/g, ' ').slice(0, 120));
             logInfo(`tool exec_command ${shell.shellType} -> ${output.processId ?? `exit ${output.exitCode ?? 'unknown'}`}`);
             // `benign` was previously spent only on the error count, leaving the model to read
@@ -1209,6 +1237,7 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
 
   if (reg.sessionToolsExposed) {
     registerPlanTool(reg);
+    if (exposedCaps.read) registerSessionContextTool(reg);
   }
   if (reg.ctx.exposedFinishTool ?? getConfig().ui.finishTool === true) {
     reg.register('session_finish', toolDeclaration('session_finish', () => ({
@@ -1271,11 +1300,18 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
     toolDeclaration('agents', () => ({
       title: 'Multi-agent run',
       description:
-        'Runs workers as separate ChatGPT chats, not ChatGPT’s own in-conversation subagents. Without model/reasoning_effort, saved app defaults apply; they are set only for a user’s explicit request. A suitable sleeping worker is reused with message, not respawned. ' +
-        'message: prime↔worker. Reports arrive with tool results, not by restarting an idle prime. ' +
-        'status: your active, sleeping/revivable and terminal workers, incl. parked families, and pending reports; one call before a final answer collects them. Repeated polling adds nothing. finish: records the report, then normally sleeps.',
+        'Workers are separate ChatGPT chats, not native subagents. A suitable sleeping worker is reused with message, not respawned. ' +
+        'message: prime↔worker. Reports ride tool results. park: explicit prime resume after named assignments settle. ' +
+        'status: workers, queued dependencies and reports. wait_for_report_ms waits for an inbox event. finish: records the result and sleeps.',
       inputSchema: z.object({
-        action: z.enum(['spawn', 'message', 'status', 'finish']).describe('What to do.'),
+        action: z.enum(['spawn', 'message', 'status', 'finish', 'report', 'park']).describe('What to do.'),
+        wait_for_report_ms: z.number().int().min(1).max(20000).optional().describe('status: prime inbox wait; omitted is immediate.'),
+        depends_on: z.array(z.object({ worker_id: z.string().min(1).max(40), assignment_id: z.string().uuid() }).strict()).max(8).optional().describe('spawn/park: exact predecessor assignments.'),
+        queue_dependencies: z.boolean().optional().describe('spawn: schedule until predecessors and capacity are ready.'),
+        completion: z.object({ assignment_id: z.string().uuid(), outcome: z.enum(['success', 'failed', 'cancelled']),
+          details: z.object({ changes: z.array(z.string().min(1).max(500)).max(8).optional(), validation: z.array(z.string().min(1).max(500)).max(8).optional(), blockers: z.array(z.string().min(1).max(500)).max(8).optional(), next_steps: z.array(z.string().min(1).max(500)).max(8).optional() }).strict().optional()
+        }).strict().optional().describe('finish: exact assignment outcome and report details.'),
+        report_for: z.object({ worker_id: z.string().min(1).max(40), assignment_id: z.string().uuid() }).strict().optional().describe('report: exact worker assignment.'),
         run_id: z.string().uuid().optional().describe('Select your returned worker family when status lists several; never grants another caller’s workers.'),
         context: z
           .string()
@@ -1288,6 +1324,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
           .array(
             z.object({
               label: z.string().max(60).optional().describe('Name its job in 1-3 words, e.g. "Tests"; shown to the user.'),
+              reviewer: z.boolean().optional().describe('Independent reviewer batch; commands allowed, edits and delegation refused.'),
               task: z
                 .string()
                 .min(1)
@@ -1300,13 +1337,13 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
                 .max(80)
                 .optional()
                 .describe(
-                  'Only for a model the user asked for; app settings supply the default. An exact account-observed model id or provider alias. Invalid overrides return observed ids before opening; the browser checks availability before Send.'
+                  'User-requested override; app settings supply the default. Account-observed model id or alias.'
                 ),
               reasoning_effort: z
                 .enum(REASONING_EFFORTS)
                 .optional()
                 .describe(
-                  'Only for an effort the user asked for; app settings supply the default. Selects reasoning only, never a model.'
+                  'User-requested reasoning override; app settings supply the default.'
                 )
             }).strict()
           )
@@ -1353,12 +1390,17 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
           )
       })
       .superRefine((input, ctx) => {
-        const reject = (field: 'context' | 'workers' | 'messages' | 'to' | 'target_run_id' | 'text' | 'result', message: string): void => {
+        const reject = (field: 'context' | 'workers' | 'messages' | 'to' | 'target_run_id' | 'text' | 'result' | 'depends_on' | 'completion' | 'report_for', message: string): void => {
           if (input[field] !== undefined) ctx.addIssue({ code: 'custom', path: [field], message });
         };
         if (input.action !== 'spawn') {
           reject('context', 'context is only valid with action=spawn');
           reject('workers', 'workers is only valid with action=spawn');
+        }
+        if (input.action !== 'spawn' && input.action !== 'park') reject('depends_on', 'depends_on is for spawn or park');
+        if (input.action === 'park' && !input.depends_on?.length) ctx.addIssue({ code: 'custom', path: ['depends_on'], message: 'park requires exact assignments' });
+        if (input.queue_dependencies !== undefined && (input.action !== 'spawn' || !input.depends_on?.length)) {
+          ctx.addIssue({ code: 'custom', path: ['queue_dependencies'], message: 'queue_dependencies requires spawn and nonempty depends_on' });
         }
         if (input.action !== 'message') {
           reject('messages', 'messages is only valid with action=message');
@@ -1366,7 +1408,14 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
           reject('target_run_id', 'target_run_id is only valid with action=message');
           reject('text', 'text is only valid with action=message');
         }
-        if (input.action !== 'finish') reject('result', 'result is only valid with action=finish');
+        if (input.action !== 'finish') {
+          reject('result', 'result is only valid with action=finish');
+          reject('completion', 'completion is only valid with action=finish');
+        }
+        if (input.action !== 'report') reject('report_for', 'report_for is only valid with action=report');
+        if (input.action !== 'status' && input.wait_for_report_ms !== undefined) {
+          ctx.addIssue({ code: 'custom', path: ['wait_for_report_ms'], message: 'wait_for_report_ms is only valid with action=status' });
+        }
       })
       .strict(),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true }
@@ -1383,6 +1432,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
 
         if (input.action === 'spawn') {
           if (!input.workers) return fail('agents action=spawn requires workers.');
+          if (input.workers.some(worker => worker.reviewer) && !input.workers.every(worker => worker.reviewer)) return fail('Spawn reviewers in a separate batch.');
           // Reserve under exact chat proof or the permitted transport request, atomically.
           // The request remains the reachable prime before browser attachment; later proof
           // changes its frontend projection without recreating workers or replaying spawn.
@@ -1393,9 +1443,11 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
           if (await managedWorkerIsolationRequired(spawnCaller) && !managedWorkerAllocationIdentity(spawnCaller)) {
             return fail('WORKTREE_OWNER_UNAVAILABLE: a retired worker cannot create a prime run after its isolated checkout owner was lost.');
           }
-          const { created, becamePrime, runId, defaultNotes, isolationNotes } = await spawnAgentWorkers({
+          const { created, becamePrime, runId, defaultNotes, isolationNotes, queued } = await spawnAgentWorkers({
             workers: input.workers,
             context: input.context ?? null,
+            depends_on: input.depends_on,
+            queue_dependencies: input.queue_dependencies,
             caller: spawnCaller
           }, async () => {
             const sessionId = currentCall()?.caller.sessionId;
@@ -1407,6 +1459,12 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
           // visible only after the exact broker revision above is durable.
           requestWorkerBootstraps(created.map((worker) => worker.id), runId);
           await adoptAgent(PRIME_ID);
+          if (queued) return {
+            content: [{ type: 'text', text: `Dependency batch ${queued.id}: ${queued.status}.${queued.reason ? ' ' + queued.reason : ''} ` +
+              (queued.status === 'pending' ? 'Admission will run when exact predecessors succeed and capacity is available. No new worker has started yet.' :
+                queued.status === 'admitted' ? 'This batch was already admitted.' : 'This batch cannot proceed; inspect the dependency results.') }],
+            structuredContent: { action: 'spawn', run_id: runId, self: PRIME_ID, became_prime: false, queued, workers: [] }
+          };
           const invited = created.filter((worker) => worker.state === 'invited');
           const sleeping = created.filter((worker) => worker.state === 'sleeping' && worker.revivable);
           return {
@@ -1425,10 +1483,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
                   // A request-owned run answers only that request (#1841): no promise of later results.
                   (becamePrime && isRequestOnlyCaller(currentCaller())
                     ? 'Do not wait for its results in a later, separate request; they cannot arrive there.'
-                    : 'Carry on with your own work — results and ' +
-                      'messages arrive at the end of later tool results, so there is nothing to wait for and never anything ' +
-                      'to poll. A short correction with action=message while a worker is still going is far cheaper than ' +
-                      'the alternative.')
+                    : 'Continue independent work. Reports arrive with tool results; when blocked, use status with wait_for_report_ms=20000.')
               }
             ],
             structuredContent: {
@@ -1436,7 +1491,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
               run_id: runId,
               self: PRIME_ID,
               became_prime: becamePrime,
-              workers: created.map((info) => ({ id: info.id, label: info.label, state: info.state, model: info.model, reasoning_effort: info.reasoningEffort }))
+              workers: created.map((info) => ({ id: info.id, label: info.label, state: info.state, model: info.model, reasoning_effort: info.reasoningEffort, assignment_id: info.assignmentId, completion: info.completion }))
             }
           };
         }
@@ -1490,11 +1545,12 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
           const caller = await callerNow(startedAt, { runId: input.run_id, member: true });
           // #1794: a message to a worker is a send the app makes by itself, so the person's send
           // check sees each one first. One held message holds the whole call: nothing is queued.
-          if (getConfig().ui.sendCheckUrl) {
+          const mayWakeWorker = items.some(item => item.to.trim() !== PRIME_ID);
+          if (mayWakeWorker && getConfig().ui.sendCheckUrl) {
             // Unique or none: a chat current on two sessions must not hand the check another session's project.
             const source = caller.conversationId ? await findSessionByConversation(caller.conversationId, { requireUnique: true }) : null;
             for (const item of items) {
-              if (item.to === PRIME_ID) continue;
+              if (item.to.trim() === PRIME_ID) continue;
               const id = createHash('sha256').update(`${caller.conversationId}:${item.to}:${item.text}`).digest('hex').slice(0, 32);
               const verdict = await checkAutomaticSend({ kind: 'worker-message', id, attempt: 1, text: item.text,
                 chat: { session: source?.id ?? null, project: source?.projectId ?? null, worker: item.to } });
@@ -1505,7 +1561,9 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
               }
             }
           }
-          await measureSleepingWorkers(caller);
+          // A worker reporting to its prime cannot wake a sleeping sibling. Its own
+          // staged message still crosses the same critical durability barrier below.
+          if (mayWakeWorker) await measureSleepingWorkers(caller);
           // One call, one identity resolution, one all-or-nothing delivery: a prime
           // redirecting its whole run cannot end up with two of its three messages sent.
           const staged = stageMessages(caller, items);
@@ -1546,7 +1604,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
               'agents action=finish requires result: the report the prime reads in your place — what you changed, what you verified and what is left. Send it as result and call finish again.'
             );
           }
-          const staged = stageFinishAgent(await callerNow(startedAt, { runId: input.run_id, member: true }), input.result);
+          const staged = stageFinishAgent(await callerNow(startedAt, { runId: input.run_id, member: true }), input.result, input.completion);
           if (!staged.repeat) {
             await acceptAgentMutation(staged,
               'The worker finish could not cross its durable acceptance barrier. Nothing was published; retry the same finish result.');
@@ -1571,17 +1629,41 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
                       'prime should wake this same chat with agents action=message before spawning a replacement.'
               }
             ],
-            structuredContent: { action: 'finish', self: info.id, state: info.state, repeat }
+            structuredContent: { action: 'finish', self: info.id, state: info.state, repeat, assignment_id: info.assignmentId, completion: info.completion }
           };
         }
 
+        if (input.action === 'report') {
+          if (!input.report_for) return fail('agents action=report requires report_for.');
+          const report = workerReportForCaller(await callerNow(startedAt, { runId: input.run_id, member: true }), input.report_for);
+          if (!report) return fail('No report for this exact assignment in your family.');
+          return { content: [{ type: 'text', text: JSON.stringify(report) }], structuredContent: { ...report } };
+        }
+        if (input.action === 'park') {
+          const caller = await callerNow(startedAt, { runId: input.run_id, member: true });
+          const status = statusForCaller(caller);
+          if (status.self?.id !== PRIME_ID || !status.runId || !caller.conversationId || !input.depends_on?.length) {
+            return fail('PRIME_WAIT_UNAVAILABLE: park requires an exact active prime and named assignments.');
+          }
+          const row = await filePrimeWorkerWait(caller.conversationId, status.runId, input.depends_on, caller.requestId ?? null);
+          if (!row) return fail('PRIME_WAIT_UNAVAILABLE: no eligible current turn or pending assignments, or an input already owns this chat. Use status to collect reports or inspect the blocker.');
+          return { content: [{ type: 'text', text: 'Worker wait saved. Finish this turn with a brief progress update; this exact prime will resume after the named assignments settle.' }],
+            structuredContent: { action: 'park', run_id: status.runId, input_id: row.id, state: 'waiting' } };
+        }
         // Status describes only this exact caller's family. No family is a normal empty
         // result, independent of whether another prime has workers; discovery grants no role.
         const caller = await callerNow(startedAt, { runId: input.run_id });
         await measureSleepingWorkers(caller);
+        const waitResult = input.wait_for_report_ms === undefined ? undefined :
+          await waitForPrimeReport(caller, startedAt, input.wait_for_report_ms);
         const status = statusForCaller(caller);
         const me = status.self;
         const state = status.state;
+        const dependencyQueue = queuedDependentSpawnsForCaller(caller);
+        const providerSessionOwner = !caller.conversationId && validProviderSessionKey(caller.providerSessionKey);
+        const providerSessionNotice = providerSessionOwner
+          ? '\n\nIdentity: provider session. CoS can manage this worker family and return reports through MCP in this same session, but it has no ChatGPT conversation ID or transcript access.'
+          : '';
         const families = agentFamiliesForCaller(caller);
         const familyNotice = families.length > 1
           ? `\n\nYour worker families: ${families.map(family => `${family.run_id} (${family.running ? 'active' : 'retained'})`).join(', ')}. Use run_id to select a family; worker names are local to that family.`
@@ -1590,9 +1672,10 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
         if (!me && !families.length && isRequestOnlyCaller(caller)) throw new NoChatError();
         if (!me) return {
           content: [{ type: 'text' as const, text: families.length
-            ? `Select one of your worker families with run_id.${familyNotice}`
-            : 'No workers or retained worker history belong to this caller. Use agents action=spawn if the task needs workers.' }],
+            ? `Select one of your worker families with run_id.${familyNotice}${providerSessionNotice}`
+            : 'No workers or retained worker history belong to this caller. Use agents action=spawn if the task needs workers.' + providerSessionNotice }],
           structuredContent: { action: 'status', run_id: null, self: null, agents: [], free_worker_slots: status.freeWorkerSlots,
+            ...(providerSessionOwner ? { identity_mode: 'provider-session', conversation_id_available: false } : {}),
             ...(families.length > 1 ? { available_runs: families } : {}) }
         };
         const failed = state.agents.filter((info) => info.state === 'failed');
@@ -1657,13 +1740,22 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
                 // A status check is a glance, not a stopping point. Without this the table reads
                 // like an answer to hand back to the user, and a prime that has just looked at its
                 // workers stops mid-run to report what it saw.
-                familyNotice + '\n\nThis is the current stats, keep working.'
+                familyNotice + providerSessionNotice +
+                (dependencyQueue.length ? '\n\nDependency batches:\n' + dependencyQueue.map(batch =>
+                  `${batch.id}: ${batch.status}${batch.reason ? ' — ' + batch.reason : ''}`).join('\n') : '') +
+                (waitResult === 'timeout' ? '\n\nNo new worker report yet. If you have no independent work left, call agents status with wait_for_report_ms again.' :
+                  waitResult === 'message' ? '\n\nA new inbox message is ready; read the attached report and continue.' :
+                  waitResult === 'no-workers' ? '\n\nNo active workers remain; process any attached reports and continue.' :
+                  '\n\nThis is the current stats, keep working.')
             }
           ],
           structuredContent: {
             action: 'status',
+            ...(waitResult ? { wait_result: waitResult } : {}),
             run_id: status.runId,
             self: me.id,
+            ...(dependencyQueue.length ? { dependency_queue: dependencyQueue } : {}),
+            ...(providerSessionOwner ? { identity_mode: 'provider-session', conversation_id_available: false } : {}),
             free_worker_slots: slots,
             ...(families.length > 1 ? { available_runs: families } : {}),
             agents: state.agents.map((info) => ({
@@ -1676,6 +1768,9 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
               revivable: info.revivable,
               waiting: info.pending,
               needs_user_approval: needsApproval(info),
+              assignment_id: info.assignmentId,
+              completion: info.completion,
+              dependencies: info.dependencies,
               result: info.result ?? null
             }))
           }
@@ -1709,22 +1804,49 @@ async function callerNow(startedAt: number, options: { exact?: boolean; runId?: 
   const window = base.requestId ? (options.exact ? SPAWN_EVIDENCE_MS : IDENTITY_EVIDENCE_MS) : PRIME_EVIDENCE_MS;
   const allowRequest = Boolean(base.requestId && (currentCall()?.allowUnattributed ?? getConfig().multiAgent.allowUnattributedCalls));
   const requestOwnsTarget = !options.member || agentFamiliesForCaller(base).length > 0;
+  const nativeProof = requestCorrelation(base.requestId);
+  // A key two native chats both claimed identifies nobody, for the broker as for correlation.
+  const providerSessionKey = validProviderSessionKey(base.providerSessionKey) && !providerSessionConflicting(base.providerSessionKey) &&
+    (!nativeProof || requestCorrelationMatchesProviderSession(nativeProof, base.providerSessionKey))
+    ? base.providerSessionKey : null;
+  // A provider key alone names a page-less ChatGPT Desktop caller. Broker workers are ChatGPT web
+  // chats that send the same metadata, so while an active family has workers, a key that owns no
+  // family waits for page proof like any caller.
+  const providerSkipsPage = providerSessionKey !== null && (!hasActiveWorkers() ||
+    agentFamiliesForCaller({ ...base, providerSessionKey, conversationId: null }).length > 0);
+  if (base.providerSessionKey && nativeProof && !providerSessionKey) {
+    logWarn(`agents caller provider-session metadata contradicted native request proof ${base.requestId?.slice(0, 20) ?? '(no request id)'}`);
+  }
   const resolved =
+    nativeProof?.conversationId ??
     base.conversationId ??
-    requestCorrelation(base.requestId)?.conversationId ??
-    (allowRequest && requestOwnsTarget ? null : await awaitFreshCallOrigin('agents', startedAt, window, {
+    (providerSkipsPage ? null :
+    // A key that owns no family while workers are active is not a request-only client: it waits even
+    // when unattributed requests are allowed, or a worker could still start a family as a bare request.
+    (allowRequest && requestOwnsTarget && !providerSessionKey ? null : await awaitFreshCallOrigin('agents', startedAt, window, {
       ...options,
       // ChatGPT's own id for this request, when it sent one. It names the conversation
       // outright, so two workers calling at the same moment are no longer a hard case.
       requestId: base.requestId
-    }));
+    })));
+  // No proof came while workers are active: this call may be one of them. Only spawn creates a
+  // family, so spawn is refused as unidentified here, before the request id alone could stand in
+  // for an owner. Other actions keep the key: it owns nothing, so it reaches nothing.
+  if (providerSessionKey && !providerSkipsPage && !resolved && options.exact) {
+    logWarn('agents spawn not attributed to a provider session: no page proof arrived while another family has active workers');
+    throw unidentifiedCallerError();
+  }
   const caller: Caller = {
     ...base,
+    providerSessionKey,
     conversationId: resolved,
     runId: options.runId
   };
   const call = currentCall();
-  if (call) call.caller.runId = options.runId;
+  if (call) {
+    call.caller.runId = options.runId;
+    call.caller.providerSessionKey = providerSessionKey;
+  }
   if (resolved) {
     const call = currentCall();
     if (call) call.caller.conversationId = resolved;
@@ -1739,7 +1861,7 @@ async function callerNow(startedAt: number, options: { exact?: boolean; runId?: 
     // conversations still hit AGENTS_BUSY exactly as before.
     await repairPrimeFromResumeShadow(resolved);
   }
-  if (!resolved && !allowRequest) {
+  if (!resolved && !allowRequest && !providerSessionKey) {
     logWarn(
       base.requestId
         ? `agents caller not identified: no page evidence matched HTTP request ${base.requestId.slice(0, 20)}…`
@@ -1766,6 +1888,11 @@ interface ParsedPatchRun {
   result: ToolResult;
   content: string | null;
   exitCode: number | null;
+}
+
+function patchCoordinationCaller(): string | undefined {
+  const caller = currentCaller();
+  return caller.sessionId && caller.conversationId ? JSON.stringify([caller.sessionId, caller.conversationId]) : undefined;
 }
 
 /** Existing bytes kept so a failed model-facing patch can restore its pre-call state. */
@@ -1869,7 +1996,7 @@ async function rollbackFailedPatch(
         if (snapshot.bytes === null) await projectFs.remove(real, { recursive: false, force: true });
         else await projectFs.writeFile(real, snapshot.bytes);
       } else if (snapshot.bytes === null) await fs.rm(real, { force: true });
-      else await fs.writeFile(real, snapshot.bytes);
+      else await projectFs.writeFile(real, snapshot.bytes);
     } catch {
       problems.push(`${snapshot.virtual}: restore failed`);
     }
@@ -1946,6 +2073,29 @@ async function runParsedPatch(
   } catch (error) {
     return { result: fail(friendlyError(error)), content: null, exitCode: null };
   }
+  const reservation = resolution.fs === localFs ? reserveLocalPatchPaths(resolution.virtualPaths) : null;
+  if (reservation && 'conflicts' in reservation) {
+    return { result: fail(`PATCH_CONFLICT: another connector patch owns ${reservation.conflicts.join(', ')}. No changes were made. Re-read the affected files after it finishes, then retry the required changes.`), content: null, exitCode: null };
+  }
+  try {
+    const caller = patchCoordinationCaller();
+    const stale = caller && reservation ? staleLocalPatchPaths(caller, resolution.virtualPaths) : [];
+    if (stale.length) return {
+      result: fail(`STALE_FILE_READ: another connector patch changed ${stale.join(', ')} since your read. No changes were made. Re-read the affected files and update your patch.`),
+      content: null, exitCode: null
+    };
+    return await runResolvedPatch(effectiveArgs, effectiveBase, resolution, caps);
+  } finally {
+    reservation?.release();
+  }
+}
+
+async function runResolvedPatch(
+  effectiveArgs: { patch: string; hunks: Hunk[]; workdir: string | null; environmentId: string | null },
+  effectiveBase: { real: string; virtual: string },
+  resolution: PatchResolution,
+  caps?: Capabilities
+): Promise<ParsedPatchRun> {
   if (caps !== undefined) {
     try {
       const denial = await patchEffectCapabilityDenial(effectiveArgs.hunks, caps, resolution.resolve, resolution.fs);
@@ -1996,6 +2146,15 @@ async function runParsedPatch(
   if (execution.exitCode !== 0 && rollbackSnapshots !== null) {
     const rollback = await rollbackFailedPatch(rollbackSnapshots, execution.delta, resolution.fs);
     rollbackNote = rollback.note;
+  }
+  if (resolution.fs === localFs && execution.exitCode === 0 && execution.delta.exact) {
+    const changed = execution.delta.changes.flatMap(({ path, change }) => {
+      if (change.kind === 'delete') return [path];
+      if (change.kind === 'add') return change.overwrittenContent === change.content ? [] : [path];
+      if (change.movePath !== null) return [path, change.movePath];
+      return change.oldContent === change.newContent ? [] : [path];
+    });
+    noteLocalPatchChanges(changed, process.platform, patchCoordinationCaller());
   }
   const stdout = safePatchOutput(execution.stdout, resolution);
   const stderr = safePatchOutput(`${execution.stderr}${rollbackNote ? `${execution.stderr.endsWith('\n') || execution.stderr === '' ? '' : '\n'}${rollbackNote}\n` : ''}`, resolution);
@@ -2498,6 +2657,8 @@ async function readOne(
     return { text, bytes: Buffer.byteLength(text, 'utf8') };
   }
 
+  const readCaller = projectFs === localFs ? patchCoordinationCaller() : undefined;
+  const observation = readCaller ? beginLocalPatchRead(resolved.real) : null;
   let result;
   try {
     result = await readTextFile(resolved.real, {
@@ -2553,6 +2714,8 @@ async function readOne(
       : '';
   const header = `--- ${resolved.virtual} — ${range}, ${formatBytes(info.bytes)}, modified ${info.modified} ---`;
   const text = `${header}${numbered.text === '' && visibleLastLine < result.firstLine ? '' : `\n${numbered.text}`}${note}`;
+  if (observation && readCaller && readCaller === patchCoordinationCaller() &&
+      (visibleLastLine >= result.firstLine || result.totalLines === 0)) noteLocalPatchRead(readCaller, observation);
   return {
     text,
     // Charge the aggregate call budget for what is actually serialized, including headers and

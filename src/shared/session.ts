@@ -257,6 +257,8 @@ export interface ToolCallRecord {
   nested?: boolean;
   /** Child lifetime, independent of the initial tool response and output delivery. */
   process?: { sessionId: string; completedAt?: number; exitCode?: number | null; durationMs?: number; benignExit?: boolean };
+  /** Opt-in exact source snapshots bracketing a completed local command. */
+  validationRevision?: import('./validation-revision.js').ValidationRevisionEvidence;
   /** Recorded model evidence, when known; absence is not the current picker selection. */
   model?: string;
   reasoningEffort?: ReasoningEffort;
@@ -890,6 +892,8 @@ export interface HandoffProvenance {
   sourceGeneration: number | null;
   /** Exact source turn pinned by the continuation transaction, when one existed. */
   sourceTurnId: string | null;
+  /** Native Project captured by the source transaction; absent on older handoffs. */
+  sourceProjectId?: string | null;
   /**
    * Non-authority fingerprint of the continuation transaction.
    *

@@ -781,7 +781,7 @@ async function sealTornTail(id: string): Promise<void> {
     } finally {
       await handle.close();
     }
-    await fs.appendFile(file, '\n', 'utf8');
+    await fs.appendFile(file, '\n', { encoding: 'utf8', flush: true });
     logWarn(`session ${id}: sealed an unterminated final line before appending`);
   } catch {
     // No file yet, or unreadable: the append will recreate it.
@@ -901,7 +901,7 @@ async function writeCanonicalMessage(id: string, key: string, event: CanonicalEv
     throw new Error('Canonical message is too large');
   }
   try {
-    await fs.writeFile(tmp, text, 'utf8');
+    await writeFileDurably(tmp, text);
     await fs.rename(tmp, target);
   } finally {
     await fs.rm(tmp, { force: true }).catch(() => undefined);
@@ -1438,7 +1438,7 @@ export function appendEvent(sessionId: string, event: NewSessionEvent): Promise<
         throw new Error('Session event is too large to store');
       }
       try {
-        await fs.appendFile(path.join(sessionDir(sessionId), 'events.jsonl'), line, 'utf8');
+        await fs.appendFile(path.join(sessionDir(sessionId), 'events.jsonl'), line, { encoding: 'utf8', flush: true });
       } catch (error) {
         // Windows/filesystem errors are allowed to be uncertain commits: the write may have
         // reached disk before the promise rejected. Reconcile the authoritative tail before
@@ -2495,7 +2495,7 @@ export async function readCompletedFinal(sessionId: string, conversationId: stri
  * Anything short of that is `pending`; nothing here picks the newest or the mounted answer.
  */
 export async function readHandoffResponse(sessionId: string, conversationId: string, anchorMessageId: string, token: string): Promise<
-  { status: 'complete'; text: string; messageId: string } | { status: 'pending' | 'ambiguous' }
+  { status: 'complete'; text: string; messageId: string } | { status: 'pending' | 'ambiguous' | 'incomplete' }
 > {
   const pending = { status: 'pending' } as const, ambiguous = { status: 'ambiguous' } as const;
   const entry = await ensureOpen(sessionId);
@@ -2506,7 +2506,7 @@ export async function readHandoffResponse(sessionId: string, conversationId: str
   const marker = anchor?.kind === 'user_message' ? continuationMarkerOf(anchor.message.text) : null;
   if (!anchor || marker?.kind !== 'HANDOFF' || marker.token !== token) return pending;
   const events = await readRecentEventsFromDisk(sessionId, MAX_EVENT_TAIL, {
-    kinds: ['turn_start', 'turn_end', 'user_message', 'assistant_message'], after: positionOf(anchor), orderByOrigin: true
+    kinds: ['turn_start', 'turn_end', 'user_message', 'assistant_message', 'chat_error'], after: positionOf(anchor), orderByOrigin: true
   });
   if (entry.nextSeq !== revision || events.length >= MAX_EVENT_TAIL) return pending;
   const turns = entry.summary.timelineTurns;
@@ -2516,9 +2516,15 @@ export async function readHandoffResponse(sessionId: string, conversationId: str
   // bare `turn_end` of a turn with no start and no answer in this interval is not a second answer.
   // On 2026-10-12 such an end, recorded with the handoff, kept a finished brief from being captured.
   const bounded = next < 0 ? events : events.slice(0, next);
-  const answering = new Set(bounded.filter(event => event.kind === 'turn_start' || event.kind === 'assistant_message')
+  // An exact local final is not proof of a unique answer if the browser explicitly lost
+  // another question, response or generation boundary in this interval. Leave capture
+  // to the existing exact page-side terminal proof; do not select surviving history.
+  if (bounded.some(event => event.kind === 'chat_error' && event.source === 'extension' &&
+      /^⚠ \d+ observation\(s\) \([^)]*\b(?:assistant_message|user_message|turn_start|turn_end)\b[^)]*\) were lost (?:in the browser|before the extension service worker accepted them)/.test(event.message.text))) return { status: 'incomplete' };
+  const responseEvents = bounded.filter(event => event.kind !== 'chat_error');
+  const answering = new Set(responseEvents.filter(event => event.kind === 'turn_start' || event.kind === 'assistant_message')
     .flatMap(event => event.turnId ? [responseTurnId(turns, event.turnId)] : []));
-  const interval = bounded.filter(event => event.kind !== 'turn_end' || !event.turnId || answering.has(responseTurnId(turns, event.turnId)));
+  const interval = responseEvents.filter(event => event.kind !== 'turn_end' || !event.turnId || answering.has(responseTurnId(turns, event.turnId)));
   const generations = new Set<string>();
   for (const event of interval) {
     if (event.kind === 'user_message') continue;
@@ -3004,8 +3010,12 @@ export async function rewriteUnattributedToolCalls(
 
     const target = path.join(sessionDir(sessionId), 'events.jsonl');
     const tmp = `${target}.repair-${process.pid}-${Date.now()}.tmp`;
-    await fs.writeFile(tmp, kept.map((event) => `${JSON.stringify(event)}\n`).join(''), 'utf8');
-    await fs.rename(tmp, target);
+    try {
+      await writeFileDurably(tmp, kept.map((event) => `${JSON.stringify(event)}\n`).join(''));
+      await fs.rename(tmp, target);
+    } finally {
+      await fs.rm(tmp, { force: true }).catch(() => undefined);
+    }
 
     const staged: SessionSummary = {
       ...entry.summary,
@@ -5166,6 +5176,8 @@ export async function readHandoff(sessionId: string, handoffId: string): Promise
           (!Number.isSafeInteger(provenance.sourceGeneration) || provenance.sourceGeneration < 1)) ||
         (provenance.sourceTurnId !== null &&
           (typeof provenance.sourceTurnId !== 'string' || provenance.sourceTurnId.length > 256)) ||
+        (provenance.sourceProjectId != null &&
+          (typeof provenance.sourceProjectId !== 'string' || !/^g-p-[0-9a-f]{32}$/.test(provenance.sourceProjectId))) ||
         (provenance.continuationId !== null &&
           (typeof provenance.continuationId !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(provenance.continuationId)))
       ) return null;

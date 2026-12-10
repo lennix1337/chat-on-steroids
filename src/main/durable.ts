@@ -196,7 +196,7 @@ async function flushOne(name: string, slot: PendingWrite): Promise<void> {
     if (slot.value === null) {
       await fs.rm(target, { force: true });
     } else {
-      await fs.writeFile(tmp, JSON.stringify(slot.value), 'utf8');
+      await fs.writeFile(tmp, JSON.stringify(slot.value), { encoding: 'utf8', flush: true });
       await fs.rename(tmp, target);
     }
   } catch (err) {

@@ -1477,7 +1477,9 @@ function updateSummary({ bridge, update, config, status }: AppState): { text: st
     // installation - a Linux .deb, macOS, a development tree, an architecture with no artifact -
     // is not one the app can update by itself. That is when the button matters.
     lines.push(
-      update.stage === 'checking'
+      update.reviewOnly && update.stage === 'idle'
+        ? t('Upstream {0} is available. Review the changelog before integrating it into your custom build.', [update.latest])
+        : update.stage === 'checking'
         ? t("Checking for the latest update…")
         : update.stage === 'ready'
         ? t("Chat On Steroids {0} is downloaded and ready. Install it now, or it installs the next time you quit.", [update.latest])
@@ -1529,9 +1531,10 @@ function paintUpdate(next: AppState): void {
   $('updateExtension').hidden = !summary.extensionAction;
   ui($('updateExtension'), 'textContent', () => updateSummary(next)?.extensionAction ?? t("Update extension"));
   $<HTMLButtonElement>('updateGet').hidden = !update.latest || update.stage === 'checking' || update.stage === 'downloading' || update.stage === 'ready';
+  ui($('updateGet'), 'textContent', () => update.reviewOnly ? t('Review changelog') : t('Get it'));
   // `ready` is the only state with a verified artifact on disk, and therefore the only one in
   // which pressing Install can do anything. Both buttons ask the same question of the same fact.
-  const installable = update.stage === 'ready';
+  const installable = !update.reviewOnly && update.stage === 'ready';
   $<HTMLButtonElement>('updateInstall').hidden = !installable;
   $<HTMLButtonElement>('installUpdate').hidden = !installable;
   notice.hidden = !summary.notice;
@@ -2722,6 +2725,7 @@ $('logFilter').addEventListener('click', (event) => {
  * and the plain single view is the one people already know. null means "All".
  */
 let agentFilter: string | null = null;
+let agentFilterKey: string | null = null;
 
 function applyAgentFilter(): void {
   for (const row of $('fullFeed').querySelectorAll<HTMLElement>('p')) {
@@ -2732,6 +2736,9 @@ function applyAgentFilter(): void {
 
 function paintAgentFilter(swarm: SwarmState): void {
   const box = $('logAgentFilter');
+  const key = JSON.stringify(swarm.running ? swarm.agents.map(agent => [agent.id, agent.role, agent.label]) : null);
+  if (key === agentFilterKey) return;
+  agentFilterKey = key;
   if (!swarm.running) {
     box.hidden = true;
     box.replaceChildren();
@@ -2753,11 +2760,18 @@ function paintAgentFilter(swarm: SwarmState): void {
     ...choices.map((choice) => {
       const button = document.createElement('button');
       button.type = 'button';
+      button.dataset.agentFilter = choice.id ?? '';
       ui(button, 'textContent', choice.label);
       button.classList.toggle('is-sel', choice.id === agentFilter);
+      button.setAttribute('aria-pressed', String(choice.id === agentFilter));
       button.addEventListener('click', () => {
+        if (!box.contains(button) || choice.id === agentFilter) return;
         agentFilter = choice.id;
-        paintAgentFilter(swarm);
+        for (const option of box.querySelectorAll<HTMLButtonElement>('button')) {
+          const selected = option.dataset.agentFilter === (agentFilter ?? '');
+          option.classList.toggle('is-sel', selected);
+          option.setAttribute('aria-pressed', String(selected));
+        }
         applyAgentFilter();
       });
       return button;
@@ -2902,7 +2916,63 @@ window.addEventListener('drop', (event) => event.preventDefault());
   });
 }
 
-$('updateGet').addEventListener('click', () => void run(api.downloadUpdate()));
+$('updateGet').addEventListener('click', () => {
+  if (state?.update.reviewOnly) void showUpstreamReview(state.update);
+  else void run(api.downloadUpdate());
+});
+
+/** Release notes are external text, never executable markup or agent instructions. */
+async function showUpstreamReview(update: AppState['update']): Promise<void> {
+  if (!update.reviewOnly || !update.latest || document.getElementById('upstreamReviewDialog')) return;
+  const version = update.latest;
+  const dialog = document.createElement('dialog');
+  dialog.id = 'upstreamReviewDialog'; dialog.className = 'whats-new-dialog upstream-review-dialog';
+  const head = document.createElement('header'); head.className = 'whats-new-head';
+  const title = document.createElement('h2'); title.id = 'upstreamReviewTitle';
+  ui(title, 'textContent', () => t('Review upstream {0}', [version]));
+  const lead = document.createElement('p'); lead.className = 'whats-new-lead';
+  ui(lead, 'textContent', () => t('No official installer will be downloaded or installed. Approve source integration only after reviewing these changes.'));
+  head.append(title, lead); dialog.setAttribute('aria-labelledby', title.id);
+  const notes = document.createElement('pre'); notes.className = 'whats-new-list upstream-review-notes';
+  notes.textContent = update.releaseNotes || t('Release notes are unavailable. Open the upstream release page to review them.');
+  const actions = document.createElement('footer'); actions.className = 'whats-new-actions upstream-review-actions';
+  const button = (label: string, primary = false) => {
+    const node = document.createElement('button'); node.type = 'button'; node.className = primary ? 'whats-new-done' : 'whats-new-link';
+    ui(node, 'textContent', () => t(label)); return node;
+  };
+  const close = button('Close'), release = button('Open release notes'), copy = button('Copy integration task');
+  const send = button('Approve and send to agent', true); send.disabled = true;
+  const project = document.createElement('select'); project.setAttribute('aria-label', t('Integration project'));
+  const placeholder = document.createElement('option'); placeholder.value = ''; placeholder.textContent = t('Select integration project'); project.append(placeholder);
+  const task = `Review and integrate upstream Chat On Steroids v${version} into this local fork. The user approved source integration, not the official installer. Fetch origin, verify the exact release and current upstream commits, snapshot all local tracked and untracked source changes, integrate in an isolated worktree, resolve conflicts semantically, and run regression tests and typecheck. Preserve custom features, sessions, extension compatibility and the review-only updater. Never reset or clean the original workspace, push, or install/restart without explicit approval. Report the resulting commit, changes, conflicts and verification. Release notes: https://github.com/totec448-spec/chat-on-steroids/releases/tag/v${version}`;
+  close.addEventListener('click', () => dialog.close());
+  release.addEventListener('click', () => void run(api.openLink(`https://github.com/totec448-spec/chat-on-steroids/releases/tag/v${version}`, { external: true })));
+  copy.addEventListener('click', async () => { if (await run(api.writeClipboard(task))) toast(t('Integration task copied')); });
+  project.addEventListener('change', () => { send.disabled = !project.value; });
+  const inputId = crypto.randomUUID();
+  let approvedProject: string | null = null;
+  let approvedAt = 0;
+  send.addEventListener('click', async () => {
+    if (send.disabled || !project.value) return;
+    approvedProject ??= project.value;
+    approvedAt ||= Date.now();
+    send.disabled = true; project.disabled = true;
+    try {
+      const reply = await api.sendInput({ id: inputId, sessionId: null, projectId: approvedProject, text: task, mode: 'auto', automation: 'off', dueAt: approvedAt, model: null, reasoningEffort: null });
+      if (reply.ok) { dialog.close(); showTab('chat'); toast(t('Integration task queued')); }
+      else { toast(t(reply.error)); send.disabled = false; }
+    } catch (error) { toast(t(error instanceof Error ? error.message : String(error))); send.disabled = false; }
+  });
+  actions.append(close, release, copy, project, send); dialog.append(head, notes, actions);
+  dialog.addEventListener('close', () => dialog.remove());
+  document.body.append(dialog); dialog.showModal(); close.focus();
+  const projects = await run(api.listProjects());
+  if (!dialog.isConnected || !projects) return;
+  for (const item of projects.filter(item => !item.remote && !item.ungrouped && /(?:^|[\\/])chat-on-steroids[\\/]?$/i.test(item.path))) {
+    const option = document.createElement('option'); option.value = item.id; option.textContent = `${item.name} — ${item.path}`; project.append(option);
+  }
+  if (project.options.length === 2) { project.selectedIndex = 1; send.disabled = false; }
+}
 initUpdateReadiness();
 $('updateReviewSetup').addEventListener('click', () => showTab('setup'));
 /**
@@ -2959,7 +3029,8 @@ updateAllButton.addEventListener('click', async () => {
     }
     if (!reply.ok) { updateAllError = reply.error; toast(updateErrorText(reply.error)); return; }
     const result = reply.data;
-    if (result === 'manual') toast(t('Download link opened. Install the app to continue; your settings are kept.'));
+    if (result === 'review-upstream' && state?.update.reviewOnly) void showUpstreamReview(state.update);
+    else if (result === 'manual') toast(t('Download link opened. Install the app to continue; your settings are kept.'));
     else if (result === 'restarting') toast(t('Installing the update. Chat On Steroids closes and starts again as the new version.'));
     else if (result === 'checking-connectors') toast(document.getElementById('updateReadinessCard') ? t('Plugin checks requested. Any remaining steps are shown in Update status.') : t('Checking…'));
     else if (result === 'confirm') toast(t('Update postponed. You can keep working.'));

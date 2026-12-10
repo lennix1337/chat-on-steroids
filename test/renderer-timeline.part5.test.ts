@@ -26,6 +26,42 @@ it('shows a just-started turn working right after your message, never in the hea
   expect(w.document.getElementById('chatState')!.classList.contains('is-mirrored')).toBe(true);
 });
 
+it('shows the selected prime its own workers even with the agents panel closed, and clears the wait when they finish', async () => {
+  const { w, publishSwarm, append } = await boot([]);
+  const make = (id: string, state: import('../src/shared/session.js').AgentState, runId = 'own', primeChat = 'chat-b') =>
+    ({ id, role: id === 'prime' ? 'prime' : 'worker', runId, primeConversationId: primeChat,
+      conversationId: id === 'prime' ? primeChat : id + '-' + runId, label: id, task: 'Test', state,
+      model: null, reasoningEffort: null, createdAt: T0, activatedAt: T0, finishedAt: null,
+      result: null, pending: 0, awaitingAck: 0, delivered: 0, detachedAt: null } as import('../src/shared/session.js').AgentInfo);
+  const prime = make('prime', 'active');
+  const one = make('worker-1', 'active');
+  const two = make('worker-2', 'waking');
+  const three = make('worker-3', 'sleeping');
+  const other = [make('prime', 'active', 'other', 'chat-other'), make('worker-4', 'active', 'other', 'chat-other')];
+  const publish = (agents: typeof other) => publishSwarm({ enabled: true, running: true, agents: [...agents, ...other] });
+  const status = () => w.document.getElementById('workerWaitStatus')!;
+  publish([prime, one, two, three]);
+  expect(status().hidden).toBe(false);
+  expect(status().textContent).toContain('Workers in progress · 2 of 3');
+  expect([...status().querySelectorAll<HTMLElement>('.worker-wait-member')].map(node => node.dataset.state)).toEqual(['active', 'waking', 'sleeping']);
+  expect(status().textContent).not.toContain('Worker 4');
+  (w as any).api.runningTools = () => Promise.resolve({ ok: true,
+    data: [{ title: 'Waiting for worker reports', kind: 'agent', since: Date.now() }] });
+  await append([]); await append([]);
+  expect(status().textContent).toContain('Waiting for workers · 2 of 3 in progress');
+  (w as any).api.runningTools = () => Promise.resolve({ ok: true, data: [] });
+  (w as any).api.getSessionControls = (id: string) => Promise.resolve({ ok: true,
+    data: { sessionId: id, conversationId: 'chat-b', automation: 'off', activeTurnId: null, finishHeld: false, blocked: '', job: null } });
+  await append([]);
+  expect(status().textContent).toContain('Waiting for workers · 2 of 3 in progress');
+  publish([prime, { ...one, state: 'finished' }, two, three]);
+  expect(status().textContent).toContain('Waiting for workers · 1 of 3 in progress');
+  expect(status().querySelector('[data-state="finished"]')).not.toBeNull();
+  publish([prime, { ...one, state: 'finished' }, { ...two, state: 'sleeping' }, three]);
+  expect(status().hidden).toBe(true);
+  expect(status().textContent).toBe('');
+});
+
 it('anchors the worked line to your message when the page reports an empty turn and untagged work', async () => {
   // Measured in a live session: the page opened and closed an empty turn right after the message,
   // then every row of the real work arrived with no turn id at all.
@@ -465,6 +501,22 @@ it('keeps the working line under your message while a failed delivery notice sta
   const moves = lineMoves(w);
   await app.append([]); await app.append([]); await app.append([]);
   expect(moves.stop()).toBe(0);
+});
+
+it('shows a parked prime wait without exposing its generated resume prompt as a retry', async () => {
+  const app = await boot([]);
+  const { w } = app;
+  app.live.inputs.push({ id: 'parked-prime', sessionId: '2026-09-02-test0001',
+    text: 'Internal resume prompt', authoredSource: 'none', purpose: 'prime-wait', mode: 'auto', dueAt: 0,
+    model: null, reasoningEffort: null, state: 'queued', owner: null, createdAt: Date.now(), conversationId: 'chat-b' });
+  await app.append([]);
+  const pending = () => w.document.querySelector('#inputQueue [data-input-id="parked-prime"]');
+  expect(pending()?.textContent).toContain('Waiting for worker reports');
+  expect(pending()?.textContent).not.toContain('Internal resume prompt');
+  app.live.inputs[0] = { ...app.live.inputs[0]!, state: 'cancelled', error: 'Worker wait cancelled by user control.' };
+  await app.append([]);
+  expect(pending()?.textContent).toContain('Worker wait cancelled by user control.');
+  expect(pending()?.querySelector('.delivery-retry')).toBeNull();
 });
 
 it("keeps a long running turn's line at the top of its loaded rows, not under its newest action (2026-10-12)", async () => {
@@ -1277,6 +1329,32 @@ describe('edit and resubmit (#365)', () => {
     await submit(w as any);
     expect(live.sent.at(-1)).toMatchObject({ text: 'First question, edited', mode: 'auto', edit: { messageId: Q1 } });
     expect(notice.hidden).toBe(true);
+  });
+
+  it('does not replace a newer draft when an edit admission is refused', async () => {
+    const { w, live } = await boot(exchange(), true, [], [], { summary: { conversationId: chat } });
+    const api = (w as any).api, send = api.sendInput;
+    let refuse!: (value: unknown) => void;
+    api.sendInput = vi.fn(() => new Promise(resolve => { refuse = resolve; }));
+    editButton(w, 'First question')!.click(); await settle();
+    const input = w.document.getElementById('chatInput') as HTMLTextAreaElement;
+    input.value = 'First question, edited'; input.dispatchEvent(new w.Event('input'));
+    w.document.getElementById('composer')!.dispatchEvent(new w.Event('submit', { bubbles: true, cancelable: true }));
+    await waitFor(() => expect(api.sendInput).toHaveBeenCalledTimes(1));
+    input.value = 'New independent draft'; input.dispatchEvent(new w.Event('input'));
+    refuse({ ok: false, error: 'Queue full' }); await settle();
+    expect(input.value).toBe('New independent draft');
+    expect(w.document.getElementById('editDraft')!.hidden).toBe(true);
+    expect(w.document.querySelector('.pending-message')?.textContent).toContain('First question, edited');
+    await retryDelivery(w as any);
+    expect(input.value).toBe('New independent draft');
+    input.value = ''; input.dispatchEvent(new w.Event('input'));
+    await retryDelivery(w as any);
+    expect(input.value).toBe('First question, edited');
+    expect(w.document.getElementById('editDraft')!.hidden).toBe(false);
+    api.sendInput = send;
+    await submit(w as any);
+    expect(live.sent.at(-1)).toMatchObject({ text: 'First question, edited', edit: { messageId: Q1 } });
   });
 
   it('retries a failed ordinary message as an ordinary message', async () => {

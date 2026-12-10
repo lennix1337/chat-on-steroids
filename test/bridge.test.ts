@@ -2358,6 +2358,16 @@ describe('activity feed', () => {
       expect((await input.listInputs()).find(entry => entry.id === id)).toMatchObject({
         state: 'sent', deliveredSessionId: id, conversationId, messageId: 'reserved-opening-user'
       });
+      expect((await request('POST', '/input/ack', { body: {
+        id, owner, conversationId, messageId: 'reserved-opening-user'
+      } })).body).toEqual({ ok: true });
+      const health = (await bridgeStatus()).transportHealth!;
+      for (const phase of ['inputClaim', 'inputAuthorize', 'inputBind', 'inputAck', 'inputAckReplay']) {
+        expect(health.phases[phase]).toMatchObject({ count: 1, outcomes: { accepted: 1, refused: 0, interrupted: 0 } });
+        expect(health.phases[phase]!.p95Ms).toBeGreaterThanOrEqual(0);
+      }
+      expect(JSON.stringify(health)).not.toContain(owner);
+      expect(JSON.stringify(health)).not.toContain(id);
     } finally {
       await writeDurableNow('session-input', []);
       input.resetInputForTests();
@@ -5336,6 +5346,38 @@ describe('automatic compaction', () => {
     }
   });
 
+  it('does not reload a progressing handoff, but repeated snapshots and another anchor cannot keep it alive', async () => {
+    vi.useFakeTimers();
+    try {
+      await pair();
+      const conversationId = 'a1a1a1a1-0000-4000-8000-00000000ac0e';
+      await request('POST', '/events', { body: { conversationId, events: [{ kind: 'user_message', time: Date.now(), text: 'continue work', messageId: 'before-progress' }] } });
+      const filed = await request('POST', '/compact', { body: { conversationId, ticket: true, automatic: true } });
+      const token = filed.body.token as string;
+      expect((await request('POST', '/compact', { body: { conversationId, token, sourceAttempt: true } })).body.allowed).toBe(true);
+      expect((await request('POST', '/compact', { body: { conversationId, token, sourceDispatch: true } })).body.armed).toBe(true);
+      const report = (sourceProgress: number, sourceMessageId = 'handoff-progress') => request('POST', '/compact', { body: { conversationId, token, sourceMessageId, sourceProgress } });
+      const takeRepair = async () => {
+        await sweepStaleSwarm(Date.now());
+        return (await request('GET', '/status')).body.repairs?.[0] ?? null;
+      };
+      expect((await report(100)).status).toBe(200);
+      await vi.advanceTimersByTimeAsync(4 * 60_000);
+      expect((await report(1500)).status).toBe(200);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(await takeRepair()).toBeNull();
+      await vi.advanceTimersByTimeAsync(3 * 60_000);
+      expect((await report(1500)).status).toBe(200);
+      expect((await report(99999, 'foreign-anchor')).status).toBe(409);
+      expect((await report(4_000_001)).status).toBe(200);
+      expect((await report(100)).status).toBe(200);
+      expect(await takeRepair()).toBeNull();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(await takeRepair()).toMatchObject({ conversationId, reason: 'compaction' });
+      expect(continuationByToken(token)?.sourceSend).toMatchObject({ state: 'sent', messageId: 'handoff-progress' });
+    } finally { vi.useRealTimers(); }
+  });
+
   /**
    * #787: writing pickup 3/3 used to end in silence. The sent request stays protected and
    * collectable, no fourth reload is authorized, and the person is told exactly once.
@@ -5549,6 +5591,43 @@ describe('capturing a sent handoff from the recorder', () => {
     expect((await sessionStoreModule.readHandoff(sessionId, handoffId!))?.text).toContain('carry on');
   });
 
+  it.each(['final-first', 'end-first'])('captures an anchored handoff on durable journal completion without a second compact poll (%s)', async order => {
+    await pair();
+    const conversationId = order === 'final-first' ? 'c0c0c0c0-7870-4000-8000-000000000081' : 'c0c0c0c0-7870-4000-8000-000000000082';
+    const { token, sessionId, anchor } = await sentHandoff(conversationId);
+    const bound = await request('POST', '/compact', { body: { conversationId, token, sourceMessageId: anchor } });
+    expect(bound.body.bound).toBe(true);
+    expect(bound.body.stored).toBeUndefined();
+    const events = generation('handoff-turn', 'assistant-final', SAMPLE_BRIEF);
+    await request('POST', '/events', { body: { conversationId, events: events.slice(0, 2) } });
+    const first = events[order === 'final-first' ? 2 : 3];
+    const last = events[order === 'final-first' ? 3 : 2];
+    await request('POST', '/events', { body: { conversationId, events: [first] } });
+    expect(continuationByToken(token)?.handoffId).toBeNull();
+    await request('POST', '/events', { body: { conversationId, events: [last] } });
+    await vi.waitFor(() => expect(continuationByToken(token)?.handoffId).toBeTruthy());
+    const handoffId = continuationByToken(token)!.handoffId!;
+    expect((await sessionStoreModule.readHandoff(sessionId, handoffId))?.text).toContain(SAMPLE_BRIEF);
+    const repeated = await request('POST', '/compact', { body: { conversationId, token, sourceMessageId: anchor } });
+    expect(repeated.body).toMatchObject({ bound: true, stored: true, handoffId });
+    expect((await request('POST', '/compact', { body: { conversationId, token, sourceMessageId: 'another-anchor' } })).status).toBe(409);
+  });
+
+  it('does not retire a sent handoff on a short journal final before the exact page capture', async () => {
+    await pair();
+    const conversationId = 'c0c0c0c0-7870-4000-8000-000000000083';
+    const { token, sessionId, anchor } = await sentHandoff(conversationId);
+    expect((await request('POST', '/compact', { body: { conversationId, token, sourceMessageId: anchor } })).body.bound).toBe(true);
+    await request('POST', '/events', { body: { conversationId, events: generation('handoff-turn', 'assistant-final', 'TASK: incomplete') } });
+    const bound = await request('POST', '/compact', { body: { conversationId, token, sourceMessageId: anchor } });
+    expect(bound.status).toBe(200);
+    expect(bound.body.stored).toBeUndefined();
+    expect(continuationByToken(token)).toMatchObject({ state: 'awaiting-summary', handoffId: null });
+    const captured = await request('POST', '/compact', { body: { conversationId, token, summary: SAMPLE_BRIEF } });
+    expect(captured.body.stored).toBe(true);
+    expect((await sessionStoreModule.readHandoff(sessionId, captured.body.handoffId))?.text).toContain(SAMPLE_BRIEF);
+  });
+
   // #1852, the same gap for Compact & Resume: chat A's page in a browser that is not the chosen one
   // would open chat B there, and its page is refused as not chosen. B stays for the chosen browser.
   it('hands chat B to no page in a browser that is not the chosen one', async () => {
@@ -5639,6 +5718,22 @@ ${SAMPLE_BRIEF}`)
     expect(bound.status).toBe(200);
     expect(bound.body.stored).toBeUndefined();
     expect(continuationByToken(token)).toMatchObject({ state: 'awaiting-summary', handoffId: null });
+  });
+
+  it.each(['assistant_message', 'progress'])('does not infer a unique handoff final across a structural browser history gap (%s)', async kind => {
+    await pair();
+    const conversationId = kind === 'assistant_message' ? 'c0c0c0c0-7870-4000-8000-000000000071' : 'c0c0c0c0-7870-4000-8000-000000000072';
+    const { token, anchor } = await sentHandoff(conversationId);
+    await request('POST', '/events', { body: { conversationId, events: [
+      { kind: 'chat_error', time: Date.now(), text: `⚠ 2 observation(s) (2 ${kind}) were lost in the browser before the app accepted them: the local journal hit its storage limit while the app was unreachable. This part of the history is incomplete.` },
+      ...generation('handoff-turn', 'assistant-final', SAMPLE_BRIEF)
+    ] } });
+    const bound = await request('POST', '/compact', { body: { conversationId, token, sourceMessageId: anchor } });
+    expect(bound.status).toBe(200);
+    if (kind === 'assistant_message') {
+      expect(bound.body.stored).toBeUndefined();
+      expect(continuationByToken(token)).toMatchObject({ state: 'awaiting-summary', handoffId: null });
+    } else expect(bound.body.stored).toBe(true);
   });
 });
 
@@ -5828,6 +5923,7 @@ describe('delivering a bootstrap', () => {
     const command = queueResume(session.id, ticket)!;
     await waitForOpened(1);
     expect(opened).toEqual([commandUrl(command.id, null, null, project, source)]);
+    expect(new URL(opened[0]!).pathname).toBe(`/g/${project}/c/${source}`);
     for (const body of [
       { conversationId: source },
       { conversationId: 'ffffffff-1111-4222-8333-444444444444', projectEntry: true }
@@ -5842,6 +5938,16 @@ describe('delivering a bootstrap', () => {
     expect(claimed.status).toBe(200);
     expect(claimed.body.command).toMatchObject({ type: 'resume', conversationId: null,
       projectEntry: { id: project, sourceConversationId: source } });
+    const wrongHome = await request('POST', '/commands/redeem', {
+      body: { id: command.id, client: 'wrong-home-page', projectEntry: true, projectHome: 'g-p-00000000000000000000000000000000' }
+    });
+    expect(wrongHome.status).toBe(409);
+    expect(wrongHome.body.error).toBe('command_wrong_project');
+    const home = await request('POST', '/commands/redeem', {
+      body: { id: command.id, client: 'same-tab-new-document', projectEntry: true, projectHome: project }
+    });
+    expect(home.status).toBe(200);
+    expect(home.body.command).toMatchObject({ type: 'resume', projectEntry: { id: project, sourceConversationId: source } });
   });
   it('recycles only settled app-owned chats, preserving personal history and open turns', async () => {
     await pair();
@@ -6416,6 +6522,38 @@ describe('delivering a bootstrap', () => {
     expect(armed.body.armed).toBe(true);
     expect((await request('POST', '/commands/redeem', { body: { id: command.id, client: 'tab-3' } })).status).toBe(409);
     expect((await request('POST', '/commands/redeem', { body: { id: command.id, client: 'tab-4' } })).status).toBe(409);
+  });
+
+  it('binds concurrent resume redemption to one browser tab, surviving an app restart and document reload', async () => {
+    await pair();
+    const { sessionId, token } = await compactedSession('99999999-8888-7777-6666-555555555558', 'one elected tab');
+    const command = queueResume(sessionId, token)!;
+    const browser = 'aaaaaaaaaaaaaaaa';
+    const claim = (client: string, tabId: number, installation = browser) => request('POST', '/commands/redeem', {
+      browser: installation, body: { id: command.id, client, tabId }
+    });
+    const replies = await Promise.all([claim('doc-71', 71), claim('doc-72', 72)]);
+    expect(replies.map(reply => reply.status).sort()).toEqual([200, 409]);
+    const tab = replies[0]!.status === 200 ? 71 : 72;
+    const other = tab === 71 ? 72 : 71;
+    expect((await claim('foreign-doc', other)).body).toEqual({ error: 'command_taken' });
+    expect((await claim('foreign-browser', tab, 'bbbbbbbbbbbbbbbb')).body).toEqual({ error: 'command_taken' });
+    expect((await request('POST', '/commands/redeem', { body: { id: command.id, client: 'unscoped' } })).status).toBe(409);
+    await flushDurable();
+    expect((await readDurable<any>('bridge-commands'))?.commands?.find((row: any) => row.id === command.id))
+      .toMatchObject({ resumeTab: `${browser}:${tab}` });
+    const snapshot = await readDurable<ContinuationSnapshot>(CONTINUATIONS_STATE);
+    resetBridgeForTests();
+    setBrowserOpener(async url => { opened.push(url); });
+    await restoreContinuations(snapshot);
+    await restoreCommands();
+    expect((await claim('foreign-after-restart', other)).status).toBe(409);
+    expect((await claim('same-tab-reloaded', tab)).status).toBe(200);
+    const claimed = await request('POST', '/compact', { body: { token, commandId: command.id, client: 'same-tab-reloaded', destinationAttempt: true } });
+    expect(claimed.body.allowed).toBe(true);
+    const armed = await request('POST', '/compact', { body: { token, commandId: command.id, client: 'same-tab-reloaded', destinationDispatch: true } });
+    expect(armed.body.armed).toBe(true);
+    expect((await claim('same-tab-after-send', tab)).status).toBe(409);
   });
 
   it('offers the brief to a fresh chat once the page proves it lost the draft before Send', async () => {
@@ -7215,6 +7353,10 @@ describe('delivering a bootstrap', () => {
     const first = await request('POST', '/commands/ack', { body: ack });
     expect(first.status).toBe(200);
     expect(first.body).toMatchObject({ final: true, committed: true, conversationId });
+    expect((await bridgeStatus()).transportHealth?.phases).toMatchObject({
+      commandRedeem: { count: 1, outcomes: { accepted: 1 } },
+      commandReceipt: { count: 1, outcomes: { accepted: 1 } }
+    });
     await flushDurable();
     const stored = await readDurable<{ version?: number; receipts?: Array<{ id?: string }> }>('bridge-commands');
     expect(stored?.version).toBe(4);
@@ -7228,6 +7370,19 @@ describe('delivering a bootstrap', () => {
     const replay = await request('POST', '/commands/ack', { body: ack });
     expect(replay.status).toBe(200);
     expect(replay.body).toMatchObject({ final: true, committed: true, conversationId });
+    const refused = await request('POST', '/commands/ack', { body: { ...ack, client: 'another-document' } });
+    expect(refused.status).toBe(409);
+    const unauth = await request('POST', '/commands/ack', { auth: null, body: ack });
+    expect(unauth.status).toBe(401);
+    const health = (await bridgeStatus()).transportHealth!;
+    expect(health.phases.commandReceiptReplay).toMatchObject({ count: 2, outcomes: { accepted: 1, refused: 1 } });
+    expect(health.phases.commandReceipt).toBeUndefined();
+    expect(JSON.stringify(health)).not.toContain(command.id);
+    for (let i = 0; i < 65; i++) {
+      const duplicate = await request('POST', '/commands/ack', { body: ack });
+      expect(duplicate.status).toBe(200);
+    }
+    expect((await bridgeStatus()).transportHealth?.phases.commandReceiptReplay).toMatchObject({ count: 64, outcomes: { accepted: 64 } });
   });
 
   it('refuses an acknowledgement from a document that does not own the redeemed command', async () => {
@@ -9820,7 +9975,7 @@ ${SAMPLE_BRIEF}` }
       expect(opened).toEqual([]);
 
       // No receipt yet is ambiguous: a slow provider page can already own a real tab.
-      await vi.advanceTimersByTimeAsync(20_001);
+      await vi.advanceTimersByTimeAsync(70_001);
       expect(opened).toEqual([]);
       expect((await request('GET', `/activity?conversationId=${HOME}`)).body.placement).toBeNull();
       expect((await redeem(stored.body.commandId)).type).toBe('resume');
@@ -10291,7 +10446,7 @@ describe('targeted open', () => {
    * then opened a chat that finished in ten seconds.
    */
   it.each([
-    ['model', true], ['composer', true], ['composer-after-model', true], ['inserting', false]
+    [null, true], ['project-entry', true], ['model', true], ['composer', true], ['composer-after-model', true], ['inserting', false]
   ] as const)('releases an automatic handoff attempt whose page stops at a step before typing (%s)', async (stalledAt, released) => {
     vi.useFakeTimers();
     try {
@@ -10304,20 +10459,22 @@ describe('targeted open', () => {
       const first = queueResume(sessionId, token)!;
       await waitForOpened(1);
       expect((await redeem(first.id, 'tab-1')).text).toContain('the stalled brief');
-      expect((await request('POST', '/commands/step', { body: { id: first.id, client: 'tab-1', step: stalledAt } })).body).toEqual({ ok: true });
+      if (stalledAt) expect((await request('POST', '/commands/step', { body: { id: first.id, client: 'tab-1', step: stalledAt } })).body).toEqual({ ok: true });
       const prior = new Set(getLog());
 
       if (stalledAt === 'model') {
         await vi.advanceTimersByTimeAsync(2 * 60_000);
         expect((await request('POST', '/commands/step', { body: { id: first.id, client: 'tab-1',
           step: 'model-diagnostic', modelSelection: pickerTrace() } })).body.ok).toBe(true);
+        // A delayed or repeated stage is not fresh progress.
+        for (const step of ['composer', 'model']) expect((await request('POST', '/commands/step', { body: { id: first.id, client: 'tab-1', step } })).body.ok).toBe(true);
       }
       await vi.advanceTimersByTimeAsync((stalledAt === 'model' ? 1 : 3) * 60_000 + 1_000);
       await vi.waitFor(() => expect(pendingCommands().some((entry) => entry.id === first.id)).toBe(!released));
       expect(continuationByToken(token)?.state).not.toBe('aborted');
       if (!released) return;
       const note = getLog().find(entry => !prior.has(entry) && entry.message.includes('without closing its ticket'))?.message ?? '';
-      expect(note).toContain('last step:');
+      expect(note).toContain(stalledAt ? 'last step:' : 'then reported nothing more');
       // The ticket survives, and the next pickup can carry the brief.
       const second = queueResume(sessionId, token)!;
       expect((await redeem(second.id, 'tab-2')).text).toContain('the stalled brief');
@@ -10355,6 +10512,48 @@ describe('targeted open', () => {
     const second = queueResume(sessionId, token)!;
     expect(second.id).not.toBe(first.id);
     expect((await redeem(second.id, 'tab-2')).text).toContain('the kept brief');
+  });
+
+  it.each([
+    ['source-ready-timeout:last=candidate-count-0', true],
+    ['transition-timeout:last=source-route', true],
+    ['transition-timeout:last=composer-not-ready:draft=context-foreign:clears=0:chips=1', false]
+  ] as const)('only expedites confirmed pre-Send navigation failures (%s)', async (detail, expedited) => {
+    vi.useFakeTimers();
+    try {
+      setBrowserOpener(async url => { opened.push(url); });
+      await pair();
+      const { sessionId, token } = await automaticCompactedSession('69999999-7777-8888-9999-aaaaaaaaaaa2', 'the exact saved brief');
+      const first = queueResume(sessionId, token)!;
+      const resumes = () => pendingCommands().filter(entry => entry.what.startsWith('resume:'));
+      expect((await redeem(first.id, 'project-first')).text).toContain('the exact saved brief');
+      const fail = async (id: string, client: string) => {
+        expect((await request('POST', '/commands/ack', { body: { id, client, status: 'failed',
+          error: 'nothing was sent', detail: `project-entry:${detail}` } })).status).toBe(200);
+      };
+      await sweepStaleSwarm(Date.now());
+      await fail(first.id, 'project-first');
+      expect(resumes()).toHaveLength(0);
+      expect(continuationByToken(token)).toMatchObject({ state: 'awaiting-chat', destinationSend: { state: 'not-attempted' } });
+      await vi.advanceTimersByTimeAsync(29_000);
+      await sweepStaleSwarm(Date.now());
+      expect(resumes()).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(2_000);
+      await sweepStaleSwarm(Date.now());
+      expect(resumes()).toHaveLength(expedited ? 1 : 0);
+      if (!expedited) return;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const [next] = resumes();
+        expect(next!.id).not.toBe(first.id);
+        const client = `project-pickup-${attempt}`;
+        expect((await redeem(next!.id, client)).text).toContain('the exact saved brief');
+        await fail(next!.id, client);
+        await vi.advanceTimersByTimeAsync(31_000);
+        await sweepStaleSwarm(Date.now());
+        expect(resumes()).toHaveLength(attempt < 2 ? 1 : 0);
+      }
+      expect(continuationByToken(token)).toMatchObject({ state: 'awaiting-chat', destinationSend: { state: 'not-attempted' } });
+    } finally { vi.useRealTimers(); }
   });
 
   // #2159 (2026-11-25, 2.1.55): a Compact & Resume failed on the Project entry and the log said only "ChatGPT
@@ -10416,10 +10615,10 @@ describe('targeted open', () => {
       expect(offeredAt.length).toBeGreaterThanOrEqual(2);
       expect(offeredAt.length).toBeLessThanOrEqual(3);
       for (let at = 1; at < offeredAt.length; at++) expect(offeredAt[at]! - offeredAt[at - 1]!).toBe(60 * 60_000);
-      expect(getLog().filter(entry => entry.message.includes('could not open its new chat after 3 pickups — trying once an hour'))).toHaveLength(1);
+      expect(getLog().filter(entry => entry.message.includes(`compaction ticket ${token.slice(0, 8)} `) && entry.message.includes('could not open its new chat after 3 pickups — trying once an hour'))).toHaveLength(1);
       expect(continuationByToken(token)?.state).not.toBe('aborted');
-      expect(getLog().filter(entry => entry.message.includes('trying once an hour'))).toHaveLength(1);
-      void sessionId;
+      expect(getLog().filter(entry => entry.message.includes(`compaction ticket ${token.slice(0, 8)} `) && entry.message.includes('trying once an hour'))).toHaveLength(1);
+      expect(resumeJobFor(sessionId)).toMatchObject({ stage: 'opening', busy: true, error: expect.stringContaining('retry once an hour') });
     } finally {
       vi.useRealTimers();
     }
@@ -10534,6 +10733,33 @@ describe('a command that runs out of time says how far its page got', () => {
       expect(message).toContain(`model selection command=${bootstrap.id}`);
       expect(message).toContain('"phase":"select-effort"');
       expect(message).not.toContain('write the audit');
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('preserves the original worker Send receipt window across reordering, duplicate steps and restart', async () => {
+    vi.useFakeTimers();
+    try {
+      await pair();
+      spawn({ workers: [{ task: 'write the audit' }], caller: { conversationId: PRIME_CHAT } });
+      const bootstrap = await redeem();
+      await step(bootstrap.id, 'model');
+      await vi.advanceTimersByTimeAsync(30_000);
+      const sendingAt = Date.now();
+      const sending = await step(bootstrap.id, 'sending');
+      const deadline = sending.body.expiresAt;
+      expect(deadline).toBe(sendingAt + WORKER_SENDING_GRACE_MS);
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect((await step(bootstrap.id, 'composer')).body.expiresAt).toBeUndefined();
+      expect((await step(bootstrap.id, 'sending')).body.expiresAt).toBe(deadline);
+      expect((await readDurable<{ commands?: Array<{ id: string; workerSendingAt?: number }> }>('bridge-commands'))?.commands)
+        .toContainEqual(expect.objectContaining({ id: bootstrap.id, workerSendingAt: sendingAt }));
+      resetBridgeForTests();
+      await restoreCommands();
+      await vi.advanceTimersByTimeAsync(COMMAND_DEADLINE_MS - 10_000);
+      expect(pendingCommands().some(command => command.id === bootstrap.id)).toBe(true);
+      expect((await step(bootstrap.id, 'sending')).body.expiresAt).toBe(deadline);
+      await vi.advanceTimersByTimeAsync(deadline - Date.now() + 1);
+      expect(pendingCommands().some(command => command.id === bootstrap.id)).toBe(false);
     } finally { vi.useRealTimers(); }
   });
 
@@ -11779,9 +12005,14 @@ describe('unattributed activity recovery', () => {
     opened.filter((url) => url === `https://chatgpt.com/c/${conversationId}`);
 
   it.each([1, 2, 3])('wakes the extension at the exact deadline for %i suspects without a status poll', async count => {
+    const realSleep = setTimeout;
+    // The suite bridge was created before fake timers. Recreate it so heartbeat
+    // scheduling and the repair deadline advance on the same simulated clock.
+    await stopBridge();
     vi.useFakeTimers();
     let socket: WebSocket | undefined;
     try {
+      base = `http://127.0.0.1:${await startBridge()}`;
       await pair();
       const chats = [PRIME, WORKER, OTHER].slice(0, count);
       for (const chat of chats) await events(chat, [openTurn(`wake-${chat}`)]);
@@ -11790,11 +12021,20 @@ describe('unattributed activity recovery', () => {
       const authenticated = once(socket, 'message'); socket.send(token!); await authenticated;
       const wake = new Promise<void>(resolve => socket!.on('message', bytes => {
         if (bytes.toString() === 'wake') resolve();
+        else if (bytes.toString() === 'ping') socket!.send('pong');
       }));
       await unattributed();
       const delay = count === 1 ? 15_000 : 60_000;
       if (delay) {
-        await vi.advanceTimersByTimeAsync(delay - 1);
+        // The peer is a real socket even though repair deadlines use a fake clock.
+        // Yield real I/O between heartbeat intervals so its pong reaches the bridge.
+        let remaining = delay - 1;
+        while (remaining > 0) {
+          const step = Math.min(remaining, 10_000);
+          await vi.advanceTimersByTimeAsync(step);
+          await new Promise<void>(resolve => realSleep(resolve, 10));
+          remaining -= step;
+        }
         expect(await maintenanceBatch()).toEqual([]);
       }
       await vi.advanceTimersByTimeAsync(delay ? 1 : 0);
@@ -11802,7 +12042,9 @@ describe('unattributed activity recovery', () => {
       expect((await maintenanceBatch()).map(row => row.conversationId).sort()).toEqual(chats.sort());
     } finally {
       socket?.terminate();
+      await stopBridge();
       vi.useRealTimers();
+      base = `http://127.0.0.1:${await startBridge()}`;
     }
   });
 
@@ -12929,6 +13171,33 @@ describe('unattributed activity recovery', () => {
     } finally { vi.useRealTimers(); await saveConfig(previous); }
   });
 
+  it('does not reload a silent prime while its own delegated worker is working, even with Goal wait disabled', async () => {
+    const previous = getConfig();
+    await saveConfig({ ...previous, ui: { ...previous.ui, autoContinue: true },
+      multiAgent: { ...previous.multiAgent, enabled: true, waitForSubAgents: false, recoverAgentTabs: false } });
+    vi.useFakeTimers();
+    try {
+      await pair();
+      const chat = randomUUID(), worker = randomUUID();
+      await events(chat, [
+        { kind: 'user_message', messageId: 'question', text: 'Delegate the check', time: Date.now(), authoredNow: true },
+        { kind: 'model_selection', model: 'GPT-5.6 Sol', reasoningEffort: 'high', time: Date.now() },
+        openTurn('waiting-on-worker')
+      ]);
+      await attributed(chat, false, Date.now());
+      const run = spawn({ workers: [{ task: 'Run a long check' }], caller: { conversationId: chat } });
+      expect(bindConversation('worker-1', worker, run.runId)).toBe(true);
+      await vi.advanceTimersByTimeAsync(CHAT_SILENCE_MS + 30_000);
+      await sweepStaleSwarm(Date.now());
+      expect(await maintenance()).toBeNull();
+      expect(getLog().some(entry => entry.message.includes(`silence recovery for ${chat} — waiting: this prime has its own workers still working`))).toBe(true);
+      finishAgent({ conversationId: worker }, 'Check complete');
+      await vi.advanceTimersByTimeAsync(GOAL_QUIET_MS);
+      await sweepStaleSwarm(Date.now());
+      expect(await maintenance()).toMatchObject({ conversationId: chat, reason: 'silence' });
+    } finally { vi.useRealTimers(); await saveConfig(previous); }
+  });
+
   it("holds silence recovery while ChatGPT's tool approval card waits, and recovers once it is answered", async () => {
     // VM stress test, 2026-10-06: a reload cannot answer the card, and only the user can.
     const previous = getConfig();
@@ -13304,6 +13573,63 @@ describe('unattributed activity recovery', () => {
       // Tool history remains attributed; only an observed browser return clears dismissal.
       await request('GET', `/activity?conversationId=${WORKER}`);
       expect((await getSession(session!.id))?.browserRecoveryDismissedAt).toBeUndefined();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each([false, true])('restores the same unfinished MCP activity after restart when the existing page returns (journal first=%s)', async journalFirst => {
+    await pair();
+    const chat = randomUUID();
+    const turnId = 'restart-page-turn';
+    const opening = [{ kind: 'model_selection', model: 'GPT-5.6 Sol', reasoningEffort: 'high', time: Date.now() }, openTurn(turnId)];
+    await events(chat, opening);
+    await attributed(chat, false, Date.now());
+    const session = (await findSessionByConversation(chat))!;
+    const { sessionActivityExpiresAt, CHAT_ACTIVE_MS } = await import('../src/main/bridge.js');
+    expect(sessionActivityExpiresAt(session)).toBeGreaterThan(Date.now());
+    const deadline = session.lastToolCallAt! + CHAT_ACTIVE_MS;
+    resetRecorderForTests();
+    resetBridgeForTests();
+    expect(sessionActivityExpiresAt((await getSession(session.id))!)).toBeNull();
+    if (journalFirst) {
+      await events(chat, opening);
+      expect(liveConversations().some(row => row.conversationId === chat && row.sessionId === session.id)).toBe(true);
+      expect(sessionActivityExpiresAt((await getSession(session.id))!)).toBeNull();
+    }
+    const returned = await request('GET', `/activity?conversationId=${chat}`);
+    expect(returned.status).toBe(200);
+    expect(returned.body).toMatchObject({ sessionId: session.id, activeTurnId: turnId });
+    expect(sessionActivityExpiresAt((await getSession(session.id))!)).toBe(deadline);
+    await request('GET', `/activity?conversationId=${chat}`);
+    expect(sessionActivityExpiresAt((await getSession(session.id))!)).toBe(deadline);
+    await recordFinalForTest(chat, turnId);
+    await events(chat, [endTurn(turnId, 'completed')]);
+    await request('GET', `/activity?conversationId=${chat}`);
+    expect(sessionActivityExpiresAt((await getSession(session.id))!)).toBeNull();
+  });
+
+  it.each(['completed', 'expired'] as const)('does not restore %s MCP activity from a replay and page return', async scenario => {
+    const { sessionActivityExpiresAt } = await import('../src/main/bridge.js');
+    vi.useFakeTimers();
+    try {
+      await pair();
+      const chat = randomUUID(), turnId = 'restart-old-turn';
+      const opening = [openTurn(turnId)];
+      await events(chat, opening);
+      await attributed(chat, false, Date.now());
+      const session = (await findSessionByConversation(chat))!;
+      if (scenario === 'completed') {
+        await recordFinalForTest(chat, turnId);
+        await events(chat, [endTurn(turnId, 'completed')]);
+      }
+      resetRecorderForTests();
+      resetBridgeForTests();
+      if (scenario === 'expired') vi.setSystemTime(Date.now() + 61 * 60_000);
+      await events(chat, opening);
+      expect(liveConversations().some(row => row.conversationId === chat && row.sessionId === session.id)).toBe(true);
+      await request('GET', `/activity?conversationId=${chat}`);
+      expect(sessionActivityExpiresAt((await getSession(session.id))!)).toBeNull();
+      await request('GET', `/activity?conversationId=${chat}`);
+      expect(sessionActivityExpiresAt((await getSession(session.id))!)).toBeNull();
     } finally { vi.useRealTimers(); }
   });
 
@@ -18021,6 +18347,45 @@ describe('the goal loop over the bridge', () => {
     }
   });
 
+  it('keeps a recovered native final owed when its continuation delivery is unconfirmed', async () => {
+    await pair();
+    const chat = 'cafe0051-0000-4000-8000-000000000151';
+    const turnId = 'g-recovered-native-final';
+    const replyId = 'a1111111-2222-4333-8444-555555555555';
+    const time = Date.now();
+    expect((await request('POST', '/events', { body: { conversationId: chat, events: [
+      { kind: 'user_message', time, text: 'Keep working until the goal is met', messageId: 'm-recovered-native' },
+      { kind: 'turn_start', time: time + 1, turnId },
+      { kind: 'assistant_message', time: time + 2, turnId, messageId: replyId, providerMessageId: replyId, text: 'Working', state: 'streaming', activeNow: true }
+    ] } })).status).toBe(200);
+    expect((await request('POST', '/events', { body: { conversationId: chat, events: [
+      { kind: 'assistant_message', time: time + 3, messageId: replyId, providerMessageId: replyId, text: 'The goal is not complete.', final: true, state: 'final' }
+    ] } })).status).toBe(200);
+    const pending = (await request('GET', `/activity?conversationId=${chat}`)).body.goal.pending;
+    expect(pending).toMatchObject({ replyId, turnId });
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async () => Response.json({ choices: [{ message: { content: JSON.stringify({ action: 'continue', reply: 'Continue the unfinished task' }) } }] })) as never;
+    try {
+      const browser = 'a'.repeat(32), otherBrowser = 'b'.repeat(32);
+      expect((await request('POST', '/goal/draft', { browser, body: { conversationId: chat, turnId, terminalRequired: true, clientId: 'page' } })).status).toBe(200);
+      await vi.waitFor(async () => expect((await request('GET', `/activity?conversationId=${chat}&goalClient=page`, { browser })).body.goal.draft).toMatchObject({ stage: 'ready' }));
+      const ready = (await request('GET', `/activity?conversationId=${chat}&goalClient=page`, { browser })).body.goal.draft;
+      const send = { conversationId: chat, token: ready.token, clientId: 'page' };
+      expect((await request('GET', `/activity?conversationId=${chat}&goalClient=page`, { browser: otherBrowser })).body.goal.draft).toBeNull();
+      expect((await request('POST', '/goal/authorize', { browser: otherBrowser, body: send })).body.authorized).toBe(false);
+      expect((await request('POST', '/goal/authorize', { browser, body: send })).body.authorized).toBe(true);
+      expect((await request('POST', '/goal/authorize', { browser, body: send })).body.authorized).toBe(false);
+      expect((await request('GET', `/activity?conversationId=${chat}&goalClient=page`, { browser: otherBrowser })).body.goal.draft).toMatchObject({ token: '', reply: '' });
+      expect((await request('GET', `/activity?conversationId=${chat}&goalClient=page`, { browser })).body.goal.draft).toMatchObject({ token: ready.token, reply: '' });
+      expect((await request('POST', '/goal/ack', { browser: otherBrowser, body: send })).body.acknowledged).toBe(false);
+      expect((await request('POST', '/goal/ack', { browser, body: { ...send, failure: 'goal_continuation_send_unconfirmed' } })).body.acknowledged).toBe(true);
+      const after = (await request('GET', `/activity?conversationId=${chat}&goalClient=page`, { browser })).body.goal;
+      expect(after.pending).toMatchObject({ replyId, turnId });
+      expect(after.draft).toMatchObject({ stage: 'failed', error: 'goal_continuation_send_unconfirmed', retryable: false });
+      expect((await request('POST', '/goal/draft', { body: { conversationId: chat, turnId, terminalRequired: true, clientId: 'page' } })).body).toMatchObject({ error: 'goal_continuation_send_unconfirmed', retryable: false });
+    } finally { globalThis.fetch = realFetch; }
+  });
+
   it('turns a post-reload stable final answer into one durable Goal model call', async () => {
     await pair();
     const chat = 'cafe0051-0000-4000-8000-000000000051';
@@ -18629,6 +18994,73 @@ describe('the goal loop over the bridge', () => {
    * hand. The mode the goal was written in is now pinned as that chat's own switch, in the
    * same request, so nothing between the save and the first draft can answer it differently.
    */
+  it.each([GOAL_OBJECTIVES_STATE, GOAL_REPLIES_STATE, GOAL_SWITCHES_STATE, 'stage', 'observation', 'persistent objective', 'stale switch', 'controls snapshot'])('reconciles named Goal save: %s', async state => {
+    await pair();
+    const chat = 'cafe0022-0000-4000-8000-000000000322';
+    const goal = await import('../src/main/goal.js');
+    await goal.setGoalSwitchNow(chat, 'goal', true);
+    await request('POST', '/events', { body: { conversationId: chat, events: [
+      { kind: 'user_message', time: Date.now(), text: 'finish the port', messageId: 'named-save-user' },
+      { kind: 'turn_start', time: Date.now(), turnId: 'named-save-turn' },
+      { kind: 'turn_end', time: Date.now(), turnId: 'named-save-turn', outcome: 'completed' },
+      { kind: 'assistant_message', time: Date.now(), messageId: 'named-save-final', turnId: 'named-save-turn', text: 'First pass complete.', state: 'final', final: true, goalEligible: true, activeNow: true }
+    ] } });
+    expect(goal.goalPendingReplyFor(chat)).not.toBeNull();
+    await goal.setGoalObjectiveNow(chat, 'Old objective');
+    if (state === 'stale switch' || state === 'controls snapshot') {
+      const session = (await findSessionByConversation(chat))!;
+      const token = await goal.beginNamedGoalSave(chat, 'loop');
+      const sw = goal.setGoalSwitchNow, read = sessionStoreModule.getSession;
+      const heard = vi.fn(), unlisten = (await import('../src/main/bridge.js')).onSessionAutomationChange(heard);
+      const mocked = state === 'stale switch' ? vi.spyOn(goal, 'setGoalSwitchNow').mockImplementationOnce(async (...args) => {
+        const receipt = await sw(...args); expect((await request('POST', '/goal/objective', { body: { conversationId: chat, text: 'New objective', mode: 'loop' } })).status).toBe(200); return receipt;
+      }) : vi.spyOn(sessionStoreModule, 'getSession').mockImplementationOnce(read).mockImplementationOnce(read).mockImplementationOnce(async id => { await goal.commitNamedGoalSave(chat, token, true); return read(id); });
+      try {
+        expect((await (state === 'stale switch' ? setSessionAutomation(session.id, 'goal') : sessionControlsFor(session.id))).automation).toBe('loop');
+        expect(goal.goalPendingReplyFor(chat)).not.toBeNull();
+        expect(heard).not.toHaveBeenCalled();
+      } finally { mocked.mockRestore(); unlisten(); }
+      return;
+    }
+    const fs = (await import('node:fs')).promises, rename = fs.rename.bind(fs);
+    let switchWrites = 0, failed = false;
+    const fault = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      const target = String(to);
+      if (target.endsWith(GOAL_SWITCHES_STATE + '.json')) switchWrites++;
+      if (state === 'persistent objective' && target.endsWith(GOAL_OBJECTIVES_STATE + '.json')) { failed = true; throw new Error('disk failure'); }
+      if (!failed && target.endsWith((state === 'stage' ? GOAL_SWITCHES_STATE : state) + '.json') && (state !== GOAL_SWITCHES_STATE || switchWrites === 2)) {
+        failed = true;
+        expect(goal.goalArmedFor(chat)).toBe(false);
+        throw new Error('injected named-save write failure');
+      }
+      return rename(from, to);
+    });
+    let busy: Promise<unknown> | undefined;
+    try {
+      if (state === 'observation') {
+        heldRecording.conversationId = randomUUID();
+        busy = request('POST', '/events', { body: { conversationId: heldRecording.conversationId, events: [{ kind: 'progress', time: Date.now(), turnId: 'other-turn', text: 'Working' }] } });
+        await vi.waitFor(() => expect(heldRecording.release).not.toBeNull(), { timeout: 10_000 });
+      }
+      const saved = await request('POST', '/goal/objective', { body: { conversationId: chat, text: 'New objective', mode: 'goal' } });
+      if (state !== 'observation') expect(failed).toBe(true);
+      expect(saved.status).toBe(503);
+      if (state === 'observation') expect(saved.body).toMatchObject({ error: 'goal_ticket_not_durable', retryable: true });
+      expect(goal.goalArmedFor(chat)).toBe(false);
+      expect(goal.automaticFinishEnabled(chat)).toBe(false);
+      expect(await readDurable(GOAL_SWITCHES_STATE)).toMatchObject({
+        switches: expect.arrayContaining([expect.objectContaining({ conversationId: chat, enabled: false, pendingObjective: expect.any(String) })])
+      });
+    } finally {
+      fault.mockRestore(); heldRecording.release?.(); heldRecording.conversationId = null; heldRecording.release = null;
+      await busy;
+    }
+    const retried = await request('POST', '/goal/objective', { body: { conversationId: chat, text: 'New objective', mode: 'goal' } });
+    expect(retried.status).toBe(200);
+    expect(goal.goalArmedFor(chat)).toBe(true);
+    expect(goal.goalObjectiveFor(chat)).toBe('New objective');
+  });
+
   it('pins the mode a goal was written in as that chat’s own switch', async () => {
     await pair();
     const chat = 'cafe0022-0000-4000-8000-000000000022';
@@ -19968,6 +20400,7 @@ describe('the goal loop over the bridge', () => {
     const routes: Array<[string, Record<string, unknown>]> = [
       ['/goal/draft', { conversationId: 'cafe0003-0000-4000-8000-000000000003', turnId: 'g-1' }],
       ['/goal/ack', { conversationId: 'cafe0003-0000-4000-8000-000000000003', token: 'x' }],
+      ['/goal/authorize', { conversationId: 'cafe0003-0000-4000-8000-000000000003', token: 'x' }],
       ['/goal/objective', { conversationId: 'cafe0003-0000-4000-8000-000000000003', text: 'finish it' }],
       ['/goal/open', { text: 'finish it' }],
       ['/settings', { goal: true }]
@@ -20115,15 +20548,16 @@ describe('independent prime browser transports', () => {
     await flushDurable();
     const commandIds = pendingCommands().map(c => c.id);
     const saved = JSON.parse(JSON.stringify(snapshotSwarm()));
+    // Use the real bridge lifecycle: replacing the singleton spawn callback with a
+    // no-op and disposing it would leave the running bridge unsubscribed.
+    await stopBridge();
     resetBridgeForTests();
     setBrowserOpener(async url => { opened.push(url); });
-    // Restore starts before bridge registration in production, so no replay callback can
-    // create a replacement command before the separately durable transport is restored.
-    const { onSpawnRequest } = await import('../src/main/agents.js');
-    const stopReplay = onSpawnRequest(() => undefined);
+    // Startup restores broker state before registering the transport callbacks.
     restoreSwarm(saved);
-    stopReplay();
-    await restoreCommands();
+    const restarted = await startBridge();
+    expect(restarted).not.toBeNull();
+    base = `http://127.0.0.1:${restarted}`;
     expect(pendingCommands().map(c => c.id).sort()).toEqual(commandIds.sort());
     expect(pendingCommands().map(c => c.what).sort()).toEqual([`worker:${a.runId}:worker-1`, `worker:${b.runId}:worker-1`].sort());
   });
@@ -20569,6 +21003,90 @@ describe('which extension build is running', () => {
           .some(row => row.id === id);
       expect(await offered(firefox, 'deadbeefcafe')).toBe(false);
       expect(await offered(chrome, SHIPPED)).toBe(true);
+    } finally {
+      input.resetInputForTests();
+      await writeDurableNow('session-input', []);
+    }
+  });
+
+  it('transfers an unclaimed opening when its previously eligible companion becomes stale', async () => {
+    setShippedExtensionBuildForTest(SHIPPED);
+    await pair();
+    const input = await import('../src/main/session/input.js');
+    input.resetInputForTests();
+    await writeDurableNow('session-input', []);
+    const oldBrowser = 'e'.repeat(32), currentBrowser = 'd'.repeat(32);
+    const id = randomUUID();
+    const offered = async (browser: string, extensionBuild: string) =>
+      ((await request('POST', '/status', { body: { openConversations: [] }, browser, extensionBuild })).body.inputs as Array<{ id: string }>).some(row => row.id === id);
+    try {
+      await input.enqueueInput({ id, sessionId: null, text: 'Open one chat', mode: 'auto', dueAt: Date.now(), model: null, reasoningEffort: null });
+      expect(await offered(oldBrowser, 'deadbeefcafe')).toBe(true);
+      expect(await offered(currentBrowser, SHIPPED)).toBe(true);
+      expect(await offered(oldBrowser, 'deadbeefcafe')).toBe(false);
+      expect(await offered(currentBrowser, SHIPPED)).toBe(true);
+      expect((await request('POST', '/input/claim', { body: { id, owner: 'old-page', conversationId: null }, browser: oldBrowser, extensionBuild: 'deadbeefcafe' })).body.input).toBeNull();
+      expect((await request('POST', '/input/claim', { body: { id, owner: 'new-page', conversationId: null }, browser: currentBrowser, extensionBuild: SHIPPED })).body.input).toMatchObject({ id });
+    } finally {
+      input.resetInputForTests();
+      await writeDurableNow('session-input', []);
+    }
+  });
+
+  it('offers an existing chat input when only a stale companion holds its tab', async () => {
+    setShippedExtensionBuildForTest(SHIPPED);
+    await pair();
+    const input = await import('../src/main/session/input.js');
+    input.resetInputForTests();
+    await writeDurableNow('session-input', []);
+    const oldBrowser = 'e'.repeat(32), currentBrowser = 'd'.repeat(32);
+    const chat = randomUUID(), id = randomUUID();
+    const offered = async (browser: string, extensionBuild: string, openConversations: string[]) =>
+      ((await request('POST', '/status', { body: { openConversations }, browser, extensionBuild })).body.inputs as Array<{ id: string }>).some(row => row.id === id);
+    try {
+      await request('POST', '/events', { body: { conversationId: chat, events: [
+        { kind: 'user_message', time: Date.now(), text: 'work', messageId: 'stale-holder-user' },
+        { kind: 'turn_start', time: Date.now(), turnId: 'stale-holder-turn' },
+        { kind: 'turn_end', time: Date.now(), turnId: 'stale-holder-turn', outcome: 'completed' }
+      ] } });
+      const session = (await findSessionByConversation(chat, { requireUnique: true }))!;
+      await input.enqueueInput({ id, sessionId: session.id, text: 'Continue here', mode: 'auto', dueAt: Date.now(), model: null, reasoningEffort: null });
+      expect(await offered(oldBrowser, 'deadbeefcafe', [chat])).toBe(true);
+      expect(await offered(currentBrowser, SHIPPED, [])).toBe(true);
+      expect(await offered(oldBrowser, 'deadbeefcafe', [chat])).toBe(false);
+      expect(await offered(currentBrowser, SHIPPED, [])).toBe(true);
+    } finally {
+      input.resetInputForTests();
+      await writeDurableNow('session-input', []);
+    }
+  });
+
+  it('does not start a scheduled pickup clock on a refused companion status poll', async () => {
+    setShippedExtensionBuildForTest(SHIPPED);
+    await pair();
+    const input = await import('../src/main/session/input.js');
+    input.resetInputForTests();
+    await writeDurableNow('session-input', []);
+    const chat = randomUUID(), id = randomUUID();
+    try {
+      await request('GET', '/status', { extensionBuild: SHIPPED, browser: 'd'.repeat(32) });
+      await request('POST', '/events', { body: { conversationId: chat, events: [
+        { kind: 'user_message', time: Date.now(), text: 'work', messageId: 'scheduled-clock-user' },
+        { kind: 'turn_start', time: Date.now(), turnId: 'scheduled-clock-turn' },
+        { kind: 'turn_end', time: Date.now(), turnId: 'scheduled-clock-turn', outcome: 'completed' }
+      ] } });
+      const session = (await findSessionByConversation(chat, { requireUnique: true }))!;
+      const now = Date.now();
+      await input.enqueueInput({ id, sessionId: session.id, text: 'Scheduled follow-up', mode: 'auto', dueAt: now,
+        model: null, reasoningEffort: null, scheduled: { scheduleId: randomUUID(), dueAt: now, late: false } });
+      const row = async () => (await input.listInputs()).find(entry => entry.id === id);
+      expect((await row())?.scheduledPickupSince).toBeUndefined();
+      const refused = await request('POST', '/status', { body: { openConversations: [] }, browser: 'e'.repeat(32), extensionBuild: 'deadbeefcafe' });
+      expect(refused.body.inputs.some((entry: { id: string }) => entry.id === id)).toBe(false);
+      expect((await row())?.scheduledPickupSince).toBeUndefined();
+      const accepted = await request('POST', '/status', { body: { openConversations: [chat] }, browser: 'd'.repeat(32), extensionBuild: SHIPPED });
+      expect(accepted.body.inputs.some((entry: { id: string }) => entry.id === id)).toBe(true);
+      expect((await row())?.scheduledPickupSince).toEqual(expect.any(Number));
     } finally {
       input.resetInputForTests();
       await writeDurableNow('session-input', []);
@@ -21137,6 +21655,32 @@ describe('why a command ran out of time', () => {
 });
 
 describe('push-driven activity wakes over /wake', () => {
+  it('pushes an admitted worker revival without waiting for the browser to poll', async () => {
+    await pair();
+    spawn({ workers: [{ task: 'First assignment' }], caller: { conversationId: PRIME_CHAT } });
+    const bootstrap = await redeem();
+    const conversationId = 'cafeaaaa-2222-4333-8444-555555555555';
+    await request('POST', '/commands/ack', { body: { id: bootstrap.id, status: 'sent', conversationId, agent: 'worker-1' } });
+    finishAgent({ conversationId }, 'First assignment done');
+    // A live page needs no missing-tab repair; only the new wake should notify it.
+    await request('GET', `/activity?conversationId=${conversationId}&since=0`);
+    const socket = new WebSocket(base.replace('http:', 'ws:') + '/wake', { origin: EXTENSION_ORIGIN });
+    await once(socket, 'open');
+    const authenticated = once(socket, 'message'); socket.send(token!); await authenticated;
+    const frames: string[] = [];
+    socket.on('message', bytes => frames.push(String(bytes)));
+    try {
+      wake([{ to: 'worker-1', text: 'Second assignment' }]);
+      await vi.waitFor(() => expect(frames).toContain('wake'), { timeout: 5000 });
+      const revival = await waitForRevival();
+      expect(revival.conversationId).toBe(conversationId);
+      expect(opened).toHaveLength(1);
+      const claim = await request('POST', '/commands/redeem', { body: { id: revival.id, client: 'worker-page', conversationId } });
+      expect(claim.status).toBe(200);
+      expect(claim.body.command).toMatchObject({ type: 'revive' });
+    } finally { socket.terminate(); }
+  });
+
   it('coalesces discrete and streaming activity wakes, pushes on app changes, and suppresses /events self-echo', async () => {
     await pair();
     const CHAT = 'cafe1111-2222-4333-8444-555555555555';

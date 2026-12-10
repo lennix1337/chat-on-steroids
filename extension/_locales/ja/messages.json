@@ -80,6 +80,12 @@
   "content_bootstrap_worker": {
     "message": "これは $1 です。アプリがワーカーに与えた指示で、あなたが入力したものではありません"
   },
+  "content_bootstrap_worker_http_error": {
+    "message": "ChatGPT がワーカーのリクエストを拒否しました（HTTP $1）"
+  },
+  "content_bootstrap_worker_network_error": {
+    "message": "ChatGPT がワーカーを開始するためのサーバーに接続できませんでした"
+  },
   "content_bootstrap_wrong_conversation": {
     "message": "開いたページには別の会話が表示されていました"
   },
@@ -1111,6 +1117,12 @@
   },
   "content_goal_error_goal_browser_send_unconfirmed": {
     "message": "ChatGPT がヘルパーのプロンプトを受信したかどうかをアプリで確認できませんでした。二重送信を避けるため、再試行する前にヘルパーチャットを確認してください。"
+  },
+  "content_goal_error_goal_continuation_send_failed": {
+    "message": "続きのメッセージは送信されませんでした。このチャットの入力欄を確認し、Goal または Loop を一度オフにしてからオンにして再試行してください。"
+  },
+  "content_goal_error_goal_continuation_send_unconfirmed": {
+    "message": "ChatGPT が続きのメッセージを受信したことを確認できませんでした。二重送信を避けるため、Goal または Loop をオフにして再度オンにする前に、このチャットを確認してください。"
   },
   "content_goal_error_goal_owned_elsewhere": {
     "message": "別のブラウザータブがこの継続処理を担当しています。そのタブで進捗を確認してください。"

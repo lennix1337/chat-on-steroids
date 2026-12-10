@@ -80,6 +80,12 @@
   "content_bootstrap_worker": {
     "message": "Bu $1 — uygulamanın yardımcı ajana verdiği talimat; sizin yazdığınız bir şey değil"
   },
+  "content_bootstrap_worker_http_error": {
+    "message": "ChatGPT çalışan ajan isteğini reddetti (HTTP $1)"
+  },
+  "content_bootstrap_worker_network_error": {
+    "message": "ChatGPT çalışan ajanı başlatmak için sunucuya ulaşamadı"
+  },
   "content_bootstrap_wrong_conversation": {
     "message": "bunun için açılan sayfa farklı bir sohbet gösteriyordu"
   },
@@ -1144,6 +1150,12 @@
   },
   "content_goal_error_goal_browser_send_unconfirmed": {
     "message": "Uygulama, ChatGPT'nin yardımcı istemini alıp almadığını doğrulayamadı. İki kez göndermemek için yeniden denemeden önce yardımcı sohbetini kontrol edin."
+  },
+  "content_goal_error_goal_continuation_send_failed": {
+    "message": "Devam mesajı gönderilmedi. Bu sohbetteki yazma alanını kontrol edin, ardından yeniden denemek için Goal veya Loop'u kapatıp açın."
+  },
+  "content_goal_error_goal_continuation_send_unconfirmed": {
+    "message": "Uygulama, ChatGPT'nin devam mesajını aldığını doğrulayamadı. Çift gönderimi önlemek için Goal veya Loop'u kapatıp açmadan önce bu sohbeti kontrol edin."
   },
   "content_goal_error_goal_owned_elsewhere": {
     "message": "Bu devam işlemini başka bir tarayıcı sekmesi yürütüyor. İlerleme için o sekmeyi kontrol edin."

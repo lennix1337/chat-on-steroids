@@ -71,7 +71,10 @@ const PHRASES: ReadonlyArray<readonly [done: string, running: string | null, inf
   ['Messaged {0}', 'Messaging {0}', 'message {0}'],
   ['Messaged the prime agent', 'Messaging the prime agent', 'message the prime agent'],
   ['Reported the finished task', 'Reporting the finished task', 'report the finished task'],
-  ['Checked agent status', 'Checking agent status', 'check agent status']
+  ['Checked agent status', 'Checking agent status', 'check agent status'],
+  ['Waited for worker reports', 'Waiting for worker reports', 'wait for worker reports'],
+  ['Requested dependent workers', 'Requesting dependent workers', 'request dependent workers'],
+  ['Requested worker wait', 'Requesting worker wait', 'request worker wait']
 ];
 
 /** Every title template, as the catalogs key it. */

@@ -96,7 +96,7 @@ describe('the Project identity carried between a chat and its successor', () => 
 describe('the URL the app opens when no page places the chat', () => {
   it('enters a Project successor through its durable source conversation', () => {
     const url = commandUrl('cmd-1', null, null, PROJECT, CHAT_A);
-    expect(url.startsWith(`https://chatgpt.com/c/${CHAT_A}?`)).toBe(true);
+    expect(url.startsWith(`https://chatgpt.com/g/${PROJECT}/c/${CHAT_A}?`)).toBe(true);
     // The marker still rides in both places, for the same reason it always did: ChatGPT
     // rewrites its own query during boot and which of the two survives has changed between
     // builds. Carrying a Project must not quietly cost the fragment.
@@ -121,7 +121,7 @@ describe('the URL the app opens when no page places the chat', () => {
     // ChatGPT drops the reasoning level again when the picker closes if the opening address also
     // named a model (#2085, #2287). The page picks and verifies the model itself, in the picker.
     const url = commandUrl('cmd-4', 'gpt-5.6-sol', 'high', PROJECT, CHAT_A);
-    expect(url.startsWith(`https://chatgpt.com/c/${CHAT_A}?`)).toBe(true);
+    expect(url.startsWith(`https://chatgpt.com/g/${PROJECT}/c/${CHAT_A}?`)).toBe(true);
     expect(url).toContain('reasoning_effort=high');
     expect(url).not.toContain('model=');
   });
@@ -272,7 +272,7 @@ describe('the chat the extension creates beside its source', () => {
       browserDriverModule: { installBrowserDriverLifecycle() {}, sweepStaleDrivenGroups: async () => {} }
     });
     vm.runInContext(`${workerSource}
-globalThis.probe = { placeSuccessorChat, projectFromUrl, successorChatBase };`, context);
+globalThis.probe = { placeSuccessorChat: async (...args) => { await load(); return placeSuccessorChat(...args); }, projectFromUrl, successorChatBase };`, context);
     return { api: (context as unknown as { probe: Probe }).probe, created };
   }
 
@@ -280,10 +280,10 @@ globalThis.probe = { placeSuccessorChat, projectFromUrl, successorChatBase };`, 
   const offer = (extra: Record<string, unknown> = {}) => ({ id: 'cmd-9', model: null, reasoningEffort: null, homeConversationId: CHAT_A, ...extra });
 
   it('creates one Project successor at the durable source entry beside the source tab', async () => {
-    const h = worker({ id: 7, url: chatInProject, windowId: 3, index: 1 });
+    const h = worker({ id: 7, url: `https://chatgpt.com/g/${NAMED_SLUG}/c/${CHAT_A}`, windowId: 3, index: 1 });
     await h.api.placeSuccessorChat(offer({ project: PROJECT }), 7);
     expect(h.created).toHaveLength(1);
-    expect(h.created[0]!.url!.startsWith(`https://chatgpt.com/c/${CHAT_A}?`)).toBe(true);
+    expect(h.created[0]!.url!.startsWith(`https://chatgpt.com/g/${NAMED_SLUG}/c/${CHAT_A}?`)).toBe(true);
     expect(h.created[0]!.url).toContain('clf=cmd-9');
     // Still beside the chat it continues, and still in that chat's own window.
     expect(h.created[0]!.windowId).toBe(3);
@@ -301,7 +301,7 @@ globalThis.probe = { placeSuccessorChat, projectFromUrl, successorChatBase };`, 
     // Chat A has already been navigated away to the root in this tab; the offer is still right.
     const h = worker({ id: 7, url: 'https://chatgpt.com/', windowId: 3, index: 0 });
     await h.api.placeSuccessorChat(offer({ project: PROJECT }), 7);
-    expect(h.created[0]!.url!.startsWith(`https://chatgpt.com/c/${CHAT_A}?`)).toBe(true);
+    expect(h.created[0]!.url!.startsWith(`https://chatgpt.com/g/${PROJECT}/c/${CHAT_A}?`)).toBe(true);
   });
 
   it('keeps background workers at the root; only resumes have Project entry authority', async () => {

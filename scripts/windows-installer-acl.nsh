@@ -15,10 +15,24 @@
   ${EndIf}
 !macroend
 
+!ifndef BUILD_UNINSTALLER
+  Var cosExistingInstall
+  Var cosResumeConnection
+!endif
+
 !macro customInit
+  StrCpy $cosExistingInstall "0"
+  StrCpy $cosResumeConnection "0"
+  ${GetParameters} $R0
+  ClearErrors
+  ${GetOptions} $R0 "--resume-connection" $R1
+  ${IfNot} ${Errors}
+    StrCpy $cosResumeConnection "1"
+  ${EndIf}
   # initMultiUser has resolved a previous custom install path by this point.
   # Repair an existing install before an update removes its runnable version.
   ${If} ${FileExists} "$INSTDIR\${APP_EXECUTABLE_FILENAME}"
+    StrCpy $cosExistingInstall "1"
     !insertmacro grantSandboxReadAccess
   ${EndIf}
 !macroend
@@ -44,13 +58,22 @@
 
 # A fresh install keeps its "Run Chat On Steroids" box on the finish page. An update does not wait
 # for Finish: it starts the app again when the app asked for that (--force-run), then ends here.
+!macro cosLaunchArgs
+  ${if} ${isUpdated}
+    StrCpy $1 "--updated"
+  ${elseIf} $cosExistingInstall == "1"
+    StrCpy $1 "--reinstalled"
+  ${else}
+    StrCpy $1 ""
+  ${endif}
+  ${if} $cosResumeConnection == "1"
+    StrCpy $1 "$1 --resume-connection"
+  ${endif}
+!macroend
+
 !macro customFinishPage
   Function cosStartApp
-    ${if} ${isUpdated}
-      StrCpy $1 "--updated"
-    ${else}
-      StrCpy $1 ""
-    ${endif}
+    !insertmacro cosLaunchArgs
     ${StdUtils.ExecShellAsUser} $0 "$launchLink" "open" "$1"
   FunctionEnd
 
@@ -58,7 +81,8 @@
     ${if} ${isUpdated}
       ${if} ${isForceRun}
         HideWindow
-        ${StdUtils.ExecShellAsUser} $0 "$launchLink" "open" "--updated"
+        !insertmacro cosLaunchArgs
+        ${StdUtils.ExecShellAsUser} $0 "$launchLink" "open" "$1"
       ${endif}
       Abort
     ${endif}

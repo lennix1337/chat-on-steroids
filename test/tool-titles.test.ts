@@ -74,11 +74,14 @@ const CALLS: Array<{ tool: string; args: unknown; evidence?: Partial<CallEvidenc
   { tool: 'session', args: { action: 'read' } },
   { tool: 'agents', args: { action: 'spawn', workers: [{}, {}] } },
   { tool: 'agents', args: { action: 'spawn', workers: [{}] } },
+  { tool: 'agents', args: { action: 'spawn', workers: [{}], queue_dependencies: true } },
+  { tool: 'agents', args: { action: 'park' } },
   { tool: 'agents', args: { action: 'message', messages: [{ to: 'a' }, { to: 'b' }] } },
   { tool: 'agents', args: { action: 'message', to: 'worker-2' } },
   { tool: 'agents', args: { action: 'message' } },
   { tool: 'agents', args: { action: 'finish' } },
   { tool: 'agents', args: { action: 'status' }, evidence: { count: 2 } },
+  { tool: 'agents', args: { action: 'status', wait_for_report_ms: 20000 } },
   { tool: 'some_new_tool', args: {} }
 ];
 const OUTCOMES: ToolOutcome[] = ['ok', 'tool_rejected', 'tool_internal_error', 'tool_execution_error'];

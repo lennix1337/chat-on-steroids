@@ -271,6 +271,11 @@ it('rejects another recording collision and never binds a cancelled unauthorized
   const conversation = randomUUID(); const other = await createSession({ conversationId: conversation });
   expect(await bindBrowserInputProject(row.id, 'owner', conversation)).toBe(false);
   expect((await findSessionByConversation(conversation))?.id).toBe(other.id);
+  expect((await listInputs()).find(entry => entry.id === row.id)?.conversationId).toBeNull();
+  const actual = randomUUID();
+  expect(await bindBrowserInputProject(row.id, 'owner', actual)).toBe(true);
+  expect(await acknowledgeBrowserInput(row.id, 'owner', actual, 'actual-message')).toBe(true);
+  expect((await getSession(row.sessionId!))?.conversationId).toBe(actual);
   const cancelled = await enqueueInput(args());
   await claimBrowserInput(cancelled.id, 'other-owner', null, true); await cancelInput(cancelled.id);
   expect(await acknowledgeBrowserInput(cancelled.id, 'other-owner', randomUUID(), 'never-sent')).toBe(false);

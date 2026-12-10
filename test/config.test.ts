@@ -793,11 +793,15 @@ describe('shipped defaults', () => {
   it('starts "Chats working at once" off for an older config, keeps a saved limit, and reads a damaged one as off (#1694)', async () => {
     const saved = JSON.parse(JSON.stringify(defaultConfig())) as Record<string, any>;
     delete saved.multiAgent.chatsAtOnce;
+    delete saved.multiAgent.adaptiveChatsAtOnce;
     await fs.writeFile(path.join(dir, 'config.json'), JSON.stringify(saved), 'utf8');
     expect((await loadConfig()).multiAgent.chatsAtOnce).toBe(0);
+    expect((await loadConfig()).multiAgent.adaptiveChatsAtOnce).toBe(false);
     saved.multiAgent.chatsAtOnce = 3;
+    saved.multiAgent.adaptiveChatsAtOnce = true;
     await fs.writeFile(path.join(dir, 'config.json'), JSON.stringify(saved), 'utf8');
     expect((await loadConfig()).multiAgent.chatsAtOnce).toBe(3);
+    expect((await loadConfig()).multiAgent.adaptiveChatsAtOnce).toBe(true);
     for (const damaged of [99, -1, 2.5, 'three']) {
       saved.multiAgent.chatsAtOnce = damaged;
       await fs.writeFile(path.join(dir, 'config.json'), JSON.stringify(saved), 'utf8');
@@ -1425,5 +1429,17 @@ it('defaults the manual Web title check off for new, old and damaged settings', 
   }
   const { getLog } = await import('../src/main/logger.js');
   expect(getLog().map(entry => entry.message)).toContain('config: repaired invalid Web title check setting (defaulted to off)');
+});
+
+it('defaults native Web renaming off for new, old and damaged settings', async () => {
+  const fresh = defaultConfig();
+  expect(fresh.sessions.renameWebChatTitles).toBe(false);
+  const { renameWebChatTitles: _setting, ...legacy } = fresh.sessions;
+  for (const sessions of [legacy, { ...legacy, renameWebChatTitles: 'true' }]) {
+    await fs.writeFile(path.join(dir, 'config.json'), JSON.stringify({ ...fresh, sessions }), 'utf8');
+    expect((await loadConfig()).sessions.renameWebChatTitles).toBe(false);
+  }
+  await saveConfig({ ...fresh, sessions: { ...fresh.sessions, renameWebChatTitles: true } });
+  expect((await loadConfig()).sessions.renameWebChatTitles).toBe(true);
 });
 

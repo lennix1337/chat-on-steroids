@@ -80,6 +80,12 @@
   "content_bootstrap_worker": {
     "message": "Este é $1 — a instrução que esta app deu ao worker, não algo que escreveu"
   },
+  "content_bootstrap_worker_http_error": {
+    "message": "O ChatGPT recusou o pedido do worker (HTTP $1)"
+  },
+  "content_bootstrap_worker_network_error": {
+    "message": "O ChatGPT não conseguiu contactar o servidor para iniciar o worker"
+  },
   "content_bootstrap_wrong_conversation": {
     "message": "a página aberta para isso mostrava outra conversa"
   },
@@ -1177,6 +1183,12 @@
   },
   "content_goal_error_goal_browser_send_unconfirmed": {
     "message": "A aplicação não conseguiu confirmar se o ChatGPT recebeu o pedido do auxiliar. Verifique o chat do auxiliar antes de repetir, para evitar um envio duplicado."
+  },
+  "content_goal_error_goal_continuation_send_failed": {
+    "message": "A continuação não foi enviada. Verifique o editor deste chat e desative e reative o Goal ou Loop para tentar novamente."
+  },
+  "content_goal_error_goal_continuation_send_unconfirmed": {
+    "message": "A aplicação não conseguiu confirmar que o ChatGPT recebeu a continuação. Verifique este chat antes de desativar e reativar o Goal ou Loop para evitar um envio duplicado."
   },
   "content_goal_error_goal_owned_elsewhere": {
     "message": "Outra aba do navegador está a tratar desta continuação. Consulte essa aba para acompanhar o progresso."

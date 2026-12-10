@@ -1,6 +1,7 @@
 import { getConfig } from './config.js';
 import { readDurable, writeDurableNow } from './durable.js';
 import { logInfo, logWarn } from './logger.js';
+import { OrchestrationMetrics, type AdaptiveCapacityChange, type OrchestrationStage, type OrchestrationLatencies } from './orchestration-metrics.js';
 
 /**
  * "Chats working at once" (#1694, design reviewed by Haz): at most this many chats work at the
@@ -49,12 +50,30 @@ let pauseUntil: number | null = null;
 /** When the person last pressed Resume now: a limit notice seen before it is not new evidence. */
 let resumedAt = 0;
 const listeners = new Set<() => void>();
+let metrics = new OrchestrationMetrics();
 export function onChatsAtOnceChange(listener: () => void): () => void { listeners.add(listener); return () => listeners.delete(listener); }
 function changed(): void { for (const listener of listeners) listener(); }
 
 export function chatsAtOnceLimit(): number {
   const limit = getConfig().multiAgent.chatsAtOnce ?? 0;
   return Number.isInteger(limit) && limit > 0 ? limit : 0;
+}
+
+function adaptiveEnabled(): boolean {
+  return getConfig().multiAgent.adaptiveChatsAtOnce === true && chatsAtOnceLimit() > 0;
+}
+
+function effectiveLimit(): number {
+  return metrics.configure(chatsAtOnceLimit(), adaptiveEnabled());
+}
+
+/** Record elapsed time from the owning operation, with no identifiers or text. The owner
+ * supplies a fresh, successful observation only; receipt retries must not record again. */
+export function noteOrchestrationLatency(stage: OrchestrationStage, durationMs: number, now = Date.now()): void {
+  const before = effectiveLimit();
+  if (!metrics.record(stage, durationMs, now, pauseUntil !== null && pauseUntil > now)) return;
+  logInfo(`chats at once: local claim latency changed automatic concurrency from ${before} to ${effectiveLimit()} (configured ${chatsAtOnceLimit()})`);
+  changed();
 }
 
 function activePause(now: number): number | null {
@@ -68,8 +87,7 @@ function activePause(now: number): number | null {
 }
 
 /** The slots taken: working chats, plus admitted sends whose chat has not shown up as working yet. */
-function occupied(now: number): Set<string> {
-  const working = new Set(workingChats());
+function occupied(now: number, working = new Set(workingChats())): Set<string> {
   const taken = new Set<string>(working);
   for (const [key, entry] of admitted) {
     // A worker's reservation follows its worker: once its chat is known it is that chat's slot, so a
@@ -93,27 +111,35 @@ function occupied(now: number): Set<string> {
  * chat it goes to, null for a chat not opened yet.
  */
 export function automaticSendRefusal(key: string, conversationId: string | null, now = Date.now()): string | null {
-  const limit = chatsAtOnceLimit();
+  const limit = effectiveLimit();
   if (!limit) { waiting.clear(); admitted.clear(); return null; }
   const pause = activePause(now);
   if (pause !== null) {
     note(key, now);
     return `ChatGPT asked to slow down; automatic messages resume at ${new Date(pause).toISOString()}`;
   }
-  const taken = occupied(now);
+  const working = new Set(workingChats());
+  const taken = occupied(now, working);
   // Already admitted and not yet seen working: its slot is its own (the page asks again on every poll).
   if (admitted.has(key)) return null;
   // A chat already working takes no new slot: this is its own next step.
-  if (conversationId !== null && workingChats().has(conversationId)) { waiting.delete(key); return null; }
-  for (const [other, entry] of waiting) if (now - entry.asked > WAITER_GONE_MS) waiting.delete(other);
+  if (conversationId !== null && working.has(conversationId)) {
+    noteObservedWait(observedWait(key, now), now);
+    waiting.delete(key);
+    return null;
+  }
+  pruneWaiting(now);
+  const waited = observedWait(key, now);
   note(key, now);
   const free = limit - taken.size;
-  if (free <= 0) return `${taken.size} chats are working (limit ${limit})`;
+  const localLimit = limit < chatsAtOnceLimit() ? `; adaptive local capacity, configured ${chatsAtOnceLimit()}` : '';
+  if (free <= 0) return `${taken.size} chats are working (limit ${limit}${localLimit})`;
   const line = [...waiting].sort((a, b) => a[1].since - b[1].since).map(([waiter]) => waiter);
   const place = line.indexOf(key);
-  if (place >= free) return `waiting for a free slot (${place + 1} in line, limit ${limit})`;
+  if (place >= free) return `waiting for a free slot (${place + 1} in line, limit ${limit}${localLimit})`;
   waiting.delete(key);
   admitted.set(key, { conversationId, at: now, seen: false });
+  noteObservedWait(waited, now);
   return null;
 }
 
@@ -129,8 +155,28 @@ export function automaticPauseRefusal(now = Date.now()): string | null {
 
 function note(key: string, now: number): void {
   const entry = waiting.get(key);
-  if (entry) entry.asked = now;
-  else waiting.set(key, { since: now, asked: now });
+  if (entry) {
+    if (now < entry.asked || now - entry.asked > WAITER_GONE_MS) entry.since = now;
+    entry.asked = now;
+  } else waiting.set(key, { since: now, asked: now });
+}
+
+function pruneWaiting(now: number): void {
+  for (const [key, entry] of waiting) if (now < entry.asked || now - entry.asked > WAITER_GONE_MS) waiting.delete(key);
+}
+
+/** Only a known input id has a unique queue identity across polls. A Goal key names a chat,
+ * not a particular next step. This is observed refusal-to-grant time at the admission gate,
+ * not time from creation, guaranteed continuous eligibility, or time until native Send. */
+function observedWait(key: string, now: number): number | null {
+  if (!key.startsWith('input:')) return null;
+  const entry = waiting.get(key);
+  return entry && now >= entry.asked && now - entry.asked <= WAITER_GONE_MS
+    ? now - entry.since : null;
+}
+
+function noteObservedWait(durationMs: number | null, now: number): void {
+  if (durationMs !== null) noteOrchestrationLatency('queueWait', durationMs, now);
 }
 
 /**
@@ -141,7 +187,7 @@ function note(key: string, now: number): void {
  * Refused rather than queued, like the other worker limits: no second scheduler (Haz on #1694).
  */
 export function workerSlotsRefusal(callerConversationId: string | null, workers: readonly string[], now = Date.now()): string | null {
-  const limit = chatsAtOnceLimit();
+  const limit = effectiveLimit();
   const count = workers.length;
   if (!limit || count <= 0) return null;
   const pause = activePause(now);
@@ -174,6 +220,7 @@ export function noteChatLimit(conversationId: string, retryAt: number | null, ob
   const until = Math.max(...[...limitSeen.values()].map(seen => seen.retryAt ?? seen.at + DEFAULT_PAUSE_MS));
   if (pauseUntil !== null && pauseUntil >= until) return;
   pauseUntil = until;
+  metrics.clearEvidence();
   logWarn(`chats at once: ChatGPT showed its limit in ${limitSeen.size} chats within 10 minutes; automatic messages in every chat wait until ${new Date(until).toISOString()}`);
   void writeDurableNow(STATE, { version: 1, pauseUntil }).catch(error =>
     logWarn(`chats at once: the pause could not be saved: ${error instanceof Error ? error.message : String(error)}`));
@@ -201,9 +248,16 @@ export async function resumeAutomaticSends(now = Date.now()): Promise<boolean> {
   return true;
 }
 
-export function chatsAtOnceStatus(now = Date.now()): { limit: number; working: number; pauseUntil: number | null; waiting: number } {
+export function chatsAtOnceStatus(now = Date.now()): { limit: number; effectiveLimit: number; adaptive: boolean; lastCapacityChange: AdaptiveCapacityChange | null; latencies: OrchestrationLatencies; working: number; reserved: number; free: number | null; pauseUntil: number | null; waiting: number } {
   const limit = chatsAtOnceLimit();
-  return { limit, working: limit ? workingChats().size : 0, pauseUntil: activePause(now), waiting: limit ? waiting.size : 0 };
+  const effective = effectiveLimit();
+  const pause = activePause(now);
+  pruneWaiting(now);
+  const working = limit ? new Set(workingChats()) : new Set<string>();
+  const taken = limit ? occupied(now, working).size : 0;
+  return { limit, effectiveLimit: effective, adaptive: adaptiveEnabled(), lastCapacityChange: metrics.capacityChange(), latencies: metrics.snapshot(now),
+    working: working.size, reserved: taken - working.size, free: limit ? Math.max(0, effective - taken) : null,
+    pauseUntil: pause, waiting: limit ? waiting.size : 0 };
 }
 
 export async function restoreChatsAtOnce(now = Date.now()): Promise<void> {
@@ -215,4 +269,5 @@ export async function restoreChatsAtOnce(now = Date.now()): Promise<void> {
 
 export function resetChatsAtOnceForTests(): void {
   waiting.clear(); admitted.clear(); limitSeen.clear(); pauseUntil = null; resumedAt = 0; workingChats = () => new Set();
+  metrics = new OrchestrationMetrics();
 }

@@ -4,6 +4,8 @@ Every way Chat On Steroids tries to get a stuck chat working again, in one place
 
 All browser-side repairs go through one function, `queueBrowserRecovery` in `src/main/bridge.ts`. It refuses every reason for a chat the user blocked, a chat with a pending Stop, a chat known to have no page, and a worker whose recovery is not allowed. It also keeps at most one repair per chat in flight (`repairsInFlight`). The browser extension carries out the repair (a reload, a reopen, or leaving the page as it is) and confirms what it did.
 
+2.1.59 recovery safety: silence, pickup and assistant-error repairs of a live document require affirmative page checks before and after claiming the action. A healthy native generation, outstanding native tool or approval, or unreadable page model vetoes the repair. Automatic Continue also checks native state before claim and at Send; a recent exact-page hold does not spend pickup attempts. Exactly attributed calls belonging to other chats no longer count as unknown work. A quiet prime with its own slot-holding workers defers silence recovery (explicit thinking failure retains its separate recovery path); workers do not inherit the prime's wait. The main chat shows its live family and the status of each worker independently of Goal/Loop or the agent panel.
+
 ## Repairs
 
 | Reason | Starts when | Clock | Budget | Owner | Supersedes / is superseded by |

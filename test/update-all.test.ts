@@ -30,6 +30,11 @@ beforeEach(() => {
   confirmRestart.mockResolvedValue(true);
 });
 afterEach(() => { vi.restoreAllMocks(); });
+it('opens upstream review without connector refresh or installer authority', async () => {
+  status = { ...status, latest: newerVersion, reviewOnly: true };
+  expect(await updateAll(quit, manual, confirmRestart)).toBe('review-upstream');
+  for (const action of [quit, manual, confirmRestart, owners.mark, owners.request, owners.bridge, owners.connect]) expect(action).not.toHaveBeenCalled();
+});
 it('joins double clicks and persists connector intent before the normal installer shutdown', async () => {
   status.latest = newerVersion; status.stage = 'ready';
   let release!: () => void;

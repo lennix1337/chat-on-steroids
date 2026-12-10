@@ -5,7 +5,7 @@ import { REASONING_EFFORTS, workSequence } from '../../shared/session.js';
  */
 import { z } from 'zod';
 import { noteAutomaticReply } from './automatic-replies.js';
-import { authoredTextOf, browserInputModel, manualInput, queuedFollowup, MAX_INPUT_IMAGES, type InputImage } from '../../shared/input.js';
+import { authoredTextOf, browserInputModel, manualInput, queuedFollowup, MAX_INPUT_IMAGES, type InputAttachment, type InputImage } from '../../shared/input.js';
 import type { SessionSummary } from '../../shared/session.js';
 import { getConfig } from '../config.js';
 import { randomUUID } from 'node:crypto';
@@ -29,7 +29,7 @@ import { automaticPauseRefusal, automaticSendRefusal } from '../chats-at-once.js
 import { automaticFinishEnabled, goalDrivingMode, consumeGoalReplyForInputNow } from '../goal.js';
 import { finishInstruction } from '../../shared/finish.js';
 import { CONVERSATION_DELETED } from '../../shared/chat-error.js';
-import { attachmentSchema, validateInputAttachments, normalizeInputAttachments } from './input-attachments.js';
+import { attachmentSchema, validateInputAttachments, normalizeInputAttachments, MAX_ATTACHMENT_BYTES } from './input-attachments.js';
 import { MAX_CHATGPT_MESSAGE_CHARS } from '../../shared/user-prompt.js';
 import type { PromptLimits } from './prompt.js';
 import { BROWSER_PICKUP_ATTEMPT_LIMIT, BROWSER_PICKUP_MAX_ATTEMPTS, recoveryMessage, recoveryBusyMs, rotationMessage } from '../../shared/recovery.js';
@@ -39,6 +39,8 @@ import { autoSelectManagedSkills } from '../skill-routing.js';
 import { SEND_CHECK_RETRY_MS, type SendCheckKind } from '../send-check.js';
 import { asksForImage } from './image-request.js';
 import { readyForWake } from '../worker-archive.js';
+import { primeWaitDependencyState, type WorkerDependency } from '../agents.js';
+import { requestBelongsToActiveTurn, requestTurnOwnershipCutoff } from './store.js';
 
 /** ChatGPT's own conversation and message ids; synthetic interim ids never name a branch point. */
 const NATIVE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -126,13 +128,21 @@ const entrySchema = inputArgs.extend({
   directTurn: z.object({ id: z.string().min(1).max(256), startedAt: z.number() }).optional(),
   finishOwner: z.object({ turnId: z.string().min(1).max(256), periodic: z.boolean(), mode: z.enum(['goal', 'loop']).optional(), userRequested: z.boolean().optional() }).optional(),
   requestedMode: z.enum(['auto', 'after-turn', 'finish']).optional(),
+  /** Original explicit injection choice when admission routes text through the composer. */
+  requestedDelivery: z.literal('tool').optional(),
+  /** Original automatic image route, retained if native upload was selected before any handout. */
+  requestedAttachmentDelivery: z.literal('tool').optional(),
   transportIntent: z.enum(['tool', 'browser']).optional(),
   text: z.string().min(1).max(240000),
   deliveryText: z.string().min(1).max(240000).optional(),
   /** One checkpoint shares this browser send and its receipt with the user's correction. */
   companionInputId: z.string().uuid().optional(),
   /** `rotation`: the app's automatic continue that starts a fresh turn in a long one (#1402). */
-  purpose: z.enum(['user', 'decision', 'rotation']).optional(),
+  purpose: z.enum(['user', 'decision', 'rotation', 'prime-wait']).optional(),
+  /** An explicit prime continuation, anchored to one turn and worker-family incarnation. */
+  primeWait: z.object({ runId: z.string().uuid(), turnId: z.string().min(1).max(256),
+    dependencies: z.array(z.object({ worker_id: z.string().min(1).max(40), assignment_id: z.string().uuid() }).strict()).min(1).max(8),
+    questionSeq: z.number().int().positive() }).strict().optional(),
   lifetime: z.literal('temporary-planner').optional(),
   decisionSourceSessionId: z.string().min(8).max(64).optional(),
   response: z.string().max(16000).optional(),
@@ -144,6 +154,10 @@ const entrySchema = inputArgs.extend({
   requiresAuthorization: z.boolean().optional(),
   /** A browser pickup timeout is safely replayable only before Send authorization. */
   pickupFailedAt: z.number().optional(),
+  /** A deferred immediate row starts its pickup budget when its transport becomes eligible. */
+  browserEligibleAt: z.number().optional(),
+  /** Explicit desktop startup has a bounded pre-offer grace, independent of browser pickup. */
+  browserStartupUntil: z.number().optional(),
   /** One automatic retry is permitted for an exact, never-authorized browser pickup. */
   pickupRetryCount: z.number().int().nonnegative().optional(),
   /** Times a Send the page proved untaken (its exact text still in the composer) was requeued. */
@@ -156,6 +170,7 @@ const entrySchema = inputArgs.extend({
   pickupRecovery: z.object({ attempts: z.number().int().min(0).max(BROWSER_PICKUP_ATTEMPT_LIMIT),
     nextAt: z.number().int().positive().optional(), stoppedAt: z.number().int().positive().optional() }).optional(),
   cancelledByUser: z.literal(true).optional(),
+  retryRestored: z.literal(true).optional(),
   error: z.string().max(200).optional(),
   owner: z.string().nullable(),
   createdAt: z.number(),
@@ -202,6 +217,7 @@ export type InputEntry = z.infer<typeof entrySchema>;
 export function automaticSendKind(row: Pick<InputEntry, 'recovery' | 'purpose' | 'afterStop' | 'scheduled' | 'continuedFrom'>): SendCheckKind | null {
   // An automatic Continue sent as an ordinary message is still the app's own send (CodeRabbit on #1960).
   if (row.recovery || row.continuedFrom === 'recovery') return 'continue';
+  if (row.purpose === 'prime-wait') return 'continue';
   if (row.purpose === 'rotation' || row.afterStop) return 'fresh-turn';
   if (row.scheduled) return 'scheduled';
   return null;
@@ -315,9 +331,9 @@ export async function sessionInputPolicy(sessionId: string, observedActivity?: I
     activity.model !== 'pro' && activity.model !== 'unknown' &&
     !isProModel(selection.model, selection.reasoningEffort)
     ? { id: end.turnId, startedAt: end.time } : null;
-  const canInject = !stopped && activity.exact && !directTurn;
   // The bridge's retained exact MCP grant can outlive a native UI end. Project
   // that same turn for image custody, never invent an active recorder turn.
+  const canInject = !stopped && activity.exact && !directTurn;
   const injectionTurnId = canInject ? session.activeTurnId ?? (activity.turnId === end?.turnId ? activity.turnId ?? null : null) : null;
   const astra = session.origin?.kind !== 'worker' && session.origin?.kind !== 'helper' &&
     session.selectedModel?.conversationId === session.conversationId && isAstraModel(session.selectedModel.model, session.selectedModel.reasoningEffort);
@@ -352,6 +368,7 @@ export async function sessionInputPolicy(sessionId: string, observedActivity?: I
 const CLOSE_REPORT_GRACE_MS = 5_000;
 async function browserInputAllowed(entry: InputEntry): Promise<boolean> {
   if (entry.error?.startsWith('Local chat setup failed:')) return false;
+  if (entry.purpose === 'prime-wait' && await primeWaitState(entry) !== 'ready') return false;
   // Scheduled messages are always browser sends after the chat is idle. Refuse any
   // legacy or malformed row that still carries active-turn/tool custody.
   if (entry.scheduled && (entry.directTurn || entry.transportIntent === 'tool' ||
@@ -428,8 +445,9 @@ export function hasEligibleToolInput(sessionId: string, finishBoundary = false):
     for (const row of current) {
       // A scheduled run is owned exclusively by the browser route, including
       // when it is still 'auto' and a tool call happens before its page Send.
-      if (row.sessionId !== sessionId || row.scheduled || row.dueAt > Date.now()) continue;
+      if (row.sessionId !== sessionId || row.scheduled || row.purpose === 'prime-wait' || row.dueAt > Date.now()) continue;
       if (row.attachments?.length && row.attachmentDelivery !== 'tool' && row.delivery !== 'tool') continue;
+      if (row.images?.length && row.transportIntent === 'browser') continue;
       if (row.mode === 'after-turn' || (row.mode === 'finish' && !finishBoundary)) continue;
       if (row.mode === 'finish' && row !== head) continue;
       if (row.state === 'tool') return true;
@@ -567,6 +585,7 @@ async function load(): Promise<InputEntry[]> {
     // A live eligibility window cannot include time while the app was closed.
     // Keep only checkpointed eligible milliseconds across restart.
     if (row.scheduled && row.scheduledPickupSince !== undefined) row = { ...row, scheduledPickupSince: undefined };
+    if ((nativeAttachmentPickup(row) || (row.purpose === 'prime-wait' && row.state === 'queued')) && row.browserEligibleAt !== undefined) row = { ...row, browserEligibleAt: undefined };
     if (!row.scheduled) return row;
     const activeTurnRoute = !!row.directTurn || row.transportIntent === 'tool' || row.delivery === 'tool' ||
       row.attachmentDelivery === 'tool' || row.toolTurnId !== undefined;
@@ -695,6 +714,32 @@ async function heldUntil(row: InputEntry): Promise<number> {
   return goesTo !== undefined && (goesTo ?? null) === hold.conversationId ? hold.at : 0;
 }
 
+/** A recent exact-page hold is not an uncollected pickup. Keep offering the
+ * message, but do not spend recovery attempts or convert it to ordinary input. */
+async function hasCurrentPageHold(row: InputEntry, now = Date.now()): Promise<boolean> {
+  const at = await heldUntil(row);
+  return at > 0 && now - at < 60_000;
+}
+
+/** An immediate native upload spends its pickup budget only after browser eligibility. */
+function nativeAttachmentPickup(row: InputEntry): boolean {
+  return row.state === 'queued' && row.mode === 'auto' && !row.scheduled && !row.opening &&
+    row.transportIntent === 'browser' && !!(row.attachments?.length || row.images?.length);
+}
+
+async function nativeAttachmentPickupEligible(row: InputEntry, current: InputEntry[]): Promise<boolean> {
+  if (!nativeAttachmentPickup(row) || heldBySendCheck(row) || row.dueAt > Date.now() || companionOf(current, row)) return false;
+  try {
+    if (!await browserInputAllowed(row)) return false;
+    const conversationId = await target(row);
+    if (conversationId && !readyForWake(conversationId)) return false;
+    if (current.some(other => other !== row && other.sessionId === row.sessionId && ['browser', 'tool'].includes(other.state))) return false;
+    const first = ordered(current).find(other => other.sessionId === row.sessionId && !other.scheduled &&
+      other.state === 'queued' && !queuedFollowup(other) && other.dueAt <= Date.now() && !heldBySendCheck(other));
+    return first?.id === row.id;
+  } catch { return false; }
+}
+
 /** Mirrors every main-process gate before counting a scheduled browser pickup second. */
 async function scheduledPickupEligible(row: InputEntry, current: InputEntry[]): Promise<boolean> {
   if (!row.scheduled || row.state !== 'queued' || row.dueAt > Date.now() || heldBySendCheck(row) || companionOf(current, row)) return false;
@@ -728,6 +773,13 @@ async function expireQueued(current: InputEntry[]): Promise<InputEntry[]> {
     if (companionOf(current, row)) return row;
     if (row.scheduled && row.state !== 'queued' && row.scheduledPickupSince !== undefined)
       row = { ...row, scheduledPickupSince: undefined };
+    if (row.purpose === 'prime-wait' && !terminal(row) && row.sendAuthorizedAt === undefined) {
+      const state = await primeWaitState(row);
+      if (state === 'invalid') return { ...row, state: 'cancelled', error: 'Worker wait cancelled: its original chat, turn or assignments changed.' };
+      if (state === 'waiting' && row.state === 'queued') return row.browserEligibleAt === undefined ? row : { ...row, browserEligibleAt: undefined };
+      // Only an actual offer starts the pickup clock, including after restart.
+      if (row.state === 'queued' && row.browserEligibleAt === undefined) return row;
+    }
     if (row.recovery && row.state === 'browser' && row.sendAuthorizedAt !== undefined &&
         row.sessionId && row.conversationId && row.silenceBoundary?.conversationId === row.conversationId &&
         !row.companionInputId) {
@@ -750,7 +802,28 @@ async function expireQueued(current: InputEntry[]): Promise<InputEntry[]> {
     if (row.finishOwner && !terminal(row) && !(await finishInputCurrent(row)))
       return { ...row, state: 'cancelled', error: 'Automatic follow-up cancelled because its active turn or setting changed.' };
     if (row.purpose === 'decision') return row;
-    if (row.state === 'queued' && row.delivery === 'tool' && row.toolTurnId) {
+    // Admission can precede the recorder's turn_start (e.g. a first native
+    // Send still hydrating). A never-offered immediate text may adopt that
+    // original turn once its exact identity and non-Pro model are proven.
+    // Never interrupt a newer turn or change an explicit after-turn request.
+    if (row.state === 'queued' && row.mode === 'auto' && !row.scheduled && !row.opening && !row.directTurn &&
+        !row.delivery && !row.attachmentDelivery && !row.transportIntent && !row.recovery && !row.silenceBoundary &&
+        !row.finishOwner && !row.stages?.length && !row.edit && !row.branch && row.owner === null && row.offeredAt === undefined &&
+        row.sessionId && row.conversationId && row.dueAt <= Date.now()) {
+      const session = await getSession(row.sessionId);
+      if (session?.conversationId === row.conversationId && composerOnlyText(row, session)) {
+        const policy = await sessionInputPolicy(row.sessionId);
+        const turn = policy.directTurn;
+        if (turn && (row.queuedTurn
+          ? row.queuedTurn.conversationId === row.conversationId && row.queuedTurn.turnId === turn.id
+          : turn.startedAt <= row.createdAt)) {
+          row = { ...row, directTurn: turn, transportIntent: 'browser',
+            browserEligibleAt: row.browserStartupUntil === undefined ? Date.now() : undefined,
+            queuedTurn: { conversationId: row.conversationId, turnId: turn.id } };
+        }
+      }
+    }
+    if (row.state === 'queued' && (row.delivery === 'tool' || row.attachmentDelivery === 'tool') && row.toolTurnId) {
       const session = row.sessionId ? await getSession(row.sessionId) : null;
       const activity = session ? deliveryHooks?.activity?.(session) : null;
       const observedTurn = session?.activeTurnId ?? (activity?.exact ? activity.turnId : null);
@@ -759,8 +832,17 @@ async function expireQueued(current: InputEntry[]): Promise<InputEntry[]> {
       const newerTurn = !!observedTurn && observedTurn !== row.toolTurnId;
       const newerBoundary = !observedTurn && !!boundary?.turnId && boundary.turnId !== row.toolTurnId;
       const ownerChanged = !session || session.conversationId !== row.conversationId;
-      if (targetEnded || newerTurn || newerBoundary || ownerChanged) return { ...row, state: 'failed',
-        error: 'Not injected: the selected turn ended before an eligible tool call.' };
+      if (targetEnded || newerTurn || newerBoundary || ownerChanged) {
+        // Auto selected the image route, but the exact recipient ended before
+        // any tool handout. Preserve the authored originals for native Send in
+        // the same conversation. Explicit injection and uncertain handouts do not move.
+        if (!ownerChanged && !row.delivery && row.attachmentDelivery === 'tool' && row.attachments?.length &&
+            row.owner === null && row.offeredAt === undefined) {
+          const { attachmentDelivery: _route, toolImages: _images, toolTurnId: _turn, directTurn: _direct, ...native } = row;
+          return { ...native, requestedAttachmentDelivery: 'tool', transportIntent: 'browser', browserEligibleAt: undefined };
+        }
+        return { ...row, state: 'failed', error: 'Not injected: the selected turn ended before an eligible tool call.' };
+      }
     }
     if (row.state === 'tool') return settleToolInputFromFinal(row);
     if (row.state === 'queued' && row.scheduled) {
@@ -789,13 +871,21 @@ async function expireQueued(current: InputEntry[]): Promise<InputEntry[]> {
     // A message the app itself holds ("Message queued. Finish Setup to send: …", or after a failed
     // browser start) was never offered to a browser. It stays queued with its reason and Retry;
     // failing it here lost it and blamed the browser instead.
+    if (nativeAttachmentPickup(row)) {
+      if (!await nativeAttachmentPickupEligible(row, current)) {
+        return row.browserEligibleAt === undefined ? row : { ...row, browserEligibleAt: undefined };
+      }
+      // Start only when startup or the actual browser offer established a pickup opportunity.
+      if (row.browserEligibleAt === undefined && row.browserStartupUntil === undefined) return row;
+    }
     if (row.state === 'queued' && row.mode === 'auto' && !row.scheduled && !row.opening && !row.finishOwner && !row.silenceBoundary &&
         (row.transportIntent === 'browser' || (!row.transportIntent && !row.sessionId)) &&
         !row.error?.startsWith('Message queued. ') &&
         // Time the person's send check held it is not the browser's: its minute starts when the hold ends (#1794).
         // Nor is time a page held it until its own turn ended: that page has it (2026-11-03).
         // Nor time "Chats working at once" held it back: the app never offered it then (#1694, CodeRabbit on #2051).
-        Date.now() - Math.max(row.createdAt, row.dueAt, row.sendCheck?.nextAt ?? 0, await heldUntil(row), row.slotHold?.at ?? 0) >= 60_000)
+        Date.now() - Math.max(row.createdAt, row.dueAt, row.browserEligibleAt ?? row.browserStartupUntil ?? 0,
+          row.sendCheck?.nextAt ?? 0, await heldUntil(row), row.slotHold?.at ?? 0) >= 60_000)
       return { ...row, state: 'failed', pickupFailedAt: Date.now(), error: 'Not sent: the browser did not pick up this message within 60 seconds.' };
     // Preparation can expire before Send. Once authorized, this exact claim owns
     // the uncertain outcome until receipt or explicit cancellation, regardless of
@@ -912,7 +1002,11 @@ export function retryUnclaimedInput(id: string): Promise<InputEntry | null> {
     return next;
   });
 }
-type InputCommitOptions = { notify?: boolean };
+// The connector's readiness wait alone can take 65 s; the browser may then
+// need to start and pair. If no offer arrives, the ordinary pickup window
+// starts after this bounded grace instead of expiring during connection setup.
+const DESKTOP_STARTUP_GRACE_MS = 150_000;
+type InputCommitOptions = { notify?: boolean; desktopStartup?: boolean };
 async function commit(next: InputEntry[], options: InputCommitOptions = {}): Promise<void> {
   // A temporary planner keeps only ownership metadata across restart, never its task or answer.
   const durableRows = (rows: InputEntry[]) => rows.map(row => row.lifetime === 'temporary-planner'
@@ -1027,6 +1121,7 @@ async function target(entry: InputEntry): Promise<string | null> {
   const session = await getSession(entry.sessionId);
   if (entry.opening && session?.origin?.kind === 'desktop' && !session.conversationId) return null;
   if (!session?.conversationId) throw new Error('This recording has no ChatGPT conversation');
+  if (entry.purpose === 'prime-wait' && session.conversationId !== entry.conversationId) throw new Error('The worker wait belongs to another conversation');
   if (isChatBlocked(session.conversationId)) throw new Error('Unblock this conversation before sending');
   return session.conversationId;
 }
@@ -1165,6 +1260,69 @@ export function fileRotationContinueAfterStop(sessionId: string, turnId: string)
   });
 }
 
+/** A wait may survive restart, but never a different prime question, turn or run. */
+async function primeWaitState(row: InputEntry): Promise<'waiting' | 'ready' | 'invalid'> {
+  const wait = row.primeWait;
+  const conversationId = row.conversationId;
+  if (!wait || !row.sessionId || !conversationId || isChatBlocked(conversationId)) return 'invalid';
+  const session = await getSession(row.sessionId);
+  if (session?.conversationId !== conversationId || session.browserRecoveryDismissedAt !== undefined ||
+      session.origin?.kind === 'worker' || session.origin?.kind === 'helper' || await conversationWasSuperseded(conversationId)) return 'invalid';
+  const [question] = await readRecentEvents(row.sessionId, 1, { kinds: ['user_message'] });
+  if (question?.seq !== wait.questionSeq) return 'invalid';
+  const [boundary] = await readRecentEvents(row.sessionId, 1, { kinds: ['turn_start', 'turn_end'] });
+  if (boundary?.turnId !== wait.turnId || (session.activeTurnId && session.activeTurnId !== wait.turnId)) return 'invalid';
+  const dependencies = primeWaitDependencyState(conversationId, wait.runId, wait.dependencies);
+  if (dependencies === 'invalid') return 'invalid';
+  if (boundary.kind === 'turn_end' && boundary.outcome !== 'completed') return 'invalid';
+  return boundary.kind === 'turn_end' && !session.activeTurnId && dependencies === 'settled' &&
+    (await sessionInputPolicy(row.sessionId)).browserAllowed ? 'ready' : 'waiting';
+}
+
+export function filePrimeWorkerWait(conversationId: string, runId: string, dependencies: readonly WorkerDependency[], requestId: string | null): Promise<InputEntry | null> {
+  return serial(async () => {
+    if (!requestId || !dependencies.length || dependencies.length > 8 || isChatBlocked(conversationId)) return null;
+    const unique = await findSessionByConversation(conversationId, { requireUnique: true });
+    const session = unique ? await getSession(unique.id) : null;
+    if (!session?.activeTurnId || session.conversationId !== conversationId) return null;
+    const cutoff = await requestTurnOwnershipCutoff(session.id, conversationId);
+    if (cutoff === null || !await requestBelongsToActiveTurn(session.id, conversationId, requestId, session.activeTurnId, cutoff)) return null;
+    const current = await load();
+    const existing = current.find(row => row.sessionId === session.id && !terminal(row));
+    if (existing) return existing.purpose === 'prime-wait' && existing.primeWait?.turnId === session.activeTurnId &&
+      existing.primeWait.runId === runId && JSON.stringify(existing.primeWait.dependencies) === JSON.stringify(dependencies) ? { ...existing } : null;
+    if (current.some(row => row.sessionId === session.id && row.purpose === 'prime-wait' &&
+        row.primeWait?.turnId === session.activeTurnId && row.primeWait?.runId === runId) ||
+        primeWaitDependencyState(conversationId, runId, dependencies) !== 'pending') return null;
+    const [question] = await readRecentEvents(session.id, 1, { kinds: ['user_message'] });
+    if (!question?.seq || question.kind !== 'user_message') return null;
+    const now = Date.now();
+    const entry: InputEntry = { id: randomUUID(), sessionId: session.id, conversationId, text:
+      `The worker assignments you explicitly waited for have settled. Call agents action=status with run_id="${runId}" to collect the reports, then continue the original task. Review failed or cancelled assignments too.`,
+      authoredSource: 'none', purpose: 'prime-wait', mode: 'auto', dueAt: now, model: null, reasoningEffort: null,
+      transportIntent: 'browser', state: 'queued', owner: null, createdAt: now,
+      primeWait: { runId, turnId: session.activeTurnId, dependencies: dependencies.map(dependency => ({ ...dependency })), questionSeq: question.seq } };
+    if (await primeWaitState(entry) !== 'waiting') return null;
+    await commit(append(current, entry));
+    return { ...entry };
+  });
+}
+
+export function cancelPrimeWorkerWait(sessionId: string, conversationId: string, turnId?: string): Promise<number> {
+  return serial(async () => {
+    const current = await load();
+    let count = 0;
+    const next = current.map(row => {
+      if (row.purpose !== 'prime-wait' || row.sessionId !== sessionId || row.conversationId !== conversationId ||
+          (turnId && row.primeWait?.turnId !== turnId) || terminal(row) || row.sendAuthorizedAt !== undefined) return row;
+      count++;
+      return { ...row, state: 'cancelled' as const, error: 'Worker wait cancelled by user control.' };
+    });
+    if (count) await commit(next);
+    return count;
+  });
+}
+
 /**
  * Where a fresh-turn continue (#1402) stands, for the tool call held for it (#1662): not yet sent,
  * being sent (Send is authorized), or settled either way.
@@ -1198,6 +1356,8 @@ export function withdrawUnsentRotation(id: string): Promise<'queued' | 'browser'
 export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwner'], options: InputCommitOptions = {}): Promise<InputEntry> {
   return serial(async () => {
     const input = inputArgs.parse(raw);
+    if ((input.images?.length ?? 0) + (input.attachments?.length ?? 0) > 20)
+      throw new Error('Attach up to 20 files per message');
     const localId = input.sessionId ?? input.id;
     assertSessionNotRemoving(localId, 'enqueue input');
     const scheduled = input.scheduled !== undefined;
@@ -1216,7 +1376,9 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
     const prior = current.find((entry) => entry.id === input.id);
     if (prior) {
       const comparablePrior = { ...prior, sessionId: prior.opening ? prior.requestedSessionId ?? null : prior.sessionId,
-        mode: scheduled ? 'auto' as const : prior.requestedMode ?? prior.mode };
+        mode: scheduled ? 'auto' as const : prior.requestedMode ?? prior.mode,
+        delivery: prior.requestedDelivery ?? prior.delivery,
+        attachmentDelivery: prior.requestedAttachmentDelivery ?? prior.attachmentDelivery };
       if (scheduled) {
         delete comparablePrior.delivery;
         delete comparablePrior.attachmentDelivery;
@@ -1245,6 +1407,8 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
     const retryOpening = !!(input.sessionId && requestedSession?.origin?.kind === 'desktop' && !requestedSession.conversationId &&
       previousOpening && terminal(previousOpening) && neverAuthorized(previousOpening));
     const requestedMode = input.mode;
+    const requestedDelivery = input.delivery;
+    const requestedAttachmentDelivery = input.attachmentDelivery;
     let toolImages: InputImage[] | undefined;
     let injectionOwner: { conversationId: string; turnId: string } | undefined;
     // Inject now reaches the model only as a real message (see sessionInputPolicy): when the running
@@ -1256,22 +1420,42 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
       if (input.delivery === 'tool') delete input.delivery;
       if (policy?.canInject) policy = { ...policy, canInject: false };
     }
-    const toolDelivery = input.delivery === 'tool' || input.attachmentDelivery === 'tool';
+    // The renderer's Auto hint may go stale while a turn finishes. Resolve it
+    // before admission rather than rejecting a valid image count or asking the
+    // person to attach the same originals again.
+    if (!input.delivery && input.attachmentDelivery === 'tool' && input.attachments?.length &&
+        requestedSession?.conversationId && input.mode === 'auto' && !finishOwner && !input.stages?.length &&
+        (!policy?.injectionTurnId && !policy?.directTurn || (input.images?.length ?? 0) + input.attachments.length > MAX_INPUT_IMAGES)) {
+      delete input.attachmentDelivery;
+    }
+    let toolDelivery = input.delivery === 'tool' || input.attachmentDelivery === 'tool';
     if (toolDelivery) {
       const turnId = policy?.directTurn?.id ?? policy?.injectionTurnId;
-      if (!input.sessionId || input.mode !== 'auto' || finishOwner || input.stages?.length || !turnId ||
-          (input.images?.length ?? 0) + (input.attachments?.length ?? 0) > MAX_INPUT_IMAGES)
+      if ((input.images?.length ?? 0) + (input.attachments?.length ?? 0) > MAX_INPUT_IMAGES)
         throw new Error(`Inject up to ${MAX_INPUT_IMAGES} images into an active chat; otherwise use Send or After this turn`);
+      if (!input.sessionId || input.mode !== 'auto' || finishOwner || input.stages?.length || !turnId)
+        throw new Error('The selected turn is no longer available for injection. Use Send or choose an active chat.');
       const owner = await getSession(input.sessionId);
       if (!owner?.conversationId) throw new Error('Inject into an active chat');
       injectionOwner = { conversationId: owner.conversationId, turnId };
-      if (input.attachments?.length) toolImages = await normalizeInputAttachments(input.attachments);
-    } else if (input.attachments?.length) {
+      if (input.attachments?.length) {
+        try { toolImages = await normalizeInputAttachments(input.attachments); }
+        catch (error) {
+          if (input.delivery || !input.attachmentDelivery) throw error;
+          // The original may be a valid upload even when it exceeds the
+          // normalized tool-image budget. Validate it on the native path below.
+          delete input.attachmentDelivery;
+          toolDelivery = false;
+          injectionOwner = undefined;
+        }
+      }
+    }
+    if (!toolDelivery && input.attachments?.length) {
       await validateInputAttachments(input.attachments);
       // Native files belong to the next browser message, never a tool-result injection.
       if (finishOwner) throw new Error('Automatic finish messages cannot attach files');
       if (input.mode === 'finish' || (input.mode === 'auto' && (policy?.canInject || policy?.directTurn))) input.mode = 'after-turn';
-    } else if (!scheduled && input.mode === 'after-turn' && policy?.queueAtFinish) input.mode = 'finish';
+    } else if (!toolDelivery && !scheduled && input.mode === 'after-turn' && policy?.queueAtFinish) input.mode = 'finish';
     if (input.mode === 'finish' || input.stages?.length) {
       const session = input.sessionId ? await getSession(input.sessionId) : null;
       if ((input.mode === 'finish' && !session?.conversationId) || session?.origin?.kind === 'worker') throw new Error('Queue staged tasks in a normal chat');
@@ -1283,7 +1467,12 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
     const directTurn = !scheduled && !toolDelivery && input.mode === 'auto' && !finishOwner && input.dueAt <= Date.now() ? policy?.directTurn : null;
     const entry: InputEntry = { ...input, ...(queuedTurn ? { queuedTurn } : {}), ...(toolImages ? { toolImages } : {}), ...(directTurn ? { directTurn } : {}),
       ...(injectionOwner ? { toolTurnId: injectionOwner.turnId } : {}), ...(transportIntent ? { transportIntent } : {}),
-      ...(!scheduled && requestedMode !== input.mode ? { requestedMode } : {}), ...(finishOwner ? { finishOwner } : {}), state: 'queued', owner: null, createdAt: Date.now(), conversationId: null };
+      ...(!scheduled && requestedMode !== input.mode ? { requestedMode } : {}),
+      ...(requestedDelivery && requestedDelivery !== input.delivery ? { requestedDelivery } : {}),
+      ...(requestedAttachmentDelivery && requestedAttachmentDelivery !== input.attachmentDelivery ? { requestedAttachmentDelivery } : {}),
+      ...(finishOwner ? { finishOwner } : {}), state: 'queued', owner: null, createdAt: Date.now(), conversationId: null };
+    if (options.desktopStartup && input.sessionId && !retryOpening && !scheduled && input.mode === 'auto' && !finishOwner && !toolDelivery)
+      entry.browserStartupUntil = entry.createdAt + DESKTOP_STARTUP_GRACE_MS;
     if (input.projectId) {
       await projectWorkspace(input.projectId);
       if (input.sessionId) {
@@ -1313,10 +1502,20 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
       policy = await sessionInputPolicy(input.sessionId!);
       const owner = await getSession(input.sessionId!);
       const turnId = policy.directTurn?.id ?? policy.injectionTurnId;
-      if (turnId !== injectionOwner.turnId || owner?.conversationId !== injectionOwner.conversationId || entry.conversationId !== injectionOwner.conversationId)
-        throw new Error(input.delivery === 'tool'
+      if (turnId !== injectionOwner.turnId || owner?.conversationId !== injectionOwner.conversationId || entry.conversationId !== injectionOwner.conversationId) {
+        if (!input.delivery && input.attachmentDelivery === 'tool' && entry.attachments?.length &&
+            owner?.conversationId === injectionOwner.conversationId && entry.conversationId === injectionOwner.conversationId) {
+          // No handout happened; the original upload can wait for the same
+          // conversation without accidentally targeting the replacement turn.
+          delete entry.attachmentDelivery;
+          delete entry.toolImages;
+          delete entry.toolTurnId;
+          entry.requestedAttachmentDelivery = 'tool';
+          entry.transportIntent = 'browser';
+        } else throw new Error(input.delivery === 'tool'
           ? 'The active chat changed while preparing injection; send again'
           : 'The active chat changed while preparing images; send again');
+      }
     }
     if (scheduled && input.sessionId) {
       // Recheck after all asynchronous preparation. A turn can begin after the
@@ -1342,7 +1541,7 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
     // Offered tool receipts retain their identity until a later request proves receipt.
     const prioritized = !finishOwner ? current.map(row => row.sessionId === entry.sessionId &&
       ((row.finishOwner && row.state === 'queued') || (row.recovery && !terminal(row) && row.sendAuthorizedAt === undefined) ||
-        (row.purpose === 'rotation' && !terminal(row) && row.sendAuthorizedAt === undefined))
+        ((row.purpose === 'rotation' || row.purpose === 'prime-wait') && !terminal(row) && row.sendAuthorizedAt === undefined))
       ? { ...row, state: 'cancelled' as const, error: 'Replaced by your new instruction before delivery.' } : row) : current;
     let next = append(prioritized, entry, !scheduled && input.mode === 'auto' && !finishOwner && policy?.canInject === true);
     // A finish plan belongs to an existing session now. Publish every editable
@@ -1372,6 +1571,31 @@ function materializeStages(current: InputEntry[], entry: InputEntry): InputEntry
   return next;
 }
 const attachmentIdsByOutbox = new WeakMap<InputEntry[], Set<string>>();
+/** The published claim is the only authority for reading native originals. Recheck
+ * it after asynchronous file I/O, without running the outbox's maintenance again. */
+export function nativeAttachmentForClaim(id: string, owner: string, conversationId: string | null, attachmentId: string): InputAttachment | undefined {
+  const entry = entries?.find(row => row.id === id && row.owner === owner && row.state === 'browser' && row.sendAuthorizedAt === undefined);
+  if (!entry || entry.conversationId !== conversationId) return undefined;
+  const companion = entry.companionInputId ? entries?.find(row => row.id === entry.companionInputId &&
+    row.state === 'browser' && row.sendAuthorizedAt === undefined && row.owner === entry.owner &&
+    row.sessionId === entry.sessionId && row.conversationId === entry.conversationId && row.completedTurnId === entry.completedTurnId) : undefined;
+  return [...entry.attachments ?? [], ...companion?.attachments ?? []].find(file => file.id === attachmentId);
+}
+/** An automatic image route can become browser-owned after its original turn
+ * ends. It still owes the person's same message even with no companion awake. */
+export function pendingNativeAttachmentFallback(id?: string): Promise<{ id: string; conversationId: string } | null> {
+  return serial(async () => {
+    const current = await load();
+    for (const row of ordered(current)) {
+      if ((id && row.id !== id) || !nativeAttachmentPickup(row) || row.requestedAttachmentDelivery !== 'tool' ||
+          row.owner !== null || row.offeredAt !== undefined || row.sendAuthorizedAt !== undefined || row.error ||
+          row.dueAt > Date.now() || heldBySendCheck(row) || !await browserInputAllowed(row)) continue;
+      const conversationId = await target(row).catch(() => null);
+      if (conversationId) return { id: row.id, conversationId };
+    }
+    return null;
+  });
+}
 /** Read the published queue without taking its lock: admission can itself be
  * waiting for the staging lock that calls this at the point of pruning. */
 export function outboxRetainsAttachment(id: string): boolean {
@@ -1379,10 +1603,25 @@ export function outboxRetainsAttachment(id: string): boolean {
   if (!current) return true; // An unloaded queue cannot establish that a file is unreferenced.
   let ids = attachmentIdsByOutbox.get(current);
   if (!ids) {
-    ids = new Set(current.filter(row => !terminal(row)).flatMap(row => row.attachments?.map(file => file.id) ?? []));
+    // Failed delivery notices still expose Retry, which restores the exact staged originals.
+    // Dismissing the notice cancels the row; ordinary terminal history trimming bounds retention.
+    ids = new Set(current.filter(row => !terminal(row) || (['failed', 'cancelled'].includes(row.state) && !!row.error && !row.cancelledByUser && !row.retryRestored))
+      .flatMap(row => row.attachments?.map(file => file.id) ?? []));
     attachmentIdsByOutbox.set(current, ids);
   }
   return ids.has(id);
+}
+
+/** Transfer retry custody only after the renderer has published all its draft references. */
+export function markInputRetryRestored(id: string, retained: ReadonlySet<string>): Promise<boolean> {
+  return serial(async () => {
+    const current = await load();
+    const row = current.find(entry => entry.id === id);
+    if (!row || !['failed', 'cancelled'].includes(row.state) || !row.error ||
+        !row.attachments?.length || !row.attachments.every(file => retained.has(file.id))) return false;
+    if (!row.retryRestored) await commit(current.map(entry => entry === row ? { ...entry, retryRestored: true } : entry));
+    return true;
+  });
 }
 
 export function listInputs(): Promise<InputEntry[]> {
@@ -1457,7 +1696,7 @@ export function recordQueuedPickupAttemptNow(inputId: string, sourceTurnId: stri
     const current = await load();
     const row = current.find(entry => entry.id === inputId);
     if (!row || !row.sessionId || row.purpose === 'decision' || row.state !== 'queued' ||
-        await eligibleStageEnd(row) !== sourceTurnId) return null;
+        await eligibleStageEnd(row) !== sourceTurnId || await hasCurrentPageHold(row, at)) return null;
     const session = await getSession(row.sessionId);
     if (!session || session.conversationId !== row.conversationId || session.browserRecoveryDismissedAt !== undefined) return null;
     const matches = await rowsForPickupSource(current, row.sessionId, sourceTurnId);
@@ -1656,7 +1895,7 @@ export function authorizeBrowserInput(id: string, owner: string, conversationId:
       logInfo(`input ${row.id}: scheduled claim released before Send: authored work arrived first`);
       return false;
     }
-    if (!(await browserInputAllowed(row)) || await target(row) !== conversationId) {
+    if (!(await browserInputAllowed(row)) || await target(row) !== conversationId || (conversationId && !readyForWake(conversationId))) {
       if (row.scheduled) {
         // A new turn may begin after the browser claimed a completed boundary.
         // No Send was authorized, so release that exact claim rather than leaving
@@ -1687,6 +1926,10 @@ export function authorizeBrowserInput(id: string, owner: string, conversationId:
     // Recorder work is serialized independently and can arrive during the durable
     // claim write. Keep the spent claim, but never publish stale Send permission.
     if (row.recovery && !await recoveryCurrent(row)) return false;
+    if (row.purpose === 'prime-wait') {
+      if (await primeWaitState(row) !== 'ready') return false;
+      if (conversationId) noteAutomaticReply(conversationId, row.text);
+    }
     // Recovery still has a native final veto after this await. Its browser claim
     // holds Goal until either the exact send receipt or a known pre-click abort.
     if (!row.recovery && row.completedTurnId && row.sessionId && conversationId)
@@ -1761,7 +2004,7 @@ export function lostBrowserOpening(id: string, currentOwner: () => boolean, tab?
     return 'failed';
   });
 }
-export function noteInputStartupError(id: string, error: string | null): Promise<InputEntry | null> {
+export function noteInputStartupError(id: string, error: string | null, options: Pick<InputCommitOptions, 'desktopStartup'> = {}): Promise<InputEntry | null> {
   return serial(async () => {
     const current = await load();
     const row = current.find(entry => entry.id === id);
@@ -1775,6 +2018,12 @@ export function noteInputStartupError(id: string, error: string | null): Promise
     // window starts here, not when the message was first sent and held.
     const released = !error && !!row.error?.startsWith('Message queued. ');
     const next = { ...row, error: error ? error.slice(0, 200) : undefined, ...(released ? { dueAt: Math.max(row.dueAt, Date.now()) } : {}) };
+    if (options.desktopStartup && !error && !next.opening && next.sessionId && next.mode === 'auto' && !next.scheduled && !next.finishOwner) {
+      next.browserStartupUntil = Date.now() + DESKTOP_STARTUP_GRACE_MS;
+      next.browserEligibleAt = undefined;
+    }
+    if (nativeAttachmentPickup(next) && !error && next.browserStartupUntil === undefined && await nativeAttachmentPickupEligible(next, current))
+      next.browserEligibleAt ??= Date.now();
     await commit(current.map(entry => entry === row ? next : entry));
     return { ...next };
   });
@@ -1786,7 +2035,10 @@ async function eligibleStageEnd(entry: InputEntry): Promise<string | null> {
     ['ready', 'resumed'].includes(entry.recovery.phase) && (entry.silenceBoundary?.listenUntil ?? 0) <= Date.now()
     ? entry.silenceBoundary!.turnId : null;
   const session = await getSession(entry.sessionId);
-  if (!session || session.origin?.kind === 'worker') return null;
+  // Generated worker checkpoints are broker-owned, but a person can queue a native
+  // attachment for a worker's next message after its exact recorded answer ends.
+  if (!session || (session.origin?.kind === 'worker' && !(entry.mode === 'after-turn' && !entry.finishOwner &&
+      !entry.stages?.length && !!(entry.attachments?.length || entry.images?.length)))) return null;
   const [end] = await readRecentEvents(entry.sessionId, 1, { kinds: ['turn_start', 'turn_end'] });
   // A later native final cannot erase an actual busy rejection. Keep this
   // existing delay for the exact source turn until its native retry is due.
@@ -1856,7 +2108,7 @@ export function pendingQueuedPickups(): Promise<Array<{ inputId: string; convers
       if (!row.sessionId) continue;
       if (row.state !== 'queued' || (!queuedFollowup(row) && !manualInput(row)) || row.dueAt > Date.now()) continue;
       // A held send is waiting for the send check, not for a page that failed to pick it up.
-      if (heldBySendCheck(row)) continue;
+      if (heldBySendCheck(row) || await hasCurrentPageHold(row)) continue;
       const session = await getSession(row.sessionId);
       if (!session?.conversationId || !queuedAfterTurn(row, session)) continue;
       const probe = row.silenceBoundary ? { ...row, silenceBoundary: { ...row.silenceBoundary, listenUntil: undefined } } : row;
@@ -2114,7 +2366,8 @@ export function deferSilenceInput(id: string, conversationId: string, turnId: st
 function withoutSilenceClaim(row: InputEntry, preserveBoundary = false): InputEntry {
   if (row.recovery) return { ...row, state: 'cancelled', error: 'Automatic Continue cancelled by new activity.' };
   return { ...row, state: 'queued', owner: null, silenceBoundary: preserveBoundary ? row.silenceBoundary : undefined, completedTurnId: undefined,
-    ...(manualInput(row) ? { transportIntent: 'tool' } : {}),
+    ...(manualInput(row) ? { transportIntent: row.attachments?.length || (row.images?.length && row.transportIntent === 'browser') ? 'browser' : 'tool' } : {}),
+    browserEligibleAt: undefined,
     companionInputId: undefined, offeredAt: undefined, sendAuthorizedAt: undefined, requiresAuthorization: undefined, deliveryText: undefined, error: undefined };
 }
 /**
@@ -2174,19 +2427,22 @@ async function completedStageBoundary(entry: InputEntry, current: InputEntry[]):
       row.dueAt <= Date.now() && ['queued', 'browser', 'tool'].includes(row.state))) return null;
   return turnId;
 }
-export function pendingBrowserInputs(): Promise<Array<{ id: string; conversationId: string | null; recovery?: { questionId: string; stop: boolean }; silenceTurnId?: string; directTurn?: InputEntry['directTurn']; supersededConversationId?: string; lifetime?: 'temporary-planner'; project?: string; branch?: { conversationId: string; messageId: string }; edit?: { messageId: string } }>> {
+type BrowserInputOffer = { id: string; conversationId: string | null; recovery?: { questionId: string; stop: boolean }; silenceTurnId?: string; directTurn?: InputEntry['directTurn']; supersededConversationId?: string; lifetime?: 'temporary-planner'; project?: string; branch?: { conversationId: string; messageId: string }; edit?: { messageId: string } };
+export function pendingBrowserInputs(options: { offer?: (row: BrowserInputOffer) => boolean; readOnly?: boolean } = {}): Promise<BrowserInputOffer[]> {
   return serial(async () => {
-    const result: Array<{ id: string; conversationId: string | null; recovery?: { questionId: string; stop: boolean }; silenceTurnId?: string; directTurn?: InputEntry['directTurn']; supersededConversationId?: string; lifetime?: 'temporary-planner'; project?: string; branch?: { conversationId: string; messageId: string }; edit?: { messageId: string } }> = [];
+    const result: BrowserInputOffer[] = [];
     const current = await load();
     const slotHeld = new Map<string, NonNullable<InputEntry['slotHold']>>();
     const scheduledPickupStarts = new Map<string, number>();
     const scheduledPickupPauses = new Set<string>();
+    const browserPickupStarts = new Map<string, number>();
     for (const entry of ordered(current)) {
       const pauseScheduledPickup = () => {
         if (entry.scheduled && entry.scheduledPickupSince !== undefined) scheduledPickupPauses.add(entry.id);
       };
       if (companionOf(current, entry)) { pauseScheduledPickup(); continue; }
       if (!preparable(entry) || entry.dueAt > Date.now() || heldBySendCheck(entry)) { pauseScheduledPickup(); continue; }
+      if (nativeAttachmentPickup(entry) && !await nativeAttachmentPickupEligible(entry, current)) continue;
       if (entry.scheduled && entry.sessionId && hasPendingUserInput(current, entry.sessionId)) { pauseScheduledPickup(); continue; }
       if (queuedFollowup(entry) && !(entry.state === 'browser' && entry.completedTurnId) && !(await completedStageBoundary(entry, current))) { pauseScheduledPickup(); continue; }
       if (!(await browserInputAllowed(entry))) { pauseScheduledPickup(); continue; }
@@ -2205,7 +2461,7 @@ export function pendingBrowserInputs(): Promise<Array<{ id: string; conversation
         // hold a slot others could use (CodeRabbit on #2051).
         if (entry.state === 'queued' && slotGated(entry)) {
           const refusal = automaticSendRefusal(`input:${entry.id}`, conversationId);
-          noteSlotWait(entry.id, refusal);
+          if (!options.readOnly) noteSlotWait(entry.id, refusal);
           const now = Date.now(), hold = entry.slotHold;
           if (refusal ? !hold?.open || now - hold.at >= SLOT_HELD_REFRESH_MS : hold?.open) slotHeld.set(entry.id, { at: now, open: !!refusal });
           if (refusal) { pauseScheduledPickup(); continue; }
@@ -2214,7 +2470,7 @@ export function pendingBrowserInputs(): Promise<Array<{ id: string; conversation
           ? await readRecentEvents(entry.sessionId, 1, { kinds: ['turn_start', 'turn_end'] }) : [];
         const silenceTurnId = entry.silenceBoundary?.turnId ?? (end?.kind === 'turn_end' && end.outcome === 'failed' &&
           end.reason === 'thinking_failed' && end.turnId && await eligibleStageEnd(entry) === end.turnId ? end.turnId : undefined);
-        result.push({ id: entry.id, conversationId,
+        const offer: BrowserInputOffer = { id: entry.id, conversationId,
           ...(entry.recovery ? { recovery: { questionId: entry.recovery.questionId, stop: entry.silenceBoundary?.nativeBusy === true && entry.recovery.phase === 'ready' } } : {}),
           ...(silenceTurnId ? { silenceTurnId } : {}),
           ...(entry.directTurn ? { directTurn: entry.directTurn } : {}),
@@ -2223,18 +2479,23 @@ export function pendingBrowserInputs(): Promise<Array<{ id: string; conversation
           ...(entry.lifetime ? { lifetime: entry.lifetime } : {}),
           ...(chatgptProject?.state === 'linked' ? { project: chatgptProject.id } : {}),
           ...(entry.branch && !conversationId ? { branch: { conversationId: entry.branch.conversationId, messageId: entry.branch.messageId } } : {}),
-          ...(entry.edit && conversationId ? { edit: { messageId: entry.edit.messageId } } : {}) });
+          ...(entry.edit && conversationId ? { edit: { messageId: entry.edit.messageId } } : {}) };
+        if (options.offer && !options.offer(offer)) continue;
+        result.push(offer);
         if (entry.scheduled && entry.state === 'queued' && entry.scheduledPickupSince === undefined)
           scheduledPickupStarts.set(entry.id, Date.now());
+        if ((nativeAttachmentPickup(entry) || (entry.state === 'queued' && (entry.browserStartupUntil !== undefined || entry.purpose === 'prime-wait'))) && entry.browserEligibleAt === undefined)
+          browserPickupStarts.set(entry.id, Date.now());
       } catch { pauseScheduledPickup(); /* blocked/deleted stays user-visible */ }
     }
-    if (slotHeld.size || scheduledPickupStarts.size || scheduledPickupPauses.size) {
+    if (!options.readOnly && (slotHeld.size || scheduledPickupStarts.size || scheduledPickupPauses.size || browserPickupStarts.size)) {
       const next = current.map(row => {
         let updated = row;
         if (scheduledPickupPauses.has(row.id)) updated = { ...updated, scheduledPickupSince: undefined };
         else if (scheduledPickupStarts.has(row.id) && updated.scheduledPickupSince === undefined)
           updated = { ...updated, scheduledPickupSince: scheduledPickupStarts.get(row.id)! };
         if (slotHeld.has(row.id) && row.state === 'queued') updated = { ...updated, slotHold: slotHeld.get(row.id)! };
+        if (browserPickupStarts.has(row.id)) updated = { ...updated, browserEligibleAt: browserPickupStarts.get(row.id)!, browserStartupUntil: undefined };
         return updated;
       });
       // Pickup-clock metadata is durable but not a renderer-visible outbox change.
@@ -2338,6 +2599,7 @@ export function continueAsOrdinaryMessage(id: string, why: string, minAgeMs = 0,
     if (isChatBlocked(session.conversationId)) return { refused: 'its chat is blocked' };
     if (session.browserRecoveryDismissedAt !== undefined) return { refused: 'its chat\'s tab was closed' };
     if (inFlightToolCalls(session.conversationId) > 0) return { refused: 'a tool call of its chat is still running' };
+    if (await hasCurrentPageHold(row)) return { refused: 'the browser reports the chat is still working' };
     const question = await readLatestUserMessage(row.sessionId);
     if (question?.messageId !== row.recovery.questionId) return { refused: 'a newer question arrived in its chat' };
     const gated = lastGate?.(session.conversationId);
@@ -2618,7 +2880,7 @@ export function claimBrowserInput(id: string, owner: string, conversationId: str
   return serial(async () => {
     const current = await load();
     const entry = current.find((row) => row.id === id);
-    if (!entry || !preparable(entry) || (entry.state === 'browser' && !requiresAuthorization) || entry.dueAt > Date.now() || !owner) return null;
+    if (!entry || !preparable(entry) || ((entry.state === 'browser' || entry.purpose === 'prime-wait') && !requiresAuthorization) || entry.dueAt > Date.now() || !owner) return null;
     if (entry.recovery && entry.state === 'browser' && entry.owner !== owner) return null;
     if (entry.recovery?.reloadOwner === owner) return null;
     if (companionOf(current, entry)) return null;
@@ -2629,6 +2891,7 @@ export function claimBrowserInput(id: string, owner: string, conversationId: str
     if (queuedFollowup(entry) && !completedTurnId) return null;
     if (await target(entry) !== conversationId) return null;
     if (!(await browserInputAllowed(entry))) return null;
+    if (conversationId && !readyForWake(conversationId)) return null;
     // Chats working at once (#1694), asked again at the claim: a pause may have started, or the
     // slot gone, since the offer (CodeRabbit on #2051). Refused, it simply stays queued.
     if (entry.state === 'queued' && slotGated(entry)) {
@@ -2661,9 +2924,13 @@ export function claimBrowserInput(id: string, owner: string, conversationId: str
     if (entry.companionInputId && (!companion || companion.state !== 'browser' || companion.owner !== entry.owner || companion.sessionId !== entry.sessionId)) return null;
     // An optional checkpoint cannot make an otherwise deliverable correction too
     // large. Leave that exact head queued; never skip it to collect a later one.
-    if (companion && !entry.companionInputId &&
-        (!inputArgs.shape.images.safeParse([...entry.images ?? [], ...companion.images ?? []]).success ||
-         !inputArgs.shape.attachments.safeParse([...entry.attachments ?? [], ...companion.attachments ?? []]).success)) companion = undefined;
+    if (companion && !entry.companionInputId) {
+      const attachments = [...entry.attachments ?? [], ...companion.attachments ?? []];
+      const images = [...entry.images ?? [], ...companion.images ?? []];
+      if (images.length + attachments.length > 20 || !inputArgs.shape.images.safeParse(images).success ||
+          !inputArgs.shape.attachments.safeParse(attachments).success ||
+          attachments.reduce((sum, file) => sum + file.size, 0) > MAX_ATTACHMENT_BYTES) companion = undefined;
+    }
     const observed = session?.selectedModel?.conversationId === conversationId ? session?.selectedModel : null;
     const selection = browserInputModel(entry);
     const settings = getConfig().ui;
@@ -2768,8 +3035,11 @@ export function bindBrowserInputProject(id: string, owner: string, conversationI
     if (entry.conversationId && entry.conversationId !== conversationId) return false;
     if (await conversationWasSuperseded(conversationId)) return false;
     const bound = { ...entry, conversationId };
+    // Session metadata is the authoritative opening bind. A rejected collision
+    // must not poison the outbox with a conversation that belongs to another chat.
+    if (entry.opening && !await bindOpening(bound, conversationId)) return false;
     if (!entry.conversationId) await commit(current.map(row => row === entry ? bound : row));
-    if (entry.opening) return bindOpening(bound, conversationId);
+    if (entry.opening) return true;
     // Legacy pre-reservation project inputs keep their exact receipt binding.
     const heldSessionId = entry.sessionId ?? entry.deliveredSessionId;
     const session = heldSessionId ? await getSession(heldSessionId) :
@@ -2873,10 +3143,12 @@ export function offerToolInput(sessionId: string | null | undefined, conversatio
     const prepareEntry = async (entry: InputEntry): Promise<InputEntry> => {
       // Schedules are never injected into a model response, even if a legacy or
       // externally supplied row still says `auto` or carries tool delivery state.
-      if (entry.scheduled) return entry;
+      if (entry.scheduled || entry.purpose === 'prime-wait') return entry;
       if (entry.sessionId !== sessionId || entry.dueAt > Date.now()) return entry;
       if (entry.attachments?.length && entry.attachmentDelivery !== 'tool' && entry.delivery !== 'tool') return entry;
-      if (entry.delivery === 'tool' && entry.toolTurnId !== activeToolTurn) return entry;
+      if (entry.images?.length && entry.transportIntent === 'browser') return entry;
+      if ((entry.delivery === 'tool' || entry.attachmentDelivery === 'tool') &&
+          (!entry.toolTurnId || entry.toolTurnId !== activeToolTurn || entry.conversationId !== conversationId)) return entry;
       // A message for the running turn goes through the composer only: in a tool result the model
       // never saw it (#1231). If the page cannot take it, it is sent once the turn has ended.
       if (entry.directTurn && entry.state === 'queued') return entry;

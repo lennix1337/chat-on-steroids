@@ -286,6 +286,26 @@ it('says when the extension updates past answering pages after its long wait (20
   } finally { clock.mockRestore(); logged.mockRestore(); extensionPath.prepare = () => null; }
 });
 
+it('holds extension replacement for a Stop filed since the last status', async () => {
+  const prepare = vi.fn(() => ({ build: 'bbbbbbbbbbbb', ready: true }));
+  extensionPath.prepare = prepare;
+  const conversationId = randomUUID(), turnId = randomUUID();
+  const { stopSessionTurn } = await import('../src/main/bridge.js');
+  try {
+    const result = await post('/events', { conversationId, events: [
+      { kind: 'user_message', messageId: randomUUID(), text: 'Original question', time: Date.now() },
+      { kind: 'turn_start', turnId, time: Date.now() }
+    ] });
+    await post('/status', { openConversations: [conversationId] });
+    await stopSessionTurn(result.body.sessionId, turnId);
+    expect((await post('/extension/update', {})).body).toEqual({ ready: false, hold: 'app-busy' });
+    expect(prepare).not.toHaveBeenCalled();
+  } finally {
+    await post('/events', { conversationId, events: [{ kind: 'turn_end', turnId, outcome: 'stopped', time: Date.now() }] });
+    extensionPath.prepare = () => null;
+  }
+});
+
 it('refuses the extension update while a message is being sent, and new claims while the extension reloads', async () => {
   let now = Date.now(); const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
   const prepare = vi.fn(() => ({ build: 'bbbbbbbbbbbb', ready: true }));
@@ -2085,6 +2105,28 @@ it('serves staged attachment bytes only to the exact unsent browser input owner'
   expect((await post('/input/claim', { ...request, authorize: true })).body.ok).toBe(true);
   expect((await post('/input/attachment', request)).status).toBe(409);
 });
+it.each(['cancel', 'authorize'] as const)('withholds an attachment chunk if claim custody changes during disk I/O (%s)', async change => {
+  const attachments = await import('../src/main/session/input-attachments.js');
+  const file = await attachments.stageInputAttachment({ text: 'Staged bytes' }, new Set());
+  const row = await input.enqueueInput({ ...message(null, 'off'), mode: 'auto', attachments: [file] });
+  const request = { id: row.id, owner: 'document-one', conversationId: null, attachmentId: file.id, offset: 0 };
+  expect((await post('/input/claim', { ...request, requiresAuthorization: true })).body.input).toBeTruthy();
+  let entered!: () => void, release!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const read = attachments.readInputAttachmentChunk;
+  const held = vi.spyOn(attachments, 'readInputAttachmentChunk').mockImplementation(async (...args) => {
+    entered(); await gate; return read(...args);
+  });
+  try {
+    const pending = post('/input/attachment', request);
+    await started;
+    if (change === 'cancel') expect(await input.cancelInput(row.id)).toBe(true);
+    else expect((await post('/input/claim', { ...request, authorize: true })).body.ok).toBe(true);
+    release();
+    expect(await pending).toMatchObject({ status: 409, body: { error: 'attachment_not_owned' } });
+  } finally { release(); held.mockRestore(); }
+});
 it('revokes a claimed send via IPC, fences pre-send authorization and records a late exact receipt', async () => {
   const row = message(null, 'goal');
   await input.enqueueInput(row as import('../src/main/session/input.js').InputArgs);
@@ -2145,20 +2187,20 @@ const message = (sessionId: string | null, automation: 'off' | 'goal' | 'loop') 
   id: randomUUID(), sessionId, automation, text: 'Complete this request', mode: 'auto', dueAt: Date.now(), model: null, reasoningEffort: null
 });
 
-it('bounds an explicit next-tool delivery to four recorded images', async () => {
+it('bounds an explicit next-tool delivery to ten recorded images', async () => {
   const { default: sharp } = await import('sharp');
   const conversationId = randomUUID();
-  const session = await createSession({ title: 'Four-image injection', conversationId });
+  const session = await createSession({ title: 'Ten-image injection', conversationId });
   await post('/events', { conversationId, events: [
     { kind: 'model_selection', model: 'gpt-5.6-sol', time: Date.now() },
     { kind: 'turn_start', turnId: 'tool-free-turn', time: Date.now() }
   ] });
   const dataUrl = `data:image/webp;base64,${(await sharp({ create: { width: 2, height: 2, channels: 3, background: '#abcdef' } }).webp().toBuffer()).toString('base64')}`;
-  const images = Array.from({ length: 4 }, (_, index) => ({ name: `image-${index}.webp`, dataUrl }));
+  const images = Array.from({ length: 10 }, (_, index) => ({ name: `image-${index}.webp`, dataUrl }));
   const row = await input.enqueueInput({ ...message(session.id, 'off'), mode: 'auto', delivery: 'tool', images });
   expect(row).toMatchObject({ state: 'queued', transportIntent: 'tool', toolTurnId: 'tool-free-turn' });
   expect(await input.pendingBrowserInputs()).toEqual([]);
-  expect((await input.offerToolInput(session.id, conversationId, 'first-tool', Date.now())).messages[0]?.images).toHaveLength(4);
+  expect((await input.offerToolInput(session.id, conversationId, 'first-tool', Date.now())).messages[0]?.images).toHaveLength(10);
   await expect(input.enqueueInput({ ...message(session.id, 'off'), mode: 'auto', delivery: 'tool', images: [...images, images[0]!] }))
     .rejects.toThrow();
 });
@@ -2455,7 +2497,12 @@ describe('IPC input delivery and Goal control integration', () => {
     const session = await createSession({ title: 'Receipt integration', conversationId });
     const bytes = await sharp({ create: { width: 2, height: 2, channels: 3, background: '#123456' } }).webp({ lossless: true }).toBuffer();
     const dataUrl = `data:image/webp;base64,${bytes.toString('base64')}`;
-    const authored = { ...message(session.id, 'off'), images: [{ name: 'example.webp', dataUrl }] };
+    if (transport === 'tool') await post('/events', { conversationId, events: [
+      { kind: 'model_selection', model: 'gpt-6-astra', time: Date.now() },
+      { kind: 'turn_start', turnId: 'receipt-image-turn', time: Date.now() }
+    ] });
+    const authored = { ...message(session.id, 'off'), images: [{ name: 'example.webp', dataUrl }],
+      ...(transport === 'tool' ? { delivery: 'tool' as const } : {}) };
     expect((await handlers.get('sessions:send')!(null, authored)).ok).toBe(true);
     expect((await readEvents(session.id)).filter(event => event.kind === 'user_message')).toHaveLength(0);
     if (transport === 'browser') {

@@ -249,6 +249,52 @@ it('carries the direct-turn offer only to the elected existing conversation', as
   expect(h.create).not.toHaveBeenCalled();
 });
 
+it('delivers an existing-chat input while a preference write has uncertain completion', async () => {
+  const input = { id: firstId, conversationId: secondId };
+  const h = await worker([input]);
+  h.tabs.push({ id: 8, url: `https://chatgpt.com/c/${secondId}` });
+  const request = { nonce: firstId, expiresAt: Date.now() + 60000, patch: { overwrite: false } };
+  const original = h.fetch.getMockImplementation()!;
+  h.fetch.mockImplementation(async (url, init) => new URL(url).pathname === '/status'
+    ? { ok: true, status: 200, json: async () => ({ inputs: [input], browserPreferenceRequest: request }) }
+    : original(url, init));
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const write = h.local.set.getMockImplementation()!;
+  h.local.set.mockImplementation(async value => { if ('renderStreamEnabled' in value) await held; await write(value); });
+  try {
+    await h.maintain();
+    expect(h.sendMessage).toHaveBeenCalledWith(8, expect.objectContaining({ type: 'clf-desktop-input', id: firstId }));
+    await h.maintain();
+    expect(h.local.set.mock.calls.filter(([value]) => 'renderStreamEnabled' in value)).toHaveLength(1);
+    expect(h.fetch.mock.calls.filter(([url]) => new URL(url).pathname === '/browser/preferences')).toHaveLength(0);
+  } finally { release(); }
+  await vi.waitFor(() => expect(h.fetch.mock.calls.filter(([url]) => new URL(url).pathname === '/browser/preferences')).toHaveLength(1));
+});
+
+it('keeps a stalled repair owned while an unrelated input proceeds', async () => {
+  const input = { id: firstId, conversationId: secondId };
+  const h = await worker([input]);
+  h.tabs.push({ id: 7, url: `https://chatgpt.com/c/${firstId}` }, { id: 8, url: `https://chatgpt.com/c/${secondId}` });
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const original = h.fetch.getMockImplementation()!;
+  h.fetch.mockImplementation(async (url, init) => {
+    const pathname = new URL(url).pathname;
+    if (pathname === '/repairs/claim') { await held; return { ok: true, status: 200, json: async () => ({ allowed: true }) }; }
+    if (pathname === '/status') return { ok: true, status: 200, json: async () => ({ inputs: [input], repairs: [{ conversationId: firstId, token: 'held-repair', requiresClaim: true }] }) };
+    return original(url, init);
+  });
+  try {
+    await h.maintain();
+    expect(h.sendMessage).toHaveBeenCalledWith(8, expect.objectContaining({ type: 'clf-desktop-input', id: firstId }));
+    await h.maintain();
+    expect(h.fetch.mock.calls.filter(([url]) => new URL(url).pathname === '/repairs/claim')).toHaveLength(1);
+    expect(h.reload).not.toHaveBeenCalled();
+  } finally { release(); }
+  await vi.waitFor(() => expect(h.reload).toHaveBeenCalledExactlyOnceWith(7));
+});
+
 type Tab = { id: number; url?: string; pendingUrl?: string; windowId?: number; active?: boolean; pinned?: boolean };
 async function worker(inputs: Array<{ id: string; conversationId: string | null; directTurn?: { id: string; startedAt: number }; supersededConversationId?: string; project?: string; branch?: { conversationId: string; messageId: string } }>, modelCatalogRequest?: { nonce: string; expiresAt: number }, priorLocal: Record<string, unknown> = {}, priorSession: Record<string, unknown> = {}, rendered?: Set<number>, hooks: { revoke?: () => Promise<void> } = {}) {
   const tabs: Tab[] = [];
@@ -645,6 +691,24 @@ describe('one browser maintenance flight per desktop outbox publication', () => 
     expect(h.sendMessage.mock.calls.some(([id, message]) => id === 7 && message.type === 'clf-prepare-desktop-input')).toBe(false);
     expect(h.create).toHaveBeenCalledWith(expect.objectContaining({
       url: `https://chatgpt.com/g/${project}/project?cos-input=${firstId}#cos-input=${firstId}` }));
+  });
+
+  it.each(['correct', 'root', 'other-project'] as const)('adopts an OS-started marked Project tab only on its exact native surface (%s)', async kind => {
+    const project = `g-p-${'e'.repeat(32)}`;
+    const h = await worker([{ id: firstId, conversationId: null, project }]);
+    const path = kind === 'root' ? '/' : `/g/${kind === 'correct' ? project : `g-p-${'f'.repeat(32)}`}/project`;
+    h.tabs.push({ id: 7, url: `https://chatgpt.com${path}?cos-input=${firstId}#cos-input=${firstId}`, status: 'complete' } as never);
+    await h.maintain();
+    await h.maintain();
+    const offers = h.sendMessage.mock.calls.filter(([, message]) => message.type === 'clf-desktop-input');
+    if (kind === 'correct') {
+      expect(h.create).not.toHaveBeenCalled();
+      expect(offers.some(([id, message]) => id === 7 && message.project === project)).toBe(true);
+    } else {
+      expect(offers.some(([id]) => id === 7)).toBe(false);
+      expect(h.create).toHaveBeenCalledTimes(1);
+      expect(h.create).toHaveBeenCalledWith(expect.objectContaining({ url: `https://chatgpt.com/g/${project}/project?cos-input=${firstId}#cos-input=${firstId}` }));
+    }
   });
 
   it.each(['home', 'catalog'])('protects a hidden %s before preparing and offering its first input', async surface => {
@@ -1280,6 +1344,7 @@ describe('one browser maintenance flight per desktop outbox publication', () => 
     await h.desktopInput({ id: firstId, owner: kind === 'wrong owner' ? '7:other:1' : '7:selection-page:1',
       conversationId: kind === 'existing' ? secondId : null, authorize: true, selectionCatalog }, sender, source);
     const call = h.fetch.mock.calls.find(([url]) => new URL(String(url)).pathname === '/input/claim');
+    if (kind === 'wrong owner') { expect(call).toBeUndefined(); return; }
     expect(call).toBeTruthy();
     expect(JSON.parse(String(call?.[1]?.body)).selectionCatalog).toEqual(kind === 'owned' ? selectionCatalog : undefined);
   });
@@ -1295,6 +1360,7 @@ describe('one browser maintenance flight per desktop outbox publication', () => 
     let offered = true;
     h.fetch.mockImplementation(async (input) => ({ ok: true, status: 200, json: async () => {
       if (new URL(input).pathname === '/hello') return { app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, compatible: true, paired: true };
+      if (new URL(input).pathname !== '/status') return { ok: true };
       const placement = offered ? { id: firstId, background: true, model: 'gpt-5.6-sol', reasoningEffort: 'medium' } : null;
       offered = false;
       return { ok: true, placement, inputs: [], background: true };
@@ -1315,6 +1381,7 @@ describe('one browser maintenance flight per desktop outbox publication', () => 
     let offered = true, live = true;
     h.fetch.mockImplementation(async input => ({ ok: true, status: 200, json: async () => {
       if (new URL(input).pathname === '/hello') return { app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, compatible: true, paired: true };
+      if (new URL(input).pathname !== '/status') return { ok: true };
       const placement = offered ? { id: firstId, background: true } : null; offered = false;
       return { ok: true, placement, commandIds: live ? [firstId] : [], inputs: [], background: true };
     } }));
@@ -2001,6 +2068,9 @@ describe('one browser maintenance flight per desktop outbox publication', () => 
     await h.maintain();
     await vi.waitFor(() => expect(h.create).toHaveBeenCalledTimes(1));
     expect(h.tabs[0]!.pendingUrl).toBe(`https://chatgpt.com/?cos-model-catalog=${firstId}`);
+    // Creation precedes the durable election receipt; wait for the original
+    // flight before simulating the next maintenance pass.
+    await h.inspectModels(request, true);
     let finish!: () => void;
     h.sendMessage.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve({ ok: true, ready: true }); }));
     await h.maintain();
@@ -2055,6 +2125,26 @@ describe('one browser maintenance flight per desktop outbox publication', () => 
     await h.maintain();
     expect(h.create).toHaveBeenCalledTimes(1);
     expect(h.tabs).toHaveLength(1);
+  });
+
+  it('does not lose a concurrent wake when Chrome rejects one opening', async () => {
+    const h = await worker([{ id: firstId, conversationId: null }, { id: secondId, conversationId: null }]);
+    let entered!: () => void, fail!: () => void;
+    const reached = new Promise<void>(resolve => { entered = resolve; });
+    h.create.mockImplementationOnce(() => new Promise((_resolve, reject) => {
+      fail = () => reject(new Error('ambiguous creation')); entered();
+    }));
+    const first = h.maintain();
+    await reached;
+    const wake = (h.maintain as (woken: boolean) => Promise<void>)(true);
+    expect(wake).toBe(first);
+    fail();
+    await wake;
+    expect(h.create).toHaveBeenCalledTimes(2);
+    expect(h.tabs).toHaveLength(1);
+    expect(new URL(h.tabs[0]!.pendingUrl!).searchParams.get('cos-input')).toBe(secondId);
+    await h.maintain();
+    expect(h.create).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -2208,6 +2298,67 @@ it.each(['declined', 'unreachable'] as const)('retries a %s desktop input offer 
   } finally {
     vi.useRealTimers();
   }
+});
+
+it('re-offers the exact elected input after a silent IPC reply without opening or flooding tabs', async () => {
+  vi.useFakeTimers();
+  try {
+    const inputs = [{ id: firstId, conversationId: secondId }];
+    const h = await worker(inputs);
+    h.tabs.push({ id: 7, url: `https://chatgpt.com/c/${secondId}` });
+    let attempts = 0, late!: (reply: { ok: boolean }) => void;
+    h.sendMessage.mockImplementation(async (_id, message) => {
+      if (message.type !== 'clf-desktop-input') return { ok: true };
+      expect(message.id).toBe(firstId);
+      expect(message.conversationId).toBe(secondId);
+      if (++attempts === 1) return new Promise(resolve => { late = resolve; });
+      if (attempts === 2) return { ok: false };
+      inputs.length = 0;
+      return { ok: true };
+    });
+    await h.maintain();
+    await h.maintain();
+    expect(attempts).toBe(1);
+    await vi.advanceTimersByTimeAsync(9_100);
+    expect(attempts).toBe(2);
+    late({ ok: true }); // an obsolete reply must not clear the newer retry
+    await vi.advanceTimersByTimeAsync(2_100);
+    expect(attempts).toBe(3);
+    expect(h.create).not.toHaveBeenCalled();
+    expect(h.localSaved.inputOpenings).toMatchObject({ [firstId]: { tab: 7 } });
+  } finally { vi.useRealTimers(); }
+});
+
+it('delivers input while optional placement and connector cache writes are stalled, then persists the newest placement', async () => {
+  const inputs = [{ id: firstId, conversationId: secondId }];
+  const h = await worker(inputs);
+  h.tabs.push({ id: 7, url: `https://chatgpt.com/c/${secondId}` });
+  let placement = 'group';
+  h.fetch.mockImplementation(async request => ({ ok: true, status: 200, json: async () => new URL(request).pathname === '/hello'
+    ? { app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, compatible: true, paired: true }
+    : { inputs: [...inputs], backgroundPlacement: placement, connectorNames: { core: 'Chat On Steroids Core (Renamed)', desktop: 'Chat On Steroids Desktop', plugins: 'Chat On Steroids Plugins' },
+        connectorApps: { core: [{ appId: 'asdk_app_test', name: 'Core' }] } } }));
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const writes: unknown[] = [];
+  h.local.set.mockImplementation(async value => {
+    const row = value as Record<string, unknown>;
+    if ('backgroundPlacement' in row || 'connectorNames' in row || 'connectorApps' in row) {
+      writes.push(row);
+      await held;
+    }
+    Object.assign(h.localSaved, row);
+  });
+  try {
+    await h.maintain();
+    expect(h.sendMessage.mock.calls.some(([tab, message]) => tab === 7 && message.type === 'clf-desktop-input')).toBe(true);
+    expect(writes).toEqual(expect.arrayContaining([expect.objectContaining({ connectorNames: expect.any(Object) }), expect.objectContaining({ connectorApps: expect.any(Object) })]));
+    placement = 'window';
+    await h.maintain();
+    expect(writes.filter(row => 'backgroundPlacement' in (row as object))).toEqual([{ backgroundPlacement: 'group' }]);
+  } finally { release(); }
+  await vi.waitFor(() => expect(h.localSaved.backgroundPlacement).toBe('window'));
+  expect(h.create).not.toHaveBeenCalled();
 });
 
 it('cancels a pending fast retry before it fires once the input is retired', async () => {

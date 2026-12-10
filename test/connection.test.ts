@@ -159,6 +159,24 @@ describe('connection surface state', () => {
     vi.resetModules();
   });
 
+  it('retains connection intent on shutdown but clears it on explicit Disconnect', async () => {
+    const connection = await import('../src/main/connection.js');
+    const intent = vi.fn();
+    connection.onReinstallConnectionIntent(intent);
+    await connection.connect();
+    expect(intent).toHaveBeenCalledWith('default', true);
+    const oldReport = mocks.reports.get('core')!;
+    intent.mockClear();
+    await connection.disconnect();
+    oldReport({ state: 'connected', detail: 'Late report' });
+    expect(intent.mock.calls).toEqual([['default', false]]);
+    await connection.connect();
+    expect(intent).toHaveBeenCalledWith('default', true);
+    intent.mockClear();
+    await connection.shutdownConnection();
+    expect(intent).not.toHaveBeenCalled();
+  });
+
   it.each(['offline', 'auth-failed', 'tunnel-unavailable'])('notifies once when an established tunnel reports %s, and re-arms only on connected', async state => {
     vi.useFakeTimers();
     const connection = await import('../src/main/connection.js');

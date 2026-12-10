@@ -10,7 +10,7 @@ import { afterEach, expect, vi } from 'vitest';
 import { DEFAULT_GOAL_SYSTEM_PROMPT } from '../src/shared/goal.js';
 import { defaultAppearance } from '../src/shared/appearance.js';
 import { prependUserPrompt } from '../src/shared/user-prompt.js';
-import type { Handoff, SessionEvent, SessionSummary } from '../src/shared/session.js';
+import type { Handoff, SessionEvent, SessionSummary, SwarmState } from '../src/shared/session.js';
 import { BOOKMARK_EXCERPT_MAX } from '../src/shared/session.js';
 import type { InputArgs, InputEntry } from '../src/main/session/input.js';
 import type { LocalProject } from '../src/shared/projects.js';
@@ -226,6 +226,7 @@ export async function boot(events: SessionEvent[], selectExisting = true, paused
   const bootOptions = options;
   const live = { events: [...events], inputs: [] as InputEntry[], sent: [] as InputArgs[], automation: 'off', controlCalls: [] as Array<{ id: string; action: string }>, compacting: false, finishHeld: true };
   let sessionListener: (change?: unknown) => void = () => undefined;
+  let swarmListener: (state: SwarmState) => void = () => undefined;
   let writeSessionListener: (id: string) => void = () => undefined;
   let backgroundProcessListener: () => void = () => undefined;
   let backgroundProcesses: Array<{ processId: number; incarnation: number; command: string; startedAt: number; tty: boolean }> = [];
@@ -249,7 +250,7 @@ export async function boot(events: SessionEvent[], selectExisting = true, paused
       onTaskProgress: (listener: (progress: any) => void) => { taskProgressListeners.add(listener); return () => taskProgressListeners.delete(listener); },
       draftGoalOpening: (text: string) => ok({ reply: `Start: ${text}`, model: 'fixture' }),
       onLogEntry: () => () => undefined,
-      onSwarmChanged: () => () => undefined,
+      onSwarmChanged: (listener: (state: SwarmState) => void) => { swarmListener = listener; return () => undefined; },
       onSessionChanged: (fn: any) => {
         sessionListener = fn;
         return () => undefined;
@@ -355,6 +356,7 @@ export async function boot(events: SessionEvent[], selectExisting = true, paused
     // This fixture serves one shared `live.events` for every session id, so a recorder write
     // changes every transcript it can show. Payload-less pushes are catalog/control only.
     notifySession: () => sessionListener({ allTranscripts: true }),
+    publishSwarm: (state: SwarmState) => swarmListener(state),
     writeSession: (id: string) => writeSessionListener(id),
     progress: (value: any) => { for (const listener of taskProgressListeners) listener(value); },
     resolveBackgroundStop: () => { const resolve = resolveBackgroundStop; resolveBackgroundStop = null; resolve?.(); },

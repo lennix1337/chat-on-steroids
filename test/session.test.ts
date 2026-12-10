@@ -115,6 +115,60 @@ const evidence = (patch: Partial<ReturnType<typeof emptyEvidence>> = {}) => ({ .
 // ------------------------------------------------------------------- store
 
 describe('session store', () => {
+  it('preserves the previously committed shard when a replacement cannot be synced', async () => {
+    const session = await createSession({ title: 'canonical sync failure' });
+    const row = { kind: 'assistant_message' as const, source: 'extension' as const, time: 100,
+      messageId: 'sync-failure', final: false, message: { text: 'prior', chars: 5, truncated: false } };
+    const original = await upsertMessageEvent(session.id, row);
+    await flushSessions();
+    const folder = path.join(sessionsRoot(), session.id, 'messages');
+    const [name] = await fs.readdir(folder);
+    const target = path.join(folder, name!);
+    const prior = await fs.readFile(target);
+    const realOpen = fs.open.bind(fs);
+    const open = vi.spyOn(fs, 'open').mockImplementation(async (...args) => {
+      const handle = await realOpen(...args);
+      if (typeof args[0] === 'string' && args[0].startsWith(folder + path.sep) && args[1] === 'w') {
+        vi.spyOn(handle, 'sync').mockRejectedValueOnce(new Error('sync failed'));
+      }
+      return handle;
+    });
+    try {
+      await expect(upsertMessageEvent(session.id, { ...row, message: { text: 'replacement', chars: 11, truncated: false } }))
+        .rejects.toThrow('sync failed');
+    } finally {
+      open.mockRestore();
+    }
+    expect(await fs.readFile(target)).toEqual(prior);
+    expect(await fs.readdir(folder)).toEqual([name]);
+    resetSessionStoreForTests();
+    expect(await readEvents(session.id)).toEqual([expect.objectContaining(original.event)]);
+  });
+
+  it('retains zero-filled damaged shards and journal lines without inventing their contents', async () => {
+    const session = await createSession({ title: 'zero-filled crash damage' });
+    const lost = await upsertMessageEvent(session.id, { kind: 'assistant_message', source: 'extension', time: 100,
+      messageId: 'lost-shard', final: true, message: { text: 'lost', chars: 4, truncated: false } });
+    const kept = await appendEvent(session.id, { kind: 'note', source: 'app', time: 101,
+      message: { text: 'kept', chars: 4, truncated: false } });
+    await flushSessions();
+    const folder = path.join(sessionsRoot(), session.id);
+    const shard = path.join(folder, 'messages', createHash('sha256').update(`assistant_message\u0000${lost.event.messageId}`).digest('hex') + '.json');
+    const zeroShard = Buffer.alloc((await fs.stat(shard)).size);
+    await fs.writeFile(shard, zeroShard);
+    const journal = path.join(folder, 'events.jsonl');
+    await fs.appendFile(journal, Buffer.concat([Buffer.alloc(18371), Buffer.from('\n')]));
+    const damagedJournal = await fs.readFile(journal);
+    resetSessionStoreForTests();
+    const events = await readEvents(session.id);
+    expect(events).toContainEqual(expect.objectContaining(kept));
+    expect(events.some(event => event.seq === lost.event.seq)).toBe(false);
+    expect(await fs.readFile(shard)).toEqual(zeroShard);
+    expect(await fs.readFile(journal)).toEqual(damagedJournal);
+    expect(getLog().some(entry => entry.message.includes(`session ${session.id}: ignored unreadable canonical message shard`))).toBe(true);
+    expect(getLog().some(entry => entry.message.includes(`session ${session.id}: skipped 1 unreadable event line(s)`))).toBe(true);
+  });
+
   it('reports the same unreadable recent event only once until the journal recovers or worsens (#1269)', async () => {
     const session = await createSession({ title: 'damaged recent journal', conversationId: 'recent-warning-test' });
     await appendEvent(session.id, { time: 100, source: 'extension', kind: 'turn_start', turnId: 'known-good' });

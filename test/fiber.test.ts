@@ -16,6 +16,7 @@
  */
 
 import { promises as fs } from 'node:fs';
+import { webcrypto } from 'node:crypto';
 import path from 'node:path';
 import { JSDOM } from 'jsdom';
 import { beforeAll, describe, expect, it } from 'vitest';
@@ -46,6 +47,80 @@ interface Descriptor {
 // ------------------------------------------------------------------ fixtures
 
 const THREAD = 'f0f00004-1111-4111-8111-111111111111';
+
+it('requires the native rename target in the active account history and returns only an opaque scope', async () => {
+  const accountA = '11111111-1111-4111-8111-111111111111';
+  const accountB = '22222222-2222-4222-8222-222222222222';
+  const person = 'user-ABCDEFGHIJKLMNOPQRSTUVWX';
+  const dom = new JSDOM('<nav data-app-navigation-rail><button aria-haspopup="menu"></button></nav>',
+    { url: 'https://chatgpt.com/c/' + THREAD, runScripts: 'outside-only' });
+  try {
+    const page = dom.window;
+    const button = page.document.querySelector('button')! as unknown as Record<string, unknown>;
+    let context = { accountId: accountA, userId: person, email: 'private@example.test' };
+    button['__reactFiber$fixture'] = { return: null, get dependencies() { return { firstContext: { memoizedValue: context } }; } };
+    const history = { accountId: accountA, chats: Promise.resolve<{ items: Array<{ id: string; workspace_id: string | null }> }>(
+      { items: [{ id: THREAD, workspace_id: null }] }) };
+    const pageRecord = page as unknown as Record<string, unknown>;
+    pageRecord.__reactRouterDataRouter = { state: { loaderData: { 'authenticated-layout.route': { sidebarHistory: history } } } };
+    Object.defineProperty(page.crypto, 'subtle', { value: webcrypto.subtle });
+    pageRecord.TextEncoder = TextEncoder;
+    let respond: (proof: unknown) => void;
+    page.postMessage = (message: { source?: string; proof?: unknown }) => {
+      if (message?.source === 'clf-rename-account-reply') respond(message.proof);
+    };
+    page.eval(source);
+    const proof = () => new Promise(resolve => {
+      respond = resolve;
+      page.dispatchEvent(new page.MessageEvent('message', { source: page as unknown as Window,
+        data: { source: 'clf-rename-account-ask', nonce: 'account-proof', conversationId: THREAD } }));
+    });
+    const first = await proof();
+    expect(first).toEqual({ accountKey: expect.stringMatching(/^[a-f0-9]{64}$/) });
+    expect(JSON.stringify(first)).not.toContain(person);
+    expect(JSON.stringify(first)).not.toContain(accountA);
+
+    history.chats = Promise.resolve({ items: [{ id: THREAD, workspace_id: accountA }] });
+    await expect(proof()).resolves.toEqual({ reason: 'workspace-chat' });
+    context = { ...context, accountId: accountB };
+    await expect(proof()).resolves.toEqual({ reason: 'account-mismatch' });
+    history.accountId = accountB;
+    history.chats = Promise.resolve({ items: [] });
+    await expect(proof()).resolves.toEqual({ reason: 'account-unconfirmed' });
+
+    const row = page.document.createElement('div');
+    row.setAttribute('role', 'group');
+    row.setAttribute('data-sidebar-archive-chatgpt-id', THREAD);
+    row.getClientRects = () => ({ length: 1 }) as DOMRectList;
+    page.document.body.append(row);
+    const scope = {
+      key: 'chatgpt:' + accountA,
+      memoizedProps: { accountKey: 'chatgpt:' + accountA, isPeek: false, isPreview: false },
+      return: null
+    };
+    const chat = { id: THREAD, workspace_id: null as string | null, is_temporary_chat: false };
+    (row as unknown as Record<string, unknown>)['__reactFiber$fixture'] = {
+      return: { memoizedProps: { conversationId: THREAD, conversation: chat }, return: scope }
+    };
+    await expect(proof()).resolves.toEqual({ reason: 'account-mismatch' });
+
+    scope.key = scope.memoizedProps.accountKey = 'chatgpt:' + accountB;
+    const fresh = await proof();
+    expect(fresh).toEqual({ accountKey: expect.stringMatching(/^[a-f0-9]{64}$/) });
+    expect(fresh).not.toEqual(first);
+
+    // The native editor replaces the link, while the owning row and account stay mounted.
+    row.append(page.document.createElement('input'));
+    await expect(proof()).resolves.toEqual(fresh);
+    const duplicate = row.cloneNode() as HTMLDivElement;
+    duplicate.getClientRects = row.getClientRects;
+    page.document.body.append(duplicate);
+    await expect(proof()).resolves.toEqual({ reason: 'account-unconfirmed' });
+    duplicate.remove();
+    chat.workspace_id = accountB;
+    await expect(proof()).resolves.toEqual({ reason: 'workspace-chat' });
+  } finally { dom.window.close(); }
+});
 /**
  * The connector name the live page actually holds, taken from a real conversation.
  *
@@ -251,6 +326,7 @@ interface TurnEvidence {
   endMessageId?: string | null;
   terminalWithoutFinal?: boolean;
   messagesComplete?: boolean;
+  trace?: import('../src/shared/turn-trace').TurnTrace;
   calls: TurnCall[];
   codeModeCalls?: Array<{ messageId: string; requestId: string | null; answered: boolean }>;
   requests?: Array<{ requestId: string; messageId: string | null; createTime: number | null }>;
@@ -585,8 +661,8 @@ describe('reading a row out of the page', () => {
       const ids = result.turns[0]!.messages.map(message => message.rawMessageId);
       expect(ids.slice(0, 2), `${work} updates`).toEqual(['search-user', 'interim-0']);
       expect(ids.at(-1)).toBe('search-final');
-      // The 297 calls and the updates share the 400 working rows read per turn.
-      expect(ids.filter(id => id.startsWith('interim-')).length).toBe(Math.min(work, 400 - calls.length));
+      // Tool traffic must not consume the public prose budget.
+      expect(ids.filter(id => id.startsWith('interim-')).length).toBe(work);
       expect(result.turns[0]).toMatchObject({ endMessageId: 'search-final' });
     }
   });
@@ -1931,7 +2007,8 @@ describe('what may leave the page', () => {
         ],
         rendered: ['Done']
       }]);
-      expect(overRows.turns[0]!.messagesComplete).toBe(false);
+      expect(overRows.turns[0]!.messagesComplete).toBe(true);
+      expect(overRows.turns[0]!.messages).toEqual(expect.arrayContaining([expect.objectContaining({ rawMessageId: 'interim-cut', rawText: 'Cut past row limit' })]));
 
       const overBudget = await scan([], [{
         id: 'search-over-budget',
@@ -1952,6 +2029,27 @@ describe('what may leave the page', () => {
         rendered: ['Done']
       }]);
       expect(overBudget.turns[0]!.messagesComplete).toBe(false);
+      expect(overBudget.turns[0]!.messages).toEqual(expect.arrayContaining([expect.objectContaining({ rawMessageId: 'interim-big-19' })]));
+    });
+
+    it('keeps live commentary and recent tool calls past the shell working-row limit', async () => {
+      const result = await scan([], [{
+        id: 'shell-long-live', messages: [], renderer: 'shell', viewStatus: 'working',
+        viewItems: [
+          { type: 'user-message', messageId: 'question', message: 'Question' },
+          { type: 'chatgpt-reasoning-group', items: [
+            ...Array.from({ length: 405 }, (_, index) => ({ type: 'mcp-tool-call', callId: `call-${index}`, invocation: { server: APP, tool: `${LINK}/read` } })),
+            { type: 'assistant-message', messageId: 'live-commentary', phase: 'commentary', content: 'Still working', completed: false }
+          ] }
+        ]
+      }]);
+      expect(result.turns[0]!.messages).toEqual(expect.arrayContaining([expect.objectContaining({ rawMessageId: 'live-commentary', rawText: 'Still working' })]));
+      expect(result.turns[0]!.calls).toEqual(expect.arrayContaining([expect.objectContaining({ messageId: 'call-404' })]));
+      expect(result.turns[0]!.trace).toEqual(expect.arrayContaining([
+        expect.objectContaining({ kind: 'call', id: 'call-404' }),
+        expect.objectContaining({ kind: 'say', id: 'live-commentary', text: 'Still working' })
+      ]));
+      expect(result.turns[0]!.endMessageId).toBeNull();
     });
   });
 });

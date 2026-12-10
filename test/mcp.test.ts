@@ -46,13 +46,14 @@ import {
   onSpawnRequest,
   onSwarmPersistNow,
   resetAgentsForTests,
+  snapshotSwarm,
   spawn
 } from '../src/main/agents.js';
 import { resetWorkspaces, setWorkspaceFor } from '../src/main/workspace.js';
 import { DEFAULT_CAPABILITIES, type Capabilities, type Root } from '../src/shared/types.js';
 import { foldProgress, type ToolOutcome } from '../src/shared/session.js';
 import { emptyEvidence, inFlightMcpRequests, noteExec, noteOutcome, runInCallContext, type CallContext } from '../src/main/mcp/call-context.js';
-import { observeRequestCorrelation, requestCorrelation } from '../src/main/session/correlation.js';
+import { awaitingRequestCorrelation, observeRequestCorrelation, requestCorrelation } from '../src/main/session/correlation.js';
 import { WINDOWS_COMPUTER_METHODS, WINDOWS_COMPUTER_READ_METHODS } from '../src/shared/windows-computer.js';
 import { BROWSER_TOOLS, BROWSER_READ_TOOLS } from '../src/shared/browser-control.js';
 import { resetBlockedChatsForTests, setChatBlocked } from '../src/main/session/blocked-chats.js';
@@ -892,6 +893,173 @@ describe('surface boundaries', () => {
       providerSessionAnchor: anchor });
   });
 
+  it('keeps an agents family across ChatGPT MCP requests using only the provider-session principal', async () => {
+    const { getLog } = await import('../src/main/logger.js');
+    everything();
+    resetAgentsForTests();
+    onSwarmPersistNow(async () => undefined);
+    onSpawnRequest(() => undefined);
+    getConfig().multiAgent.enabled = true;
+    getConfig().multiAgent.maxWorkers = 3;
+    getConfig().multiAgent.allowUnattributedCalls = false;
+    const before = getLog().length;
+    const session = 'opaque-private-desktop-session';
+    const subject = 'opaque-private-desktop-subject';
+    const send = (requestId: string, arguments_: Record<string, unknown>, userAgent: string) => rawPost(endpoint.urls.core,
+      JSON.stringify({ jsonrpc: '2.0', id: nextId++, method: 'tools/call', params: { name: 'agents', arguments: arguments_, _meta: {
+        'openai/session': session, 'openai/subject': subject, 'openai/userAgent': userAgent
+      } } }), { 'x-request-id': requestId });
+
+    const spawnedResponse = await send('provider-diagnostic-spawn', { action: 'spawn', workers: [{ task: 'Read the parser' }] },
+      'ChatGPT/26.1120.50957 (Linux; x86_64)');
+    expect(spawnedResponse.status).toBe(200);
+    const spawnedBody = decode(spawnedResponse);
+    expect(failed({ body: spawnedBody })).toBe(false);
+    expect(JSON.stringify(spawnedBody)).not.toContain('AGENTS_NO_CHAT');
+    const runId = spawnedBody.result?.structuredContent?.run_id;
+    expect(runId).toBeTruthy();
+
+    // A new request id and a different best-effort userAgent hint still belong to the same
+    // provider session. The hint is diagnostic only and never part of the owner key.
+    const statusResponse = await send('provider-diagnostic-status', { action: 'status' }, 'Codex/1.0');
+    expect(failed({ body: decode(statusResponse) })).toBe(false);
+    expect(decode(statusResponse).result?.structuredContent).toMatchObject({
+      run_id: runId, self: 'prime', identity_mode: 'provider-session', conversation_id_available: false
+    });
+
+    // A second conversation under the same anonymized user cannot inspect this family.
+    const foreign = await rawPost(endpoint.urls.core, JSON.stringify({ jsonrpc: '2.0', id: nextId++, method: 'tools/call',
+      params: { name: 'agents', arguments: { action: 'status' }, _meta: {
+        'openai/session': 'another-private-session', 'openai/subject': subject, 'openai/userAgent': 'ChatGPT/1.0'
+      } } }), { 'x-request-id': 'provider-diagnostic-foreign' });
+    expect(failed({ body: decode(foreign) })).toBe(false);
+    expect(decode(foreign).result?.structuredContent).toMatchObject({
+      run_id: null, self: null, identity_mode: 'provider-session', conversation_id_available: false
+    });
+    expect(JSON.stringify(decode(foreign).result?.structuredContent)).not.toContain('Read the parser');
+
+    const lines = getLog().slice(before).filter(row => row.message.startsWith('MCP agents identity diagnostic:')).map(row => row.message);
+    expect(lines.length).toBeGreaterThanOrEqual(3);
+    expect(lines[0]).toContain('surface=core request_id=present openai_session=present openai_subject=present');
+    expect(lines[0]).toContain('provider_key=valid user_agent_hint=chatgpt');
+    expect(lines[1]).toContain('provider_key=valid user_agent_hint=codex');
+    expect(lines[0]).toContain('provider session is a scoped principal, not a transcript mapping');
+    for (const raw of [session, subject, 'provider-diagnostic-spawn', 'provider-diagnostic-status']) {
+      expect(lines.join('\n')).not.toContain(raw);
+    }
+    expect(requestCorrelation('provider-diagnostic-spawn')).toBeNull();
+    expect(requestCorrelation('provider-diagnostic-status')).toBeNull();
+    resetAgentsForTests();
+  });
+
+  it('makes an unproven provider-session call wait for page proof while worker chats exist', async () => {
+    everything();
+    resetAgentsForTests();
+    onSwarmPersistNow(async () => undefined);
+    onSpawnRequest(() => undefined);
+    getConfig().multiAgent.enabled = true;
+    getConfig().multiAgent.maxWorkers = 3;
+    getConfig().multiAgent.allowUnattributedCalls = false;
+    const call = (requestId: string, session: string, arguments_: Record<string, unknown>) => rawPost(endpoint.urls.core,
+      JSON.stringify({ jsonrpc: '2.0', id: nextId++, method: 'tools/call', params: { name: 'agents', arguments: arguments_, _meta: {
+        'openai/session': session, 'openai/subject': 'race-subject'
+      } } }), { 'x-request-id': requestId });
+
+    // A desktop prime with no page owns a family and one worker, which is a ChatGPT web chat.
+    const spawned = decode(await call('race-desktop-spawn', 'race-desktop-session', { action: 'spawn', workers: [{ task: 'Inspect' }] }));
+    const runId = spawned.result?.structuredContent?.run_id;
+    expect(runId).toBeTruthy();
+    expect(bindConversation('worker-1', 'race-worker-chat', runId)).toBe(true);
+    const workerSession = await createSession({ conversationId: 'race-worker-chat' });
+
+    // The worker's own page proves its request only after the call has arrived. The call must
+    // wait for that proof instead of turning the worker's host session into a second prime.
+    const pending = call('race-worker-spawn', 'race-worker-session', { action: 'spawn', workers: [{ task: 'Nested' }] });
+    // Publish the proof only once the call is waiting for it, so the old code (which never waits)
+    // cannot pass by receiving an already proven request.
+    await vi.waitFor(() => expect(awaitingRequestCorrelation('race-worker-spawn')).toBe(true), { timeout: 10_000, interval: 10 });
+    observeRequestCorrelation({ requestId: 'race-worker-spawn', conversationId: 'race-worker-chat', sessionId: workerSession.id,
+      messageId: 'race-worker-message', tool: 'agents', observedAt: Date.now() });
+    const body = decode(await pending);
+    expect(body.result?.structuredContent?.became_prime).not.toBe(true);
+    expect(JSON.stringify(body)).not.toContain('This OpenAI provider session is now the prime owner');
+    expect(snapshotSwarm()?.activeRuns).toHaveLength(1);
+    expect(snapshotSwarm()?.activeRuns?.[0]?.runId).toBe(runId);
+    resetAgentsForTests();
+  });
+
+  it.each([false, true])('refuses an unproven provider-session spawn while another family has active workers (unattributed calls allowed: %s)', async (allowUnattributed) => {
+    everything();
+    resetAgentsForTests();
+    onSwarmPersistNow(async () => undefined);
+    onSpawnRequest(() => undefined);
+    getConfig().multiAgent.enabled = true;
+    getConfig().multiAgent.maxWorkers = 3;
+    // Allowed, an unproven request could otherwise own a family of its own: the key must not fall back to it.
+    getConfig().multiAgent.allowUnattributedCalls = allowUnattributed;
+    // Each variant needs ids of its own: page proof from the first run would otherwise already be there.
+    const tag = allowUnattributed ? 'open' : 'closed';
+    const call = (requestId: string | null, session: string, arguments_: Record<string, unknown>) => rawPost(endpoint.urls.core,
+      JSON.stringify({ jsonrpc: '2.0', id: nextId++, method: 'tools/call', params: { name: 'agents', arguments: arguments_, _meta: {
+        'openai/session': session, 'openai/subject': `timeout-subject-${tag}`
+      } } }), requestId ? { 'x-request-id': requestId } : {});
+    const spawned = decode(await call(`timeout-desktop-spawn-${tag}`, `timeout-desktop-session-${tag}`, { action: 'spawn', workers: [{ task: 'Inspect' }] }));
+    const runId = spawned.result?.structuredContent?.run_id;
+    expect(bindConversation('worker-1', `timeout-worker-chat-${tag}`, runId)).toBe(true);
+    const workerSession = await createSession({ conversationId: `timeout-worker-chat-${tag}` });
+
+    // Even after a page-proven call of the worker tied one host session to its chat, the same chat
+    // can call through another Setup profile with another key, which nothing distinguishes from a
+    // desktop conversation. So any unknown key stays on the page-proof path while workers are active.
+    const statusCall = call(`timeout-worker-status-${tag}`, `timeout-worker-session-${tag}`, { action: 'status' });
+    await vi.waitFor(() => expect(awaitingRequestCorrelation(`timeout-worker-status-${tag}`)).toBe(true), { timeout: 10_000, interval: 10 });
+    observeRequestCorrelation({ requestId: `timeout-worker-status-${tag}`, conversationId: `timeout-worker-chat-${tag}`, sessionId: workerSession.id,
+      messageId: `timeout-worker-status-message-${tag}`, tool: 'agents', observedAt: Date.now() });
+    expect(failed({ body: decode(await statusCall) })).toBe(false);
+
+    // The worker through another profile (a key never seen), whose page never proves this call: it
+    // waits for proof, stops when the evidence window expires, and is refused.
+    const refusedCall = call(`timeout-worker-spawn-${tag}`, `timeout-worker-other-profile-${tag}`, { action: 'spawn', workers: [{ task: 'Nested' }] });
+    await vi.waitFor(() => expect(awaitingRequestCorrelation(`timeout-worker-spawn-${tag}`)).toBe(true), { timeout: 10_000, interval: 10 });
+    const refused = decode(await refusedCall);
+    expect(failed({ body: refused })).toBe(true);
+    expect(JSON.stringify(refused)).toContain('UNIDENTIFIED_CALLER');
+    expect(snapshotSwarm()?.activeRuns).toHaveLength(1);
+
+    // The worker's own, page-proven key on a call with no request id at all: refused too.
+    const bare = decode(await call(null, `timeout-worker-session-${tag}`, { action: 'spawn', workers: [{ task: 'Nested' }] }));
+    expect(failed({ body: bare })).toBe(true);
+    expect(JSON.stringify(bare)).not.toContain('This OpenAI provider session is now the prime owner');
+    expect(snapshotSwarm()?.activeRuns).toHaveLength(1);
+
+    // A second desktop conversation is indistinguishable, so it waits too: it can read but not spawn.
+    const secondCall = call(`timeout-second-desktop-status-${tag}`, `timeout-second-desktop-session-${tag}`, { action: 'status' });
+    await vi.waitFor(() => expect(awaitingRequestCorrelation(`timeout-second-desktop-status-${tag}`)).toBe(true), { timeout: 10_000, interval: 10 });
+    const second = decode(await secondCall);
+    expect(failed({ body: second })).toBe(false);
+    expect(second.result?.structuredContent).toMatchObject({ self: null, identity_mode: 'provider-session' });
+    // The first family's own desktop calls still skip page proof.
+    const own = decode(await call(`timeout-desktop-status-${tag}`, `timeout-desktop-session-${tag}`, { action: 'status' }));
+    expect(own.result?.structuredContent).toMatchObject({ run_id: runId, self: 'prime' });
+    resetAgentsForTests();
+  });
+
+  it('does not let a provider-session principal bypass the strict chat allowlist', async () => {
+    ctx.agentTools = true;
+    ctx.readOnly = false;
+    getConfig().multiAgent.enabled = true;
+    getConfig().multiAgent.allowUnattributedCalls = false;
+    getConfig().multiAgent.strictChatAllowlist = true;
+    const response = await rawPost(endpoint.urls.core, JSON.stringify({ jsonrpc: '2.0', id: nextId++, method: 'tools/call',
+      params: { name: 'agents', arguments: { action: 'status' }, _meta: {
+        'openai/session': 'strict-provider-session', 'openai/subject': 'strict-provider-subject'
+      } } }), { 'x-request-id': 'strict-provider-request' });
+    expect(response.status).toBe(200);
+    const body = decode(response);
+    expect(failed({ body })).toBe(true);
+    expect(JSON.stringify(body)).toContain('CHAT_NOT_TRUSTED');
+  });
+
   /** Turns everything on, so each surface advertises the most it ever can. */
   const everything = (): void => {
     ctx.caps = allCaps();
@@ -904,7 +1072,7 @@ describe('surface boundaries', () => {
     everything();
     const names = toolNames(await core('tools/list'));
     // find is absent because exec_command is present — they are mutually exclusive.
-    expect(names).toEqual(['agents', 'apply_patch', 'ask_user_to_run', 'exec', 'exec_command', 'read', 'save_image', 'update_plan', 'usage', 'user_request_status', 'view_image', 'write_stdin']);
+    expect(names).toEqual(['agents', 'apply_patch', 'ask_user_to_run', 'exec', 'exec_command', 'read', 'save_image', 'session_context', 'update_plan', 'usage', 'user_request_status', 'view_image', 'write_stdin']);
     for (const name of surfaceDefinition('desktop').tools.filter(name => name !== 'exec')) expect(names, name).not.toContain(name);
   });
 
@@ -964,7 +1132,7 @@ describe('surface boundaries', () => {
     const agentsTool = toolList(await core('tools/list')).find((tool) => tool.name === 'agents')!;
     const worker = agentsTool.inputSchema.properties.workers.items;
 
-    expect(Object.keys(worker.properties).sort()).toEqual(['label', 'model', 'reasoning_effort', 'task']);
+    expect(Object.keys(worker.properties).sort()).toEqual(['label', 'model', 'reasoning_effort', 'reviewer', 'task']);
     // Only `task` is required: omitting both keeps exactly the previous behaviour, which is
     // the account default, or whatever the user chose in settings.
     expect(worker.required).toEqual(['task']);
@@ -990,9 +1158,9 @@ describe('surface boundaries', () => {
     everything();
     const agentsTool = toolList(await core('tools/list')).find((tool) => tool.name === 'agents')!;
     expect(agentsTool.description).toBe(
-      'Runs workers as separate ChatGPT chats, not ChatGPT’s own in-conversation subagents. Without model/reasoning_effort, saved app defaults apply; they are set only for a user’s explicit request. A suitable sleeping worker is reused with message, not respawned. ' +
-      'message: prime↔worker. Reports arrive with tool results, not by restarting an idle prime. ' +
-      'status: your active, sleeping/revivable and terminal workers, incl. parked families, and pending reports; one call before a final answer collects them. Repeated polling adds nothing. finish: records the report, then normally sleeps.'
+      'Workers are separate ChatGPT chats, not native subagents. A suitable sleeping worker is reused with message, not respawned. ' +
+      'message: prime↔worker. Reports ride tool results. park: explicit prime resume after named assignments settle. ' +
+      'status: workers, queued dependencies and reports. wait_for_report_ms waits for an inbox event. finish: records the result and sleeps.'
     );
     expect(agentsTool.inputSchema.properties.run_id.description).toBe(
       'Select your returned worker family when status lists several; never grants another caller’s workers.'
@@ -1024,10 +1192,10 @@ describe('surface boundaries', () => {
       'This worker\'s job: objective, relevant files, constraints and expected handoff.'
     );
     expect(worker.properties.model.description).toBe(
-      'Only for a model the user asked for; app settings supply the default. An exact account-observed model id or provider alias. Invalid overrides return observed ids before opening; the browser checks availability before Send.'
+      'User-requested override; app settings supply the default. Account-observed model id or alias.'
     );
     expect(worker.properties.reasoning_effort.description).toBe(
-      'Only for an effort the user asked for; app settings supply the default. Selects reasoning only, never a model.'
+      'User-requested reasoning override; app settings supply the default.'
     );
     const targetRunOverhead = Buffer.byteLength(
       `,"target_run_id":${JSON.stringify(agentsTool.inputSchema.properties.target_run_id)}`,
@@ -1282,7 +1450,7 @@ describe('surface boundaries', () => {
     const desktopTools = toolList(await desktop('tools/list'));
 
     // Each populated surface includes code mode; find and the shell exec pair remain exclusive.
-    expect(coreTools).toHaveLength(12);
+    expect(coreTools).toHaveLength(13);
     expect(desktopTools).toHaveLength(BROWSER_TOOLS.length + (IS_WINDOWS ? 16 : process.platform === 'darwin' ? 3 : 1));
 
     // And the size, which is what a discovery pull actually costs the model on every
@@ -1292,7 +1460,9 @@ describe('surface boundaries', () => {
     // catches the regression it exists to catch.
     const coreBytes = Buffer.byteLength(JSON.stringify(coreTools), 'utf8');
     const desktopBytes = Buffer.byteLength(JSON.stringify(desktopTools), 'utf8');
-    expect(coreBytes, `core tools/list is ${coreBytes} bytes`).toBeLessThan(20_500);
+    // Explicit session-context retrieval and bounded dependency/report schemas add measured
+    // discovery cost in exchange for avoiding repeated large transcript/report payloads.
+    expect(coreBytes, `core tools/list is ${coreBytes} bytes`).toBeLessThan(23_000);
     expect(desktopBytes, `desktop tools/list is ${desktopBytes} bytes`).toBeLessThan(IS_WINDOWS ? 24_000 : 24_500);
 
     // Per tool as well as per surface, so one schema cannot quietly eat the whole budget
@@ -1329,9 +1499,8 @@ describe('surface boundaries', () => {
           : tool.name === 'apply_patch'
             ? 5_000
             : tool.name === 'agents'
-              // Main's 3,400-byte guardrail plus the measured 148-byte target_run_id property and
-              // the measured 97-byte revival label (messages[].label).
-              ? 3_645
+              // Measured 5,621 bytes including dependency, assignment completion and report schemas.
+              ? 5_800
               : tool.name === 'exec_command'
                 // Windows carries `WINDOWS_SHELL_GUIDANCE` in the same description, and that text
                 // carries Codex's own shell advice in full (reworded for #1417) — it is not ours
@@ -1658,7 +1827,8 @@ describe('capability gating', () => {
     const instructions: string = initialized.body.result.instructions ?? '';
     expect(instructions).toMatch(/Reuse\s+a sleeping worker for related follow-up work before spawning a replacement/);
     expect(instructions).toContain('Only terminal workers whose context is full need replacing');
-    expect(instructions).toContain('Reports arrive only with tool results; they do not restart an idle prime');
+    expect(instructions).toContain('use park with depends_on; otherwise no automatic resume');
+    expect(instructions).toContain('wait_for_report_ms=20000');
     expect(instructions).toContain('do not claim delegated verification is complete before reading its report');
 
     const tools = await core('tools/list');
@@ -1666,7 +1836,7 @@ describe('capability gating', () => {
       (tool) => tool.name === 'agents'
     )?.description;
     expect(agentsDescription).toContain('A suitable sleeping worker is reused with message, not respawned');
-    expect(agentsDescription).toContain('one call before a final answer collects them');
+    expect(agentsDescription).toContain('wait_for_report_ms waits for an inbox event');
     // Facts about the tool, not orders to whoever reads the description.
     expect(agentsDescription).not.toMatch(/\b(Never|Do not|Omit|Use status once)\b/);
   });
@@ -3485,7 +3655,8 @@ describe('exec_command and write_stdin', () => {
       'yield_time_ms',
       'max_output_tokens',
       'shell',
-      'login'
+      'login',
+      'validation_paths'
     ]);
     expect(exec.inputSchema.required ?? []).toEqual([]);
     expect(exec.inputSchema.additionalProperties).toBe(false);
@@ -3787,6 +3958,28 @@ describe('agent-maintained plans over MCP', () => {
     } finally { await setChatBlocked('blocked-provider-plan', false); }
   });
 
+  it('holds a provider-only call while a chat is blocked until page proof names its chat, then refuses it', async () => {
+    ctx.sessionTools = true;
+    const source = await createSession({ conversationId: 'blocked-late-provider-plan' });
+    const send = (requestId: string) => rawPost(endpoint.urls.core, JSON.stringify({ jsonrpc: '2.0', id: nextId++, method: 'tools/call', params: {
+      name: 'update_plan', arguments: { plan: [{ step: 'Must not be recorded', status: 'in_progress' }] },
+      _meta: { 'openai/session': 'blocked-late-provider-token', 'openai/subject': 'blocked-late-provider-user' }
+    } }), { 'x-request-id': requestId });
+    await setChatBlocked('blocked-late-provider-plan', true);
+    try {
+      // A key no page has proved yet: the call must not run its tool as an unknown provider caller.
+      const pending = send('blocked-late-provider-first');
+      await vi.waitFor(() => expect(awaitingRequestCorrelation('blocked-late-provider-first')).toBe(true), { timeout: 10_000, interval: 10 });
+      expect(await readSessionPlan(source.id)).toBeFalsy();
+      observeRequestCorrelation({ requestId: 'blocked-late-provider-first', conversationId: 'blocked-late-provider-plan', sessionId: source.id,
+        messageId: 'blocked-late-provider-message', tool: '', observedAt: Date.now() });
+      const refused = decode(await pending);
+      expect(refused.result.isError).toBe(true);
+      expect(refused.result.content.map((part: { text?: string }) => part.text ?? '').join('\n')).toMatch(/blocked/i);
+      expect(await readSessionPlan(source.id)).toBeFalsy();
+    } finally { await setChatBlocked('blocked-late-provider-plan', false); }
+  });
+
   it('completes the visible plan when a later request carries the same proven provider conversation', async () => {
     ctx.sessionTools = true;
     const source = await createSession({ conversationId: 'provider-plan-http' });
@@ -3830,6 +4023,96 @@ describe('agent-maintained plans over MCP', () => {
     expect(prove('wfr_plan_destination', 'plan-http-destination')).toBe('stored');
     expect(failed(await send('wfr_plan_destination', { plan: [] }))).toBe(false);
     expect((await readSessionPlan(source.id))?.plan).toEqual([]);
+  });
+
+  it('reads quality context only for the exact current session', async () => {
+    ctx.sessionTools = true;
+    ctx.agentTools = false;
+    ctx.caps = withCaps({ read: true });
+    const source = await createSession({ conversationId: 'context-http-source' });
+    const other = await createSession({ conversationId: 'context-http-other' });
+    const send = (requestId: string | null, arguments_: Record<string, unknown> = { action: 'quality' }) => modern('tools/call',
+      { name: 'session_context', arguments: arguments_ }, requestId ? { 'x-request-id': `${requestId}/att1` } : {});
+    const prove = (requestId: string, conversationId = 'context-http-source') => observeRequestCorrelation({
+      requestId, conversationId, sessionId: source.id, messageId: `msg-${requestId}`, tool: 'session_context', observedAt: Date.now()
+    });
+    expect(failed(await send(null))).toBe(true);
+    expect(prove('wfr_context_owned')).toBe('stored');
+    expect(failed(await send('wfr_context_owned', { action: 'quality', session_id: other.id }))).toBe(true);
+    const reply = await send('wfr_context_owned');
+    expect(failed(reply)).toBe(false);
+    expect(textOf(reply)).toContain('Recent exact current-frontend tool records only');
+    expect(await rebindSession(source.id, 'context-http-source', 'context-http-destination')).toBe(true);
+    expect(failed(await send('wfr_context_owned'))).toBe(true);
+    expect(prove('wfr_context_destination', 'context-http-destination')).toBe('stored');
+    expect(failed(await send('wfr_context_destination'))).toBe(false);
+    ctx.sessionTools = false;
+    expect(failed(await send('wfr_context_destination'))).toBe(true);
+  });
+
+  it('records an exact local command revision and detects later source changes', async () => {
+    ctx.sessionTools = true;
+    ctx.readOnly = false;
+    ctx.caps = withCaps({ read: true, command: true });
+    const oldRoots = getConfig().roots;
+    const oldRead = getConfig().capabilities.read;
+    getConfig().roots = ctx.roots;
+    getConfig().capabilities.read = true;
+    const file = path.join(approved, 'ax-validation.txt');
+    const source = await createSession({ conversationId: 'ax-validation-owner' });
+    const send = (requestId: string, tool: string, arguments_: Record<string, unknown>) => {
+      expect(observeRequestCorrelation({ requestId, conversationId: 'ax-validation-owner', sessionId: source.id,
+        messageId: 'msg-' + requestId, tool, observedAt: Date.now() })).toBe('stored');
+      return modern('tools/call', { name: tool, arguments: arguments_ }, { 'x-request-id': requestId + '/att1' });
+    };
+    try {
+      await fs.writeFile(file, 'revision A');
+      const command = await send('wfr_ax_validation_exec', 'exec_command', { cmd: 'node --version', workdir: '/workspace',
+        validation_paths: ['ax-validation.txt'], yield_time_ms: 10000 });
+      expect(failed(command), textOf(command)).toBe(false);
+      expect(textOf(command)).toContain('Validation revision: unchanged');
+      const current = await send('wfr_ax_validation_quality', 'session_context', { action: 'quality', query: 'validation' });
+      expect(textOf(current)).toContain('"current":"matches"');
+      await fs.writeFile(file, 'revision B');
+      const stale = await send('wfr_ax_validation_stale', 'session_context', { action: 'quality', query: 'validation' });
+      expect(textOf(stale)).toContain('"current":"stale"');
+      const invalid = await send('wfr_ax_validation_invalid', 'exec_command', { cmd: 'node --version',
+        workdir: '/workspace', validation_paths: ['../private/passwords.txt'] });
+      expect(failed(invalid)).toBe(true);
+      expect(textOf(invalid)).toContain('no command was run');
+    } finally {
+      getConfig().roots = oldRoots;
+      getConfig().capabilities.read = oldRead;
+      await fs.rm(file, { force: true });
+    }
+  });
+
+  it('rejects a connector patch based on an earlier read by another exact session', async () => {
+    ctx.readOnly = false;
+    ctx.caps = withCaps({ read: true, edit: true });
+    const file = path.join(approved, 'ax-patch.txt');
+    const a = await createSession({ conversationId: 'ax-patch-a' });
+    const b = await createSession({ conversationId: 'ax-patch-b' });
+    const send = (session: typeof a, requestId: string, tool: string, arguments_: Record<string, unknown>) => {
+      expect(observeRequestCorrelation({ requestId, conversationId: session.conversationId!, sessionId: session.id,
+        messageId: 'msg-' + requestId, tool, observedAt: Date.now() })).toBe('stored');
+      return modern('tools/call', { name: tool, arguments: arguments_ }, { 'x-request-id': requestId + '/att1' });
+    };
+    const patch = (old: string, next: string) => ({ patch: [
+      '*** Begin Patch', '*** Update File: /workspace/ax-patch.txt', '@@', '-' + old, '+' + next, '*** End Patch'
+    ].join('\n') });
+    try {
+      await fs.writeFile(file, 'first\nsecond\n');
+      expect(failed(await send(a, 'wfr_ax_patch_read', 'read', { paths: ['/workspace/ax-patch.txt'] }))).toBe(false);
+      expect(failed(await send(b, 'wfr_ax_patch_b', 'apply_patch', patch('first', 'updated')))).toBe(false);
+      const stale = await send(a, 'wfr_ax_patch_stale', 'apply_patch', patch('second', 'last'));
+      expect(failed(stale)).toBe(true);
+      expect(textOf(stale)).toContain('STALE_FILE_READ');
+      expect(await fs.readFile(file, 'utf8')).toBe('updated\nsecond\n');
+      expect(failed(await send(a, 'wfr_ax_patch_reread', 'read', { paths: ['/workspace/ax-patch.txt'] }))).toBe(false);
+      expect(failed(await send(a, 'wfr_ax_patch_retry', 'apply_patch', patch('second', 'last')))).toBe(false);
+      expect(await fs.readFile(file, 'utf8')).toBe('updated\nlast\n');
+    } finally { await fs.rm(file, { force: true }); }
   });
 
   it('validates the Codex statuses and enforces recording disable after discovery', async () => {

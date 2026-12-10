@@ -1,3 +1,30 @@
+import type { AgentPlan } from './agent-plan.js';
+import type { Handoff, ToolOutcome } from './session.js';
+
+/** Local recorder evidence only; an accepted tool call does not prove its task succeeded. */
+export interface HandoffCallEvidence {
+  seq: number;
+  callId: string;
+  tool: string;
+  outcome: ToolOutcome;
+  process?: { sessionId: string; completedAt?: number; exitCode?: number | null; benignExit?: boolean };
+  validation?: { state: import('./validation-revision.js').ValidationRevisionEvidence['state']; exitCode: number | null; pathCount: number };
+}
+
+/** Frozen context for one handoff, stored in its existing file, never used as execution authority. */
+export interface HandoffCheckpoint {
+  version: 1;
+  /** Length of the authored prefix of the exact bootstrap text (excluding app notices). */
+  authoredChars: number;
+  /** Only needed when the exact bootstrap cannot fit the whole authored brief. */
+  fullBrief?: string;
+  plan: AgentPlan | null;
+  openRequestIds: string[];
+  calls: HandoffCallEvidence[];
+}
+
+export type PreparedHandoff = Handoff & { checkpoint: HandoffCheckpoint };
+
 /** Maximum editable handoff-content instruction size accepted by config and Settings. */
 export const MAX_HANDOFF_PROMPT_CHARS = 20_000;
 

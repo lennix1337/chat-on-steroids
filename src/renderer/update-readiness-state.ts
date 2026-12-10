@@ -20,7 +20,7 @@ export function updateReadiness(next: AppState): ReadinessRow[] {
   const appDetail = update.stage === 'failed' ? t('Update check failed')
     : update.stage === 'checking' ? t('Checking for a newer version…')
     : update.stage === 'downloading' ? t('Downloading {0}', [update.latest])
-    : update.latest ? (update.stage === 'ready' ? t('Ready to install {0}', [update.latest]) : t('Install {0} manually', [update.latest]))
+    : update.latest ? (update.reviewOnly ? t('Upstream {0} awaits integration review', [update.latest]) : update.stage === 'ready' ? t('Ready to install {0}', [update.latest]) : t('Install {0} manually', [update.latest]))
     : appReady ? t('Up to date') : t('Not checked yet');
   const extensionReady = bridge.running && bridge.paired && bridge.present && bridge.extensionVersion === update.current;
   const extensionOlder = !!bridge.extensionVersion && isNewer(update.current, bridge.extensionVersion);
@@ -32,7 +32,7 @@ export function updateReadiness(next: AppState): ReadinessRow[] {
       reason: update.stage === 'failed' && update.error ? updateErrorText(update.error) : undefined,
       nextStep: update.stage === 'failed' ? updateErrorNeedsDiagnostics(update.error)
         ? updateErrorNextStep(update.error!) : t('Choose Update all to retry. You can keep using the current app.')
-        : next.platform?.family === 'macos' && update.stage === 'idle' && update.latest
+        : !update.reviewOnly && next.platform?.family === 'macos' && update.stage === 'idle' && update.latest
           ? t('Finish active work and fully quit Chat On Steroids. Replace the app in /Applications, then open the updated app from there.') : undefined },
     { id: 'extension', label: t('Browser extension'), status: extensionReady ? 'pass' : 'not-run',
       detail: (bridge.extensionVersion ? t('Version {0}', [bridge.extensionVersion]) + ' · ' : '') +

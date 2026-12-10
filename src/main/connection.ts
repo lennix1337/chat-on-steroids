@@ -85,6 +85,13 @@ function warnOnSharedTunnelIds(settings: TunnelSettings): void {
 
 /** Core-affecting transport settings the current run actually started with. */
 let activeCoreTransport: Pick<TunnelSettings, 'kind' | 'tunnelId' | 'binaryPath' | 'profileEpoch'> | null = null;
+let activeConnectionProfile: string | null = null;
+let reinstallIntentSink: ((profileId: string, active: boolean) => void) | null = null;
+
+/** Report actual connection custody, and explicit Disconnect, but not app shutdown. */
+export function onReinstallConnectionIntent(sink: (profileId: string, active: boolean) => void): void {
+  reinstallIntentSink = sink;
+}
 let status: ConnectionStatus = {
   state: 'disconnected',
   detail: '',
@@ -225,6 +232,8 @@ export function onStatusChange(listener: (status: ConnectionStatus) => void): ()
 
 function setStatus(next: Partial<ConnectionStatus>): void {
   status = { ...status, ...next };
+  if (!shutdownRequested && !pendingDisconnect && activeConnectionProfile !== null &&
+      (status.state === 'connected' || status.state === 'offline')) reinstallIntentSink?.(activeConnectionProfile, true);
   for (const listener of listeners) listener(status);
 }
 
@@ -404,6 +413,7 @@ async function connectImpl(current: () => boolean = () => true): Promise<void> {
   let starting = true;
   const startupCurrent = () => !starting || current();
   try {
+    activeConnectionProfile = setupProfileId;
     setStatus({ state: 'starting-server', detail: 'Starting the local server…', publicUrl: null });
     // Opt-in stable URLs for a tunnel of the user's own (#924): the stored tokens, else fresh ones.
     const keepUrls = getConfig().mcp?.persistentUrls === true;
@@ -690,6 +700,7 @@ async function disconnectResources(endpointForceAfterMs?: number): Promise<void>
     tunnel = null;
   }
   activeCoreTransport = null;
+  activeConnectionProfile = null;
   if (status.state !== 'disconnected') logInfo('disconnected');
   setStatus({
     state: 'disconnected',
@@ -715,6 +726,7 @@ export function connect(current?: () => boolean): Promise<void> {
 
 export function disconnect(): Promise<void> {
   if (pendingDisconnect) return pendingDisconnect;
+  reinstallIntentSink?.(activeConnectionProfile ?? getConfig().tunnel.profileId ?? 'default', false);
   connectionGeneration += 1;
   retireConnectionLossReporters();
   logInfo('disconnect requested');

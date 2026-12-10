@@ -30,7 +30,7 @@ import type {
   ToolOutcome,
   TurnOutcome
 } from '../../shared/session.js';
-import { CHAT_ACTIVE_MS, estimateTokens, isUnattributedSession, originTitle, UNATTRIBUTED_SESSION_TITLE } from '../../shared/session.js';
+import { CHAT_ACTIVE_MS, continuationMarkerOf, estimateTokens, isUnattributedSession, originTitle, UNATTRIBUTED_SESSION_TITLE } from '../../shared/session.js';
 import { isProModel } from '../../shared/chat-models.js';
 import { chatErrorMessageKey } from '../../shared/chat-error.js';
 import { continuedRequestTurn, effectiveFinalTurnId, overlappingRequestTurns, recordedRequestTurn, responseTurnId, turnOpenAt } from '../../shared/chronology.js';
@@ -1752,6 +1752,8 @@ async function fileToolCall(input: ToolCallInput, target: Target): Promise<ToolC
 
     const call: ToolCallRecord = {
       ...(input.nested === true ? { nested: true } : {}),
+      ...(target.attribution === 'request_id' && input.tool === 'exec_command' && evidence.validationRevision
+        ? { validationRevision: evidence.validationRevision } : {}),
       ...((target.attribution === 'request_id' || target.attribution === 'generation') && target.conversationId && evidence.processCompletion && evidence.processSessionId && input.tool === 'exec_command'
         ? { process: { sessionId: evidence.processSessionId } } : {}),
       ...callModel,
@@ -2795,7 +2797,7 @@ async function recordChatObservationsNow(
   // Only a turn already open before this batch qualifies; apply the end after all
   // observations so a newer turn or an explicit verdict cannot be overwritten.
   const recoverableTurns = new Set(live?.openTurns);
-  let recoveredFinal: { turnId: string; time: number; seq: number; origin: number; native: boolean } | undefined;
+  let recoveredFinal: { turnId: string; time: number; message: Extract<SessionEvent, { kind: 'assistant_message' }> } | undefined;
   let terminalFinalAt: number | undefined;
 
   for (const item of observations) {
@@ -3014,9 +3016,7 @@ async function recordChatObservationsNow(
         const finishingTurn = canonicalTurn && sameLiveTurn ? activeLiveTurn : null;
         if (!rejectedRetracted && state === 'final' && written.event.kind === 'assistant_message' && finishingTurn && recoverableTurns.has(finishingTurn) &&
             !explicitEnds.has(finishingTurn)) {
-          recoveredFinal = { turnId: finishingTurn, time: item.time,
-            seq: written.event.finalContentSeq ?? written.event.origin ?? written.event.seq,
-            origin: written.event.origin ?? written.event.seq, native: Boolean(written.event.providerMessageId) };
+          recoveredFinal = { turnId: finishingTurn, time: item.time, message: written.event };
         }
         if (
           !rejectedRetracted &&
@@ -3299,7 +3299,22 @@ async function recordChatObservationsNow(
     activity.terminal = true;
   }
   if (recoveredFinal && completion && live?.turnId === recoveredFinal.turnId && live.openTurns.has(recoveredFinal.turnId)) {
-    const { turnId, time } = recoveredFinal;
+    const { turnId, time, message } = recoveredFinal;
+    // A final can inherit its exact owner from the canonical streaming row after
+    // the page loses its generation binding. That same proof which closes the
+    // turn must also preserve its Goal obligation, even if the page omitted
+    // goalEligible. Persist the marker before the end so journal replay after a
+    // failed Goal-ledger write re-offers the same stable message, not a new turn.
+    if (message.providerMessageId && message.messageId === completion.messageId && message.goalEligible !== true &&
+        continuationMarkerOf((await readLatestUserMessage(sessionId))?.message.text)?.kind !== 'HANDOFF' &&
+        live.turnId === turnId && (await readCompletedFinal(sessionId, conversationId, turnId))?.messageId === completion.messageId) {
+      const { seq: _seq, ...event } = message;
+      const marked = await upsertMessageEvent(sessionId, { ...event, goalEligible: true });
+      if (marked.event.kind === 'assistant_message' && marked.event.goalEligible === true && !marked.event.retracted) {
+        goalCandidates.push({ replyId: completion.messageId, turnId,
+          eventSeq: marked.event.origin ?? marked.event.seq });
+      }
+    }
     await appendEvent(sessionId, {
       time, source: 'extension', kind: 'turn_end', turnId, outcome: 'completed',
       detail: 'recovered from a final assistant message after the ChatGPT page reloaded',

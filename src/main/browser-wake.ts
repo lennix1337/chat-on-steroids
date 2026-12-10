@@ -6,6 +6,16 @@ import { logInfo } from './logger.js';
 const subscribers = new Set<(topic: string) => void>();
 /** The CoS browser's own copy of the extension, or the one in the person's browser. */
 export type WakeHost = 'cos' | 'browser';
+const HEARTBEAT_MS = 20_000;
+const REPLY_MS = 25_000;
+const MAX_BUFFERED = 1024;
+type WakeDrop = 'timeout' | 'backpressure' | 'transport' | 'protocol';
+type WakePeer = { seen: number; pingAt: number | null; deadline: NodeJS.Timeout | null };
+export type WakeHealth = {
+  connected: number; authenticating: number; oldestReplyAgeMs: number | null;
+  authenticated: number; pongs: number; lastRoundTripMs: number | null;
+  dropped: Record<WakeDrop, number>;
+};
 export function wakeBrowserWork(topic: 'wake' | 'browser-control' = 'wake'): void {
   for (const wake of subscribers) wake(topic);
 }
@@ -19,16 +29,46 @@ export function wakeActivityWork(conversationId?: string): void {
 /** `changed` hears an authenticated channel open or close: whether the browser is there at all. */
 export function attachBrowserWake(server: http.Server, allowed: (request: http.IncomingMessage) => boolean,
   authenticate: (token: string) => Promise<boolean>, changed: () => void = () => undefined,
-  options: { quietReconnectMs?: number; summaryMs?: number } = {}): {
-    connected(host?: WakeHost): boolean; revoke(): void; dispose(): void;
+  options: { quietReconnectMs?: number; summaryMs?: number; heartbeatMs?: number; replyMs?: number } = {}): {
+    connected(host?: WakeHost): boolean; health(): WakeHealth; revoke(): void; dispose(): void;
   } {
   const sockets = new WebSocketServer({ noServer: true, maxPayload: 512, perMessageDeflate: false });
-  const authorized = new Map<WebSocket, number>();
+  const authorized = new Map<WebSocket, WakePeer>();
+  const heartbeatMs = options.heartbeatMs ?? HEARTBEAT_MS;
+  const replyMs = options.replyMs ?? REPLY_MS;
+  const counts = { authenticated: 0, pongs: 0, lastRoundTripMs: null as number | null,
+    dropped: { timeout: 0, backpressure: 0, transport: 0, protocol: 0 } };
   /** Which copy of the extension holds each socket, as its URL says; older builds say nothing. */
   const hosts = new Map<WebSocket, WakeHost>();
   /** Why the app itself dropped a socket, for its one log line; a socket missing here was closed by the browser. */
   const dropped = new Map<WebSocket, string>();
-  const drop = (client: WebSocket, why: string) => { dropped.set(client, why); client.terminate(); };
+  const clearPing = (peer: WakePeer) => {
+    if (peer.deadline) clearTimeout(peer.deadline);
+    peer.deadline = null;
+    peer.pingAt = null;
+  };
+  const drop = (client: WebSocket, kind: WakeDrop, why: string) => {
+    if (dropped.has(client) || !authorized.has(client)) return;
+    dropped.set(client, why);
+    counts.dropped[kind]++;
+    clearPing(authorized.get(client)!);
+    client.terminate();
+  };
+  const fresh = (client: WebSocket, peer: WakePeer, now = Date.now()) => !dropped.has(client) &&
+    client.readyState === WebSocket.OPEN && client.bufferedAmount < MAX_BUFFERED &&
+    now - peer.seen < heartbeatMs + replyMs && (peer.pingAt === null || now - peer.pingAt < replyMs);
+  const timeout = (client: WebSocket, peer: WakePeer) => drop(client, 'timeout',
+    `no answer for ${Math.round((Date.now() - peer.seen) / 1000)} s`);
+  const send = (client: WebSocket, peer: WakePeer, topic: string): boolean => {
+    if (dropped.has(client)) return false;
+    if (client.readyState !== WebSocket.OPEN) { drop(client, 'transport', 'its socket was no longer open'); return false; }
+    if (client.bufferedAmount >= MAX_BUFFERED) { drop(client, 'backpressure', 'its wake messages backed up'); return false; }
+    if (!fresh(client, peer)) { timeout(client, peer); return false; }
+    try {
+      client.send(topic, error => { if (error && authorized.get(client) === peer) drop(client, 'transport', 'a wake write failed'); });
+      return true;
+    } catch { drop(client, 'transport', 'a wake write failed'); return false; }
+  };
   const named = (client: WebSocket) => hosts.get(client) ?? 'host not named';
   /*
    * 2026-10-30: Firefox suspends an idle add-on's background page, which closes its channel, and the
@@ -103,9 +143,11 @@ export function attachBrowserWake(server: http.Server, allowed: (request: http.I
       let authenticating = false;
       const deadline = setTimeout(() => client.terminate(), 5000);
       deadline.unref();
-      client.on('error', () => client.terminate());
+      client.on('error', () => authorized.has(client) ? drop(client, 'transport', 'its socket reported an error') : client.terminate());
       client.on('close', () => {
         clearTimeout(deadline);
+        const peer = authorized.get(client);
+        if (peer) clearPing(peer);
         if (authorized.delete(client)) {
           const why = dropped.get(client);
           if (why) {
@@ -119,11 +161,26 @@ export function attachBrowserWake(server: http.Server, allowed: (request: http.I
         dropped.delete(client);
       });
       client.on('message', (bytes, binary) => {
-        if (binary) { client.terminate(); return; }
-        const message = bytes.toString();
-        if (authorized.has(client)) {
-          if (message === 'pong') authorized.set(client, Date.now());
+        if (binary) {
+          if (authorized.has(client)) drop(client, 'protocol', 'an unexpected binary frame arrived');
           else client.terminate();
+          return;
+        }
+        const message = bytes.toString();
+        const peer = authorized.get(client);
+        if (peer) {
+          if (dropped.has(client)) return;
+          if (message !== 'pong') drop(client, 'protocol', 'an unexpected wake frame arrived');
+          else if (!fresh(client, peer)) {
+            if (client.bufferedAmount >= MAX_BUFFERED) drop(client, 'backpressure', 'its wake messages backed up');
+            else timeout(client, peer);
+          } else if (peer.pingAt !== null) {
+            const now = Date.now();
+            counts.pongs++;
+            counts.lastRoundTripMs = Math.max(0, now - peer.pingAt);
+            peer.seen = now;
+            clearPing(peer);
+          }
           return;
         }
         if (authenticating) { client.terminate(); return; }
@@ -132,42 +189,55 @@ export function attachBrowserWake(server: http.Server, allowed: (request: http.I
           if (!ok || epoch !== generation) { client.terminate(); return; }
           if (client.readyState !== WebSocket.OPEN) return;
           clearTimeout(deadline);
-          authorized.set(client, Date.now());
+          const peer: WakePeer = { seen: Date.now(), pingAt: null, deadline: null };
+          authorized.set(client, peer);
+          counts.authenticated++;
           browserOpened(named(client));
           changed();
           // Reconnection always reads current work; no lost notification is durable state.
-          client.send('wake');
+          send(client, peer, 'wake');
         }).catch(() => client.terminate());
       });
     });
   };
   server.on('upgrade', upgrade);
   const wake = (topic: string) => {
-    for (const client of authorized.keys()) {
-      if (client.readyState === WebSocket.OPEN && client.bufferedAmount < 1024) client.send(topic);
-      else drop(client, client.readyState === WebSocket.OPEN ? 'its wake messages backed up' : 'its socket was no longer open');
-    }
+    for (const [client, peer] of authorized) send(client, peer, topic);
   };
   subscribers.add(wake);
   // Chrome 116+ keeps an extension worker alive with WebSocket activity under 30s.
   // This is a transport heartbeat, not a poll of chats or the outbox.
   const heartbeat = setInterval(() => {
-    for (const [client, seen] of authorized) {
-      if (Date.now() - seen > 45000) drop(client, `no answer for ${Math.round((Date.now() - seen) / 1000)} s`);
-      else if (client.bufferedAmount >= 1024) drop(client, 'its wake messages backed up');
-      else if (client.readyState === WebSocket.OPEN) client.send('ping');
+    for (const [client, peer] of authorized) {
+      if (!fresh(client, peer)) {
+        if (!dropped.has(client)) send(client, peer, 'ping'); // classify and retire, never write
+        continue;
+      }
+      if (peer.pingAt !== null) continue;
+      if (send(client, peer, 'ping')) {
+        peer.pingAt = Date.now();
+        peer.deadline = setTimeout(() => timeout(client, peer), replyMs);
+        peer.deadline.unref();
+      }
     }
-  }, 20000);
+  }, heartbeatMs);
   heartbeat.unref();
   const revoke = () => {
     epoch++;
     const had = authorized.size > 0;
+    for (const peer of authorized.values()) clearPing(peer);
     for (const client of sockets.clients) client.terminate();
     authorized.clear();
     if (had) changed();
   };
-  return { connected: (host?: WakeHost) => [...authorized].some(([client, seen]) => client.readyState === WebSocket.OPEN &&
-    client.bufferedAmount < 1024 && Date.now() - seen <= 45000 && (host === undefined || hosts.get(client) === host)), revoke, dispose() {
+  return { connected: (host?: WakeHost) => [...authorized].some(([client, peer]) => fresh(client, peer) &&
+    (host === undefined || hosts.get(client) === host)), health() {
+    const now = Date.now();
+    const peers = [...authorized].filter(([client, peer]) => fresh(client, peer, now));
+    return { connected: peers.length, authenticating: sockets.clients.size - authorized.size,
+      oldestReplyAgeMs: peers.length ? Math.max(...peers.map(([, peer]) => Math.max(0, now - peer.seen))) : null,
+      ...counts, dropped: { ...counts.dropped } };
+  }, revoke, dispose() {
     subscribers.delete(wake); clearInterval(heartbeat); server.off('upgrade', upgrade); revoke(); sockets.close();
     for (const entry of churn.values()) {
       for (const close of entry.pending) clearTimeout(close.timer);

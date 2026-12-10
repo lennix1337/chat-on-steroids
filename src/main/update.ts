@@ -48,6 +48,7 @@ import { pipeline } from 'node:stream/promises';
 import { app } from 'electron';
 import { logInfo, logWarn } from './logger.js';
 import { APP_VERSION } from './version.js';
+import { upstreamReviewOnly } from './upstream-update-policy.js';
 import { isNewer, type UpdateStatus } from '../shared/types.js';
 
 const REPO = 'totec448-spec/chat-on-steroids';
@@ -133,6 +134,7 @@ export function manualDownloadName(
 /** Where "Get update" sends this installation: its exact file for `version`, else the page. */
 export function manualDownloadUrl(version: string | null, name: string | null = manualDownloadName()): string {
   const page = `https://github.com/${REPO}/releases/latest`;
+  if (upstreamReviewOnly()) return version && /^\d+\.\d+\.\d+$/.test(version) ? `https://github.com/${REPO}/releases/tag/v${version}` : page;
   return version && /^\d+\.\d+\.\d+$/.test(version) && name ? `https://github.com/${REPO}/releases/download/v${version}/${name}` : page;
 }
 
@@ -162,7 +164,7 @@ export function onUpdateChange(listener: () => void): () => void {
 }
 
 export function updateStatus(): UpdateStatus {
-  return { ...status };
+  return { ...status, ...(upstreamReviewOnly() ? { reviewOnly: true } : {}) };
 }
 
 /**
@@ -283,9 +285,9 @@ export function checkForUpdates(): Promise<void> {
 async function runPass(): Promise<void> {
   set({ stage: 'checking', error: null });
   // Installed downloads are obsolete even when the release server is unreachable.
-  if (app.isPackaged) await pruneUpdateCache();
+  if (app.isPackaged && !upstreamReviewOnly()) await pruneUpdateCache();
   stillCurrent();
-  const release = { version: await latestVersion() };
+  const release = await latestRelease();
   stillCurrent();
   // GitHub answered. From here the UI can tell "current" from "not asked yet", whatever the
   // rest of this pass does with the answer.
@@ -295,10 +297,17 @@ async function runPass(): Promise<void> {
   if (!isNewer(release.version, APP_VERSION)) {
     // Up to date, or ahead of the published release on a development build. Both mean nothing
     // to offer, and `latest` stays null so nothing in the UI claims otherwise.
-    set({ latest: null, stage: 'idle' });
+    set({ latest: null, stage: 'idle', ...(upstreamReviewOnly() ? { releaseNotes: null } : {}) });
     return;
   }
   logInfo(`update: ${release.version} is available; this app is ${APP_VERSION}`);
+  if (upstreamReviewOnly()) {
+    staged = null;
+    runAfterInstall = false;
+    set({ latest: release.version, releaseNotes: release.notes, stage: 'idle', notInstalled: null });
+    logInfo(`update: upstream ${release.version} awaits source integration review; no installer downloaded`);
+    return;
+  }
   const artifact = stagedArtifact();
   // `latest` and what is being done about it are set in one go. Published separately, the
   // renderer would paint one frame of "a new version exists, and this install updates by
@@ -405,7 +414,7 @@ async function adopt(version: string, name: string, expected: string): Promise<s
 }
 
 /** The one fact the release API is asked for: which version is newest. */
-async function latestVersion(): Promise<string> {
+async function latestRelease(): Promise<{ version: string; notes: string | null }> {
   let response: Response;
   try {
     response = await get(LATEST_RELEASE_API, CHECK_TIMEOUT_MS, {
@@ -415,12 +424,20 @@ async function latestVersion(): Promise<string> {
     // GitHub's API refuses unauthenticated calls once an address has spent its hourly quota, and
     // some networks get 403 outright (#1253). The public release page has no such quota.
     if (!/ answered (403|429)$/.test((err as Error).message)) throw err;
-    return latestVersionFromPage();
+    const version = await latestVersionFromPage();
+    let notes: string | null = null;
+    if (upstreamReviewOnly()) {
+      try {
+        const raw = await get(`https://raw.githubusercontent.com/${REPO}/v${version}/docs/release-notes/v${version}.md`, CHECK_TIMEOUT_MS);
+        notes = (await raw.text()).slice(0, 50_000) || null;
+      } catch { /* A known release remains visible even when notes are unavailable. */ }
+    }
+    return { version, notes };
   }
-  const body = (await response.json()) as { tag_name?: unknown };
+  const body = (await response.json()) as { tag_name?: unknown; body?: unknown };
   const version = releaseVersion(body.tag_name);
   if (!version) throw new Error('the latest release has no usable version tag');
-  return version;
+  return { version, notes: typeof body.body === 'string' ? body.body.slice(0, 50_000) || null : null };
 }
 
 /**
@@ -560,6 +577,7 @@ async function download(version: string, name: string, expected: string): Promis
  * The caller quits. This module still never does.
  */
 export function markInstallOnQuit(expectedVersion?: string): boolean {
+  if (upstreamReviewOnly()) return false;
   if (!staged || (expectedVersion !== undefined && staged.version !== expectedVersion)) return false;
   runAfterInstall = true;
   if (status.notInstalled) set({ notInstalled: null });
@@ -632,6 +650,7 @@ function startElevated(file: string, args: string[]): Promise<boolean> {
 
 /** The version this quit installs for a person waiting to get the app back, or null. */
 export function installingVersion(): string | null {
+  if (upstreamReviewOnly()) return null;
   return staged && runAfterInstall ? staged.version : null;
 }
 
@@ -656,7 +675,7 @@ export async function applyStagedUpdate(): Promise<void> {
   const relaunch = runAfterInstall;
   staged = null;
   runAfterInstall = false;
-  if (!ready) return;
+  if (upstreamReviewOnly() || !ready) return;
   try {
     if ((await fileDigest(ready.file)) !== ready.digest) throw new Error('the staged artifact changed after verification');
     if (ready.kind === 'installer') {

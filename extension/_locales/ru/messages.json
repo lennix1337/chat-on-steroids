@@ -80,6 +80,12 @@
   "content_bootstrap_worker": {
     "message": "Это $1 — инструкция воркеру от приложения, а не ваш текст"
   },
+  "content_bootstrap_worker_http_error": {
+    "message": "ChatGPT отклонил запрос на запуск агента (HTTP $1)"
+  },
+  "content_bootstrap_worker_network_error": {
+    "message": "ChatGPT не удалось связаться с сервером для запуска агента"
+  },
   "content_bootstrap_wrong_conversation": {
     "message": "открытая для него страница показывала другой диалог"
   },
@@ -1210,6 +1216,12 @@
   },
   "content_goal_error_goal_browser_send_unconfirmed": {
     "message": "Приложение не смогло подтвердить, получил ли ChatGPT промпт помощника. Перед повтором проверьте чат помощника, чтобы не отправить запрос дважды."
+  },
+  "content_goal_error_goal_continuation_send_failed": {
+    "message": "Продолжение не отправлено. Проверьте поле ввода в этом чате, затем выключите и снова включите Goal или Loop для повторной попытки."
+  },
+  "content_goal_error_goal_continuation_send_unconfirmed": {
+    "message": "Приложение не смогло подтвердить, что ChatGPT получил продолжение. Перед выключением и повторным включением Goal или Loop проверьте этот чат, чтобы избежать двойной отправки."
   },
   "content_goal_error_goal_owned_elsewhere": {
     "message": "Это продолжение обрабатывает другая вкладка браузера. Проверьте ход работы там."

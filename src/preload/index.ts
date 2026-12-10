@@ -161,7 +161,8 @@ const api = {
     ipcRenderer.on('plugins:changed', wrapped);
     return () => ipcRenderer.removeListener('plugins:changed', wrapped);
   },
-  retainDraftAttachments: (ids: string[]) => call<void>('sessions:retainDraftAttachments', { ids }),
+  retainDraftAttachments: (ids: string[], retryId?: string) => call<void>('sessions:retainDraftAttachments', { ids, ...(retryId ? { retryId } : {}) }),
+  discardStagedAttachments: (ids: string[]) => call<void>('sessions:discardStagedAttachments', { ids }),
   chooseFiles: () => call<InputAttachment[]>('sessions:files'),
   chatGroups: () => call<ChatGroupsState>('chatGroups:get'),
   createChatGroup: (projectId: string, name: string) => call<{ group: ChatGroup; state: ChatGroupsState }>('chatGroups:create', { projectId, name }),
@@ -242,8 +243,10 @@ const api = {
   skillLibrary: (scope: SkillsDraftScope) => call<SkillLibrary>('skills:library', scope),
   dropFiles: async (files: File[]): Promise<Reply<InputAttachment[]>> => {
     if (!files.length || files.length > 20) return { ok: false, error: 'Attach up to 20 files per message' };
+    if (files.reduce((sum, file) => sum + file.size, 0) > 512 * 1024 * 1024) return { ok: false, error: 'Attach up to 20 files and 512 MB per message' };
+    const staged: Array<InputAttachment | undefined> = new Array(files.length).fill(undefined);
+    let accepted = false;
     try {
-      const staged: Array<InputAttachment | undefined> = new Array(files.length);
       const paths: Array<{ index: number; path: string }> = [];
       const memory: Array<{ index: number; file: File }> = [];
       for (const [index, file] of files.entries()) {
@@ -269,8 +272,13 @@ const api = {
         staged[entry.index] = reply.data[0];
       }
       if (staged.some(attachment => !attachment)) return { ok: false, error: 'Could not stage the attachments' };
+      accepted = true;
       return { ok: true, data: staged as InputAttachment[] };
     } catch { return { ok: false, error: 'Could not read the attachment' }; }
+    finally {
+      const ids = staged.flatMap(file => file ? [file.id] : []);
+      if (!accepted && ids.length) await call<void>('sessions:discardStagedAttachments', { ids }).catch(() => undefined);
+    }
   },
   attachText: (text: string) => call<InputAttachment>('sessions:attachText', { text }),
   getUsage: () => call<UsageOverview>('usage:get'),
@@ -485,7 +493,8 @@ const api = {
   findInChat: (id: string, query: string) => call<SessionSearchLocation[]>('sessions:find', { id, query }),
   /** The chat's own name in the app; null clears it and ChatGPT's title shows again. */
   checkWebChatTitle: (id: string) => call<'match' | 'different' | 'unavailable'>('sessions:checkWebTitle', { id }),
-  renameSession: (id: string, title: string | null) => call<boolean>('sessions:rename', { id, title }),
+  prepareWebRename: (id: string, editId: string) => call<boolean>('sessions:prepareWebRename', { id, editId }),
+  renameSession: (id: string, title: string | null, editId?: string) => call<boolean>('sessions:rename', { id, title, editId }),
   getHandoff: (id: string, handoffId?: string) => call<Handoff | null>('handoff:get', { id, handoffId }),
 
   unpairExtension: () => call<AppState>('bridge:unpair'),

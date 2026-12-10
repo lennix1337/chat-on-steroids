@@ -99,3 +99,40 @@ it('does not let a late off-page Scheduled lookup replace a newer ordinary chat 
   expect(mounted.window.document.querySelector(`#sessionList [data-id="${newest.id}"]`)?.classList.contains('is-sel')).toBe(true);
   expect(mounted.window.document.querySelector(`#sessionList [data-id="${older.id}"]`)).toBeNull();
 });
+
+const LAST_CHAT_KEY = 'chat-on-steroids.last-selected-chat';
+
+it('restores the exact previously selected chat outside the first page after reinstall', async () => {
+  const newest = inboxChat('newest', { updatedAt: 500 });
+  const saved = inboxChat('saved-before-reinstall', { updatedAt: 100 });
+  const getSession = vi.fn(async (id: string) => ({ ok: true as const,
+    data: { summary: id === saved.id ? saved : newest, events: [], total: 0, nextFrom: 0 } }));
+  const mounted = await mountChat({}, [], {
+    listSessions: async () => listed([newest], { total: 100, nextCursor: { updatedAt: 250, id: 'cursor' } }),
+    getSession
+  }, {}, { [LAST_CHAT_KEY]: saved.id });
+  const doc = mounted.window.document;
+  await waitFor(() => expect(doc.querySelector(`#sessionList [data-id="${saved.id}"].is-sel`)).not.toBeNull());
+  expect(getSession).toHaveBeenCalledWith(saved.id, { limit: 1 });
+  expect(mounted.window.localStorage.getItem(LAST_CHAT_KEY)).toBe(saved.id);
+  doc.getElementById('newChat')!.click();
+  expect(mounted.window.localStorage.getItem(LAST_CHAT_KEY)).toBeNull();
+});
+
+it('does not restore a late saved chat over a user selection during startup', async () => {
+  const newest = inboxChat('newest', { updatedAt: 500 });
+  const saved = inboxChat('saved-late', { updatedAt: 100 });
+  let release!: (value: unknown) => void;
+  const getSession = vi.fn((id: string) => id === saved.id
+    ? new Promise(resolve => { release = resolve; })
+    : Promise.resolve({ ok: true as const, data: { summary: newest, events: [], total: 0, nextFrom: 0 } }));
+  const mounted = await mountChat({}, [], { listSessions: async () => listed([newest]), getSession }, {}, { [LAST_CHAT_KEY]: saved.id });
+  await waitFor(() => expect(getSession).toHaveBeenCalledWith(saved.id, { limit: 1 }));
+  const doc = mounted.window.document;
+  doc.querySelector<HTMLElement>(`#sessionList [data-id="${newest.id}"]`)!.click();
+  release({ ok: true, data: { summary: saved, events: [], total: 0, nextFrom: 0 } });
+  await settle();
+  expect(doc.querySelector(`#sessionList [data-id="${newest.id}"].is-sel`)).not.toBeNull();
+  expect(doc.querySelector(`#sessionList [data-id="${saved.id}"]`)).toBeNull();
+  expect(mounted.window.localStorage.getItem(LAST_CHAT_KEY)).toBe(newest.id);
+});

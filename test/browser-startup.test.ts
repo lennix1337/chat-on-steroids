@@ -1,14 +1,38 @@
 import { beforeEach, expect, it, vi } from 'vitest';
 const browser = vi.hoisted(() => ({ connected: false, present: false, lastSeenAt: null as number | null }));
-const config = vi.hoisted(() => ({ ui: { chatBrowser: 'chrome' } }));
+const config = vi.hoisted(() => ({ ui: { chatBrowser: 'chrome', autoConnect: false, browserOnly: false } }));
 vi.mock('../src/main/config.js', () => ({ getConfig: () => config }));
 const open = vi.hoisted(() => vi.fn(async (_url: string): Promise<string | null> => 'chrome'));
 const running = vi.hoisted(() => vi.fn(async (): Promise<boolean | null> => null));
 vi.mock('../src/main/bridge.js', () => ({ bridgeStatus: async () => ({ ...browser }), browserWakeConnected: () => browser.connected, startBridge: async () => true }));
 vi.mock('../src/main/browser.js', () => ({ openInPreferredBrowser: open, isPreferredBrowserRunning: running }));
 vi.mock('../src/main/connection.js', () => ({ connect: vi.fn(), getStatus: vi.fn(), onStatusChange: vi.fn() }));
-import { resetBrowserStartupForTests, wakeBrowserUrl } from '../src/main/browser-startup.js';
-beforeEach(() => { resetBrowserStartupForTests(); config.ui.chatBrowser = 'chrome'; browser.connected = false; browser.present = false; browser.lastSeenAt = null; open.mockReset().mockResolvedValue('chrome'); running.mockReset().mockResolvedValue(false); });
+import { resetBrowserStartupForTests, wakeBrowserAtStartup, wakeBrowserUrl } from '../src/main/browser-startup.js';
+beforeEach(() => { resetBrowserStartupForTests(); config.ui.chatBrowser = 'chrome'; config.ui.autoConnect = false; config.ui.browserOnly = false; browser.connected = false; browser.present = false; browser.lastSeenAt = null; open.mockReset().mockResolvedValue('chrome'); running.mockReset().mockResolvedValue(false); });
+
+it('starts the opted-in external companion without an authored input and leaves an existing browser alone', async () => {
+  await wakeBrowserAtStartup(() => true);
+  expect(open).not.toHaveBeenCalled();
+  config.ui.autoConnect = true;
+  running.mockResolvedValue(true);
+  await wakeBrowserAtStartup(() => true);
+  expect(open).not.toHaveBeenCalled();
+  running.mockResolvedValue(false);
+  await wakeBrowserAtStartup(() => true);
+  expect(open).toHaveBeenCalledExactlyOnceWith('https://chatgpt.com/', { backgroundStartup: true });
+  await wakeBrowserUrl('https://chatgpt.com/?cos-input=first');
+  expect(open).toHaveBeenCalledTimes(1);
+});
+
+it('allows another normal send after an observed browser exits before extension authentication', async () => {
+  await wakeBrowserUrl('https://chatgpt.com/?cos-input=first');
+  running.mockResolvedValue(true);
+  await wakeBrowserUrl('https://chatgpt.com/?cos-input=second');
+  expect(open).toHaveBeenCalledTimes(1);
+  running.mockResolvedValue(false);
+  await wakeBrowserUrl('https://chatgpt.com/?cos-input=third');
+  expect(open).toHaveBeenCalledTimes(2);
+});
 
 it('starts the newly selected family without reusing the old attempt or overriding a connected companion', async () => {
   await wakeBrowserUrl('https://chatgpt.com/?cos-model-catalog=old');
@@ -59,6 +83,32 @@ it('shares concurrent absence probes and never opens after the wake socket recon
   expect(open).toHaveBeenCalledTimes(2);
   running.mockImplementation(async () => { browser.connected = true; return false; });
   await wakeBrowserUrl('https://chatgpt.com/?cos-model-catalog=third', true);
+  expect(open).toHaveBeenCalledTimes(2);
+});
+it('shares an in-flight startup even when HTTP presence changes and the launch finishes during another probe', async () => {
+  let finishLaunch!: () => void;
+  open.mockImplementationOnce(() => new Promise(resolve => { finishLaunch = () => resolve('chrome'); }));
+  const first = wakeBrowserUrl('https://chatgpt.com/?cos-input=first');
+  await vi.waitFor(() => expect(open).toHaveBeenCalledTimes(1));
+  browser.lastSeenAt = 100;
+  let finishProbe!: (running: boolean) => void;
+  running.mockReturnValueOnce(new Promise(resolve => { finishProbe = resolve; }));
+  const second = wakeBrowserUrl('https://chatgpt.com/?cos-input=second', true);
+  await vi.waitFor(() => expect(running).toHaveBeenCalledTimes(2));
+  finishLaunch(); await first;
+  finishProbe(false); await second;
+  expect(open).toHaveBeenCalledTimes(1);
+});
+it('retains a process-alive observation made before the OS launch returns', async () => {
+  let finishLaunch!: () => void;
+  open.mockImplementationOnce(() => new Promise(resolve => { finishLaunch = () => resolve('chrome'); }));
+  const first = wakeBrowserUrl('https://chatgpt.com/?cos-input=first');
+  await vi.waitFor(() => expect(open).toHaveBeenCalledTimes(1));
+  running.mockResolvedValue(true);
+  await wakeBrowserUrl('https://chatgpt.com/?cos-input=second');
+  finishLaunch(); await first;
+  running.mockResolvedValue(false);
+  await wakeBrowserUrl('https://chatgpt.com/?cos-input=third');
   expect(open).toHaveBeenCalledTimes(2);
 });
 it('also opens for a first authored send when Chrome exited inside the HTTP presence window', async () => {

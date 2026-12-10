@@ -183,8 +183,15 @@ function tracedParts(run: FlowRow[], trace: TurnTrace, turnId: string, live: boo
   });
   // Recorded calls the outline does not show, by the aligned calls around them.
   const slotOf = new Map([...aligned].map(([index, row]) => [row.key, index]));
+  const rowOrder = new Map(run.map((row, index) => [row.key, index]));
+  const lastOutlinedRow = run.findLastIndex(row => placed.has(row.key));
+  const firstUnoutlinedSpeech = run.findIndex((row, index) => index > lastOutlinedRow &&
+    (row.event?.kind === 'assistant_message' || row.event?.kind === 'progress'));
   calls.forEach((row, position) => {
     if (slotOf.has(row.key)) return;
+    // The outline can lag behind recorded speech. Do not assign calls after
+    // that speech to an older round; the chronological pass below separates them.
+    if (firstUnoutlinedSpeech >= 0 && rowOrder.get(row.key)! > firstUnoutlinedSpeech) return;
     let before = -1, after = Infinity;
     for (let at = position - 1; at >= 0; at--) { const slot = slotOf.get(calls[at]!.key); if (slot !== undefined) { before = slot; break; } }
     for (let at = position + 1; at < calls.length; at++) { const slot = slotOf.get(calls[at]!.key); if (slot !== undefined) { after = slot; break; } }
@@ -231,8 +238,7 @@ function tracedParts(run: FlowRow[], trace: TurnTrace, turnId: string, live: boo
     placed.set(row.key, target); before = target;
   }
   // Rows keep their recorded order inside a round.
-  const order = new Map(run.map((row, index) => [row.key, index]));
-  for (const part of parts) if (part.kind === 'work') part.rows.sort((a, b) => order.get(a)! - order.get(b)!);
+  for (const part of parts) if (part.kind === 'work') part.rows.sort((a, b) => rowOrder.get(a)! - rowOrder.get(b)!);
   if (live) {
     const last = parts.at(-1);
     if (last?.kind === 'work' && last.recap === null) last.live = true;

@@ -14,7 +14,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import type { AgentInfo, AgentMessage, AgentState, ReasoningEffort, SwarmState } from '../shared/session.js';
+import type { AgentInfo as SharedAgentInfo, AgentMessage, AgentState, ReasoningEffort, SwarmState as SharedSwarmState } from '../shared/session.js';
 import { REASONING_EFFORTS, isReasoningEffort } from '../shared/session.js';
 import { getConfig } from './config.js';
 import { setWorkerSlotSource, workerSlotsRefusal } from './chats-at-once.js';
@@ -23,12 +23,54 @@ import { workerBrief, workerOwnTask } from '../shared/worker-brief.js';
 import { getChatModels, refreshForUnoffered } from './chat-models.js';
 import { resolveChatModel, type ChatModelOption } from '../shared/chat-models.js';
 import { logInfo, logWarn } from './logger.js';
+import { maskSecrets } from './secrets-shield.js';
 import { inheritWorkspace, releasePrimeWorkspace, bindAgentWorkspace } from './workspace.js';
-import { requestCorrelation } from './session/correlation.js';
+import { providerSessionConflicting, providerSessionOwner, requestCorrelation, requestCorrelationMatchesProviderSession, type RequestCorrelation } from './session/correlation.js';
 import { getSession, findSessionByConversation, recordWorkerAssignment } from './session/store.js';
 import { continuationForSession, continuationForSourceConversation } from './session/continuation.js';
 
 export const PRIME_ID = 'prime';
+
+export interface WorkerDependency {
+  worker_id: string;
+  assignment_id: string;
+}
+
+export interface WorkerCompletion {
+  assignment_id: string;
+  outcome: 'success' | 'failed' | 'cancelled';
+  details?: WorkerReportDetails;
+}
+
+export interface WorkerReportDetails {
+  changes?: string[];
+  validation?: string[];
+  blockers?: string[];
+  next_steps?: string[];
+}
+
+export interface WorkerReport extends WorkerCompletion {
+  worker_id: string;
+  result: string;
+  completed_at: number;
+  /** False for a report superseded by a later assignment or disproved by new work. */
+  current: boolean;
+}
+
+type StoredWorkerReport = Omit<WorkerReport, 'current'>;
+const MAX_WORKER_REPORTS = 4;
+const REPORT_DETAIL_KEYS = ['changes', 'validation', 'blockers', 'next_steps'] as const;
+
+/** One assignment incarnation, owned and persisted by the existing broker row. */
+export type AgentInfo = SharedAgentInfo & {
+  assignmentId?: string;
+  completion?: Omit<WorkerCompletion, 'details'>;
+  dependencies?: WorkerDependency[];
+};
+type SwarmState = Omit<SharedSwarmState, 'agents' | 'retainedWorkers'> & {
+  agents: AgentInfo[];
+  retainedWorkers?: AgentInfo[];
+};
 
 /**
  * Unacknowledged messages held per agent before the broker pushes back.
@@ -154,9 +196,19 @@ export class NoChatError extends AgentsBusyError {
   }
 }
 
+/** The refusal of a spawn whose caller nothing identifies. */
+export function unidentifiedCallerError(): IdentityLostError {
+  return new IdentityLostError(
+    'UNIDENTIFIED_CALLER: this app could not prove which ChatGPT conversation this call came from, so it will not ' +
+      'make this chat the prime agent of a run. No workers were created. The paired browser extension has to be ' +
+      'connected and this conversation has to be showing its connector activity; wait a moment and call ' +
+      'agents action=spawn again.'
+  );
+}
+
 /** Whether the caller is known only by this call's request id: no chat, no local owner. */
 function requestOnlyCaller(caller: Caller): boolean {
-  return !caller.conversationId && !caller.localOwnerId && Boolean(caller.requestId);
+  return !caller.conversationId && !caller.localOwnerId && !validProviderSessionKey(caller.providerSessionKey) && Boolean(caller.requestId);
 }
 
 /**
@@ -167,6 +219,9 @@ function requestOnlyCaller(caller: Caller): boolean {
 export function primeOwnerSentence(caller: Caller, runId: string): string {
   const exact = exactCaller(caller);
   if (exact.conversationId) return `This conversation is now the prime agent of run ${runId}. `;
+  if (validProviderSessionKey(exact.providerSessionKey)) return `This OpenAI provider session is now the prime owner of run ${runId}. ` +
+    'The family is isolated by the host-provided session and user metadata; it is not linked to the ChatGPT transcript. ' +
+    'Workers report through later MCP tool results in this same session. ';
   if (!requestOnlyCaller(exact)) return `This request is now the prime agent of run ${runId}. `;
   return `This request is now the prime agent of run ${runId}. It came without a ChatGPT chat the app could identify, ` +
     'so only later tool calls of this same request can reach the run. A call that arrives as a new request (a client ' +
@@ -298,6 +353,8 @@ function canStageFinish(agent: Agent): boolean {
 interface Agent {
   info: AgentInfo;
   queue: AgentMessage[];
+  reports?: StoredWorkerReport[];
+  dependentSpawns?: StoredDependentSpawn[];
 }
 
 /**
@@ -322,6 +379,8 @@ interface Run {
   primeConversationId: string | null;
   /** Inbound HTTP request that created this family before its chat was known. */
   primeRequestId?: string;
+  /** Stable host-provided MCP conversation principal when no page conversation id exists. */
+  primeProviderSessionKey?: string;
   /** Trusted local control API principal; never a claimed ChatGPT conversation. */
   localOwnerId?: string;
   startedAt: number;
@@ -395,6 +454,7 @@ interface DormantRun {
   setupProfileId?: string;
   primeConversationId: string | null;
   primeRequestId?: string;
+  primeProviderSessionKey?: string;
   localOwnerId?: string;
   startedAt: number;
   parkedAt: number;
@@ -515,6 +575,7 @@ const unpublishedRuns = new Set<Run>();
 interface SpawnStageState {
   run: Run;
   created: Agent[];
+  dependentSpawn?: StoredDependentSpawn;
   /** Resource allocation is complete; foreign critical writes must not admit an earlier stage. */
   durableReady: boolean;
   becamePrime: boolean;
@@ -549,6 +610,7 @@ interface FinishStageState {
   agent: Agent;
   info: AgentInfo;
   report: AgentMessage;
+  structuredReport?: StoredWorkerReport;
   /**
    * Normal inbox rows whose delivery this finish observation itself proves.
    *
@@ -769,6 +831,8 @@ export interface Caller {
   conversationId?: string | null;
   /** Transport-provided request ID, never a model argument. */
   requestId?: string | null;
+  /** Hashed OpenAI session principal, scoped by Setup profile and connector surface. */
+  providerSessionKey?: string | null;
   sessionId?: string | null;
   /** Setup profile of the MCP endpoint generation that accepted this call. */
   setupProfileId?: string | null;
@@ -777,7 +841,7 @@ export interface Caller {
 }
 
 type Family = Run | DormantRun;
-type FamilyOwner = Pick<Run, 'primeConversationId' | 'primeRequestId' | 'localOwnerId' | 'setupProfileId'>;
+type FamilyOwner = Pick<Run, 'primeConversationId' | 'primeRequestId' | 'primeProviderSessionKey' | 'localOwnerId' | 'setupProfileId'>;
 
 /** Parked fleets keep their last incarnation, even when several have the same prime. */
 function familyKey(owner: Family): string {
@@ -847,28 +911,44 @@ function familyForAddress(runId: string): Family | null {
   return matches.length === 1 ? matches[0]! : null;
 }
 
-function exactCaller(caller: Caller): Caller {
+function exactCaller(input: Caller): Caller {
+  // Every ownership gate passes through here: a key two native chats both claimed, even while
+  // this call was awaiting, identifies nobody.
+  const caller = input.providerSessionKey && providerSessionConflicting(input.providerSessionKey)
+    ? { ...input, providerSessionKey: null } : input;
   const proof = requestCorrelation(caller.requestId);
-  return proof && !caller.conversationId
-    ? { ...caller, conversationId: proof.conversationId, sessionId: proof.sessionId }
-    : caller;
+  if (!proof) return caller;
+  const providerMatches = !caller.providerSessionKey || requestCorrelationMatchesProviderSession(proof, caller.providerSessionKey);
+  if (!providerMatches) return { ...caller, conversationId: proof.conversationId, sessionId: proof.sessionId, providerSessionKey: null };
+  return {
+    ...caller,
+    ...(!caller.conversationId ? { conversationId: proof.conversationId, sessionId: proof.sessionId } : {})
+  };
 }
 
 function hasCallerIdentity(caller: Caller): boolean {
   if (caller.localOwnerId) return validLocalOwner(caller.localOwnerId) && !caller.conversationId && !caller.requestId;
-  return Boolean(caller.conversationId || (getConfig().multiAgent.allowUnattributedCalls && caller.requestId));
+  return Boolean(caller.conversationId || validProviderSessionKey(caller.providerSessionKey) ||
+    (getConfig().multiAgent.allowUnattributedCalls && caller.requestId));
 }
 
 function validLocalOwner(value: unknown): value is string {
   return typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
 }
 
+export function validProviderSessionKey(value: unknown): value is string {
+  return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+}
+
 function ownsPrime(caller: Caller, owner: FamilyOwner): boolean {
   if (owner.localOwnerId) return hasCallerIdentity(caller) && caller.localOwnerId === owner.localOwnerId;
   if (caller.localOwnerId) return false;
+  if (owner.primeProviderSessionKey) return validProviderSessionKey(caller.providerSessionKey) &&
+    caller.providerSessionKey === owner.primeProviderSessionKey;
   // Once attached, only the current frontend owns the fleet. In particular, an old request
   // from A cannot recover prime authority after the durable session has moved to B.
   if (owner.primeConversationId) return caller.conversationId === owner.primeConversationId;
+  if (caller.providerSessionKey) return false;
   return Boolean(owner.primeRequestId && !requestCorrelation(owner.primeRequestId) &&
     !caller.conversationId && getConfig().multiAgent.allowUnattributedCalls && caller.requestId === owner.primeRequestId);
 }
@@ -908,7 +988,9 @@ function familiesForCaller(input: Caller, includeUnpublished = false): Family[] 
     const stagedRequest = includeUnpublished && unpublished && owner.primeRequestId &&
       (owner.primeRequestId === caller.requestId || Boolean(caller.conversationId &&
         requestCorrelation(owner.primeRequestId)?.conversationId === caller.conversationId));
-    return setupProfileMatches(caller, owner) && (stagedRequest || belongsToFamilyIdentity(caller, owner));
+    const stagedProvider = includeUnpublished && unpublished && validProviderSessionKey(owner.primeProviderSessionKey) &&
+      caller.providerSessionKey === owner.primeProviderSessionKey;
+    return setupProfileMatches(caller, owner) && (stagedRequest || stagedProvider || belongsToFamilyIdentity(caller, owner));
   });
 }
 
@@ -934,6 +1016,42 @@ let requestOwnerEpoch = 0;
 /** Rebuild the fleet projection from exact request proof and the durable current frontend.
  * No request is relabelled as a newer turn. Workers discovered after an anonymous spawn keep
  * their worker role; their already-accepted fleet is entrusted to the real root prime. */
+const skippedPromotions = new Set<string>();
+/** One log line per family and reason; never the provider key or host metadata. */
+function noteSkippedPromotion(owner: Family, why: string): void {
+  const key = `${familyKey(owner)}:${why}`;
+  if (skippedPromotions.has(key)) return;
+  skippedPromotions.add(key);
+  if (skippedPromotions.size > 256) skippedPromotions.delete(skippedPromotions.values().next().value!);
+  logInfo(`multi-agent: provider-owned family ${familyKey(owner)} not attached to a conversation: ${why}`);
+}
+
+/**
+ * Exact page proof that may attach a provisional family to its conversation. A request-owned
+ * family needs proof for its own request. A provider-owned family needs proof carrying its own
+ * key: for its creating request, or for any request of the same host session (a restart, or a
+ * spawn without `x-request-id`). Proof for its request that carries another key never attaches it.
+ */
+/** The proof captured before reconciliation awaited still attaches this family, unchanged. */
+function ownerProofHolds(owner: Family, proof: RequestCorrelation): boolean {
+  if (!owner.primeProviderSessionKey) return true;
+  const current = familyOwnerProof(owner);
+  if (current?.requestId === proof.requestId && current.conversationId === proof.conversationId) return true;
+  noteSkippedPromotion(owner, 'its host session binding changed while it was being attached');
+  return false;
+}
+
+function familyOwnerProof(owner: Family): RequestCorrelation | null {
+  const own = owner.primeRequestId ? requestCorrelation(owner.primeRequestId) : null;
+  if (!owner.primeProviderSessionKey) return own;
+  if (own) {
+    if (requestCorrelationMatchesProviderSession(own, owner.primeProviderSessionKey)) return own;
+    noteSkippedPromotion(owner, 'page proof for its request carries another host session');
+    return null;
+  }
+  return providerSessionOwner(owner.primeProviderSessionKey);
+}
+
 export function reconcileAgentRequestOwners(): Promise<void> {
   requestOwnerRecoveryAgain = true;
   if (requestOwnerRecovery) return requestOwnerRecovery;
@@ -943,8 +1061,8 @@ export function reconcileAgentRequestOwners(): Promise<void> {
       requestOwnerRecoveryAgain = false;
       let attached = false;
       for (const owner of allFamilies()) {
-        if (owner.primeConversationId || !owner.primeRequestId || unpublishedRuns.has(owner as Run)) continue;
-        const proof = requestCorrelation(owner.primeRequestId);
+        if (owner.primeConversationId || unpublishedRuns.has(owner as Run)) continue;
+        const proof = familyOwnerProof(owner);
         if (!proof) continue;
         const session = await getSession(proof.sessionId);
         if (!session?.conversationId || !session.chatIds.includes(proof.conversationId)) continue;
@@ -981,6 +1099,8 @@ export function reconcileAgentRequestOwners(): Promise<void> {
           for (const agent of owner.agents.values()) {
             if (epoch !== requestOwnerEpoch) return;
             if (!allFamilies().includes(owner) || owner.primeConversationId) break;
+            // Each origin write follows an await; a key that became ambiguous meanwhile writes nothing more.
+            if (!ownerProofHolds(owner, proof)) break;
             if (agent.info.role !== 'worker' || !agent.info.conversationId) continue;
             await noteChatOrigin(agent.info.conversationId, { kind: 'worker',
               fromSessionId: parentSession.id, agentId: agent.info.id, task: agent.info.task });
@@ -994,6 +1114,8 @@ export function reconcileAgentRequestOwners(): Promise<void> {
         if (latest.conversationId !== session.conversationId || [...parentBindings].some(([parent, binding]) =>
           !allFamilies().includes(parent) || parent.primeConversationId !== binding)) { requestOwnerRecoveryAgain = true; continue; }
         if (!allFamilies().includes(owner) || owner.primeConversationId || isWorkerConversation(target)) continue;
+        // Last check after the last await: a key that became conflicting or moved never attaches.
+        if (!ownerProofHolds(owner, proof)) continue;
         const handoff = continuationForSession(targetSessionId);
         // The durable session can already name B while the same handoff still owns the
         // broker's A -> B publication. Join its source projection so that publication moves
@@ -1001,7 +1123,16 @@ export function reconcileAgentRequestOwners(): Promise<void> {
         const transferring = handoff && allFamilies().some(family => family !== owner &&
           family.primeConversationId === handoff.from && family.transfer?.from === handoff.from);
         if (transferring) target = handoff!.from;
+        // The request id stays as the restore discriminator, as for request-owned families. A
+        // provider family created without one would collide with that conversation's ordinary
+        // family on restore, so it stays provider-owned and reachable by its key.
+        if (!owner.primeRequestId && allFamilies().some(family => family !== owner &&
+          family.primeConversationId === target && !family.primeRequestId)) {
+          noteSkippedPromotion(owner, 'its conversation already has a family and this one has no request id to tell them apart');
+          continue;
+        }
         owner.primeConversationId = target;
+        owner.primeProviderSessionKey = undefined;
         owner.agents.get(PRIME_ID)!.info.conversationId = target;
         for (const agent of owner.agents.values()) agent.info.primeConversationId = target;
         // A handoff already in progress owns fleets discovered before its commit too.
@@ -1108,6 +1239,7 @@ function reactivateDormantRun(dormant: DormantRun): Run | null {
     setupProfileId: dormant.setupProfileId,
     primeConversationId: dormant.primeConversationId,
     primeRequestId: dormant.primeRequestId,
+    primeProviderSessionKey: dormant.primeProviderSessionKey,
     localOwnerId: dormant.localOwnerId,
     // The browser-command fence gets a new incarnation id, but this is still the same prime's
     // worker history. Keep the original history start instead of pretending the workers were
@@ -1370,6 +1502,41 @@ export function statusForCaller(caller: Caller): CallerSwarmStatus {
 }
 
 /**
+ * Wait on the existing inbox publication event, without consuming any report.
+ * The outer MCP result still owns the offer and its subsequent acknowledgement.
+ */
+export async function waitForPrimeReport(input: Caller, callStartedAt: number, timeoutMs: number): Promise<'message' | 'no-workers' | 'not-prime' | 'timeout'> {
+  type Ready = 'message' | 'no-workers' | 'not-prime';
+  const ready = (): Ready | null => {
+    const caller = exactCaller(input);
+    const owner = selectedFamily(caller);
+    if (!getConfig().multiAgent.enabled || !owner || !ownsPrime(caller, owner)) return 'not-prime';
+    const prime = owner.agents.get(PRIME_ID);
+    if (prime?.queue.some(message => message.ackedAt === null && !message.offeredViaRevival &&
+        !unpublishedMessages.has(message) && (message.offeredAt === null || message.offeredAt >= callStartedAt))) return 'message';
+    if (!hasPendingDependencies(owner) && ![...owner.agents.values()].some(agent => agent.info.role === 'worker' &&
+        occupiesSlot(agent.info.state) && !unpublishedAgents.has(agent))) return 'no-workers';
+    return null;
+  };
+  const immediate = ready();
+  if (immediate) return immediate;
+  return new Promise(resolve => {
+    const finish = (reason: Ready | 'timeout') => {
+      unsubscribe();
+      clearTimeout(timer);
+      resolve(reason);
+    };
+    const check = () => {
+      const reason = ready();
+      if (reason) finish(reason);
+    };
+    const unsubscribe = onSwarmChange(check);
+    const timer = setTimeout(() => finish(ready() ?? 'timeout'), timeoutMs);
+    check();
+  });
+}
+
+/**
  * Who is calling, or null.
  *
  * One lookup, because there is one identity: the conversation this call was proven to come
@@ -1477,6 +1644,7 @@ function makeWorker(id: string, label: string, task: string, model: string | nul
     info: {
       id,
       role: 'worker',
+      assignmentId: randomUUID(),
       label,
       task,
       jobTitle: (workerOwnTask(task).split(/[\r\n]/, 1)[0]?.trim() ?? '').slice(0, 160) || undefined,
@@ -1606,16 +1774,29 @@ function globalFreeWorkerSlots(): number {
  * `/goal/draft`, the pickup tree asks it through `owedPickups`, and both describe the wait to
  * the user through the same `goalWaitFor` reason.
  */
+function workersOfPrime(conversationId: string | null | undefined): Agent[] {
+  if (!conversationId) return [];
+  return [...runs.values()].filter(run => run.primeConversationId === conversationId && !unpublishedRuns.has(run))
+    .flatMap(workingWorkers);
+}
+
+/** Silence while the prime's own delegated assignments are live is not evidence of a failed page. */
+export function primeHasWorkingWorkers(conversationId: string | null | undefined): boolean {
+  return workersOfPrime(conversationId).length > 0 || Boolean(conversationId && allFamilies().some(owner =>
+    owner.primeConversationId === conversationId && hasPendingDependencies(owner)));
+}
+
 export function waitingForSubAgents(conversationId: string | null | undefined): boolean {
-  const working = workingWorkers(runForConversation(conversationId));
+  const working = workersOfPrime(conversationId);
   // The Goal step reviewer (#1832) holds by itself, whatever the setting, but only within its own limit.
   if (working.some(agent => reviewerHolding(agent))) return true;
-  return getConfig().multiAgent.waitForSubAgents === true && working.some(agent => agent.info.reviewer !== true);
+  return getConfig().multiAgent.waitForSubAgents === true && (working.some(agent => agent.info.reviewer !== true) ||
+    Boolean(conversationId && allFamilies().some(owner => owner.primeConversationId === conversationId && hasPendingDependencies(owner))));
 }
 
 /** Until when this chat's working Goal step reviewer holds its next step (#1832), or null when none does. */
 export function reviewerHoldUntil(conversationId: string | null | undefined, now = Date.now()): number | null {
-  const holding = workingWorkers(runForConversation(conversationId)).filter(agent => reviewerHolding(agent, now));
+  const holding = workersOfPrime(conversationId).filter(agent => reviewerHolding(agent, now));
   return holding.length ? Math.max(...holding.map(agent => agent.info.reviewAskedAt! + REVIEW_MAX_MS)) : null;
 }
 
@@ -1641,9 +1822,14 @@ export function reviewerFor(conversationId: string | null | undefined): AgentInf
 }
 
 function recount(agent: Agent): void {
-  const live = agent.queue.filter((message) => message.ackedAt === null && !unpublishedMessages.has(message));
-  agent.info.pending = live.length;
-  agent.info.awaitingAck = live.filter((message) => message.offeredAt !== null).length;
+  let pending = 0, awaitingAck = 0;
+  for (const message of agent.queue) {
+    if (message.ackedAt !== null || unpublishedMessages.has(message)) continue;
+    pending++;
+    if (message.offeredAt !== null) awaitingAck++;
+  }
+  agent.info.pending = pending;
+  agent.info.awaitingAck = awaitingAck;
 }
 
 function primeAgent(run: Run | null): Agent {
@@ -1709,6 +1895,7 @@ function parkRun(run: Run | null, reason: string): boolean {
     setupProfileId: current.setupProfileId,
     primeConversationId: current.primeConversationId,
     primeRequestId: current.primeRequestId,
+    primeProviderSessionKey: current.primeProviderSessionKey,
     localOwnerId: current.localOwnerId,
     startedAt: current.startedAt,
     parkedAt: Date.now(),
@@ -1789,6 +1976,13 @@ export function hasRetiredWorkerLeases(): boolean {
 export interface SpawnInput {
   /** `reviewer` only from the app's Goal step reviewer (#1832); the agents tool cannot set it. */
   workers: ReadonlyArray<{ label?: string; task: string; model?: string | null; reasoning_effort?: string | null; reviewer?: boolean }>;
+  /** All predecessors must have explicitly completed these exact assignments successfully. */
+  depends_on?: readonly WorkerDependency[];
+  queue_dependencies?: boolean;
+  /** Internal scheduler identity; never accepted from MCP. */
+  dependentBatchId?: string;
+  /** Original workspace identity captured by admission, not a new permission grant. */
+  dependentWorkspace?: { virtual: string; real: string } | null;
   /**
    * What every worker in this spawn needs to know, written once.
    *
@@ -1809,6 +2003,257 @@ export interface SpawnResult {
   runId: string;
   /** App defaults from Settings that this account does not offer, and what was used instead. */
   defaultNotes?: string[];
+  queued?: DependentSpawnStatus;
+}
+
+export interface DependentSpawnStatus {
+  id: string;
+  status: 'pending' | 'admitted' | 'failed';
+  dependencies: WorkerDependency[];
+  worker_ids?: string[];
+  assignments?: WorkerDependency[];
+  reason?: string;
+}
+
+interface StoredDependentSpawn extends DependentSpawnStatus {
+  workers: SpawnInput['workers'];
+  context: string | null;
+  workspace: NonNullable<SpawnInput['dependentWorkspace']> | null;
+}
+
+const MAX_DEPENDENT_BATCHES = 32;
+const unpublishedDependentSpawns = new WeakSet<StoredDependentSpawn>();
+const dependentFailures = new WeakMap<StoredDependentSpawn, { reason: string; report?: AgentMessage }>();
+const dependentRequests = new Map<string, Set<{ cancelled: boolean }>>();
+
+/** Track only live pre-admission requests so Stop also fences a workspace lookup in flight. */
+export function beginDependentSpawnRequest(conversationId: string | null | undefined) {
+  if (!conversationId) throw new AgentError('DEPENDENCY_OWNER_UNAVAILABLE: exact prime conversation required.');
+  let requests = dependentRequests.get(conversationId);
+  if (!requests) dependentRequests.set(conversationId, requests = new Set());
+  const token = { cancelled: false };
+  requests.add(token);
+  return {
+    assertCurrent() {
+      if (token.cancelled || dependentRequests.get(conversationId) !== requests)
+        throw new AgentError('DEPENDENCY_CANCELLED: the prime was stopped or blocked.');
+    },
+    release() {
+      requests.delete(token);
+      if (!requests.size && dependentRequests.get(conversationId) === requests) dependentRequests.delete(conversationId);
+    }
+  };
+}
+
+function dependentStatus(batch: StoredDependentSpawn): DependentSpawnStatus {
+  const { id, status, dependencies, worker_ids, assignments, reason } = batch;
+  return structuredClone({ id, status, dependencies, ...(worker_ids ? { worker_ids } : {}), ...(assignments ? { assignments } : {}), ...(reason ? { reason } : {}) });
+}
+
+function dependentBatches(owner: Family): StoredDependentSpawn[] {
+  return owner.agents.get(PRIME_ID)?.dependentSpawns ?? [];
+}
+
+function hasPendingDependencies(owner: Family): boolean {
+  return dependentBatches(owner).some(batch => batch.status === 'pending' && !unpublishedDependentSpawns.has(batch));
+}
+
+export function queuedDependentSpawnsForCaller(input: Caller): DependentSpawnStatus[] {
+  const caller = exactCaller(input);
+  const owner = selectedFamily(caller);
+  return owner && ownsPrime(caller, owner) ? dependentBatches(owner).filter(batch => !unpublishedDependentSpawns.has(batch)).map(dependentStatus) : [];
+}
+
+/** Wait for exact assignment settlement, including unsuccessful outcomes, without consuming reports. */
+export function primeWaitDependencyState(conversationId: string, runId: string, input: readonly WorkerDependency[]): 'pending' | 'settled' | 'invalid' {
+  if (!getConfig().multiAgent.enabled || !conversationId || !runId) return 'invalid';
+  const owner = selectedFamily({ conversationId, runId });
+  if (!owner || owner.primeConversationId !== conversationId) return 'invalid';
+  let dependencies: WorkerDependency[];
+  try { dependencies = normalizeDependencies(input); } catch { return 'invalid'; }
+  if (!dependencies.length) return 'invalid';
+  let pending = false;
+  for (const dependency of dependencies) {
+    const agent = owner.agents.get(dependency.worker_id);
+    if (!agent || agent.info.role !== 'worker' || unpublishedAgents.has(agent) || agent.info.assignmentId !== dependency.assignment_id) return 'invalid';
+    if (occupiesSlot(agent.info.state) || agent.info.silenceParked) pending = true;
+  }
+  return pending ? 'pending' : 'settled';
+}
+
+function dependentBatchKey(batch: Pick<StoredDependentSpawn, 'workers' | 'context' | 'dependencies'>): string {
+  return JSON.stringify([batch.workers, batch.context, batch.dependencies]);
+}
+
+/** Validate every predecessor, even when an earlier one is still running. */
+function dependencyDisposition(owner: Family, dependencies: readonly WorkerDependency[]): { ready: boolean; reason?: string } {
+  let ready = true;
+  for (const dependency of dependencies) {
+    const worker = owner.agents.get(dependency.worker_id);
+    if (!worker || worker.info.role !== 'worker' || unpublishedAgents.has(worker) || worker.info.assignmentId !== dependency.assignment_id)
+      return { ready: false, reason: `DEPENDENCY_ASSIGNMENT_UNAVAILABLE: ${dependency.worker_id} no longer owns the exact assignment.` };
+    const completion = worker.info.completion;
+    if (completion?.assignment_id === dependency.assignment_id && completion.outcome !== 'success')
+      return { ready: false, reason: `DEPENDENCY_UNSUCCESSFUL: ${dependency.worker_id} reported ${completion.outcome}.` };
+    if (worker.info.state === 'failed' || ((worker.info.state === 'finished' || worker.info.state === 'sleeping') && !completion && !worker.info.silenceParked))
+      return { ready: false, reason: `DEPENDENCY_UNSUCCESSFUL: ${dependency.worker_id} stopped without an exact successful report.` };
+    if (completion?.assignment_id !== dependency.assignment_id || completion.outcome !== 'success' ||
+        (worker.info.state !== 'sleeping' && worker.info.state !== 'finished')) ready = false;
+  }
+  return { ready };
+}
+
+/** Queue a complete brief under its durable family, without reserving slots or opening chats. */
+export function stageDependentSpawn(input: SpawnInput): { queued: DependentSpawnStatus; runId: string; commit(): void; rollback(): void } {
+  requireEnabled();
+  const caller = exactCaller(input.caller);
+  requireFamilySelection(caller);
+  const owner = selectedFamily(caller);
+  if (!owner || !ownsPrime(caller, owner) || !owner.primeConversationId || caller.conversationId !== owner.primeConversationId)
+    throw new AgentError('DEPENDENCY_OWNER_UNAVAILABLE: queued dependencies require an exact ChatGPT prime conversation.');
+  if (owner.transfer) throw new AgentError('PRIME_TRANSFER_IN_PROGRESS: retry after the prime transfer settles.');
+  const dependencies = normalizeDependencies(input.depends_on);
+  if (!dependencies.length) throw new AgentError('DEPENDENCY_INVALID: queue_dependencies requires depends_on.');
+  const workers = normalizeQueuedWorkers(input.workers);
+  const context = input.context?.trim() || null;
+  if (context && context.length > MAX_CONTEXT_CHARS) throw new AgentError('The shared context is too long.');
+  const prime = owner.agents.get(PRIME_ID)!;
+  const batches = prime.dependentSpawns ??= [];
+  const key = dependentBatchKey({ workers, context, dependencies });
+  const repeat = batches.find(batch => dependentBatchKey(batch) === key);
+  if (repeat) {
+    if (unpublishedDependentSpawns.has(repeat)) throw new AgentError('SPAWN_IN_PROGRESS: the queued batch is crossing its durable acceptance barrier.');
+    return { queued: dependentStatus(repeat), runId: familyKey(owner), commit() {}, rollback() {} };
+  }
+  const disposition = dependencyDisposition(owner, dependencies);
+  if (disposition.reason) throw new AgentError(disposition.reason);
+  if (workers.length > getConfig().multiAgent.maxWorkers) throw new AgentError('DEPENDENCY_INVALID: batch exceeds the configured worker limit.');
+  if (batches.length >= MAX_DEPENDENT_BATCHES) throw new AgentError('DEPENDENCY_QUEUE_FULL: this family has reached its retained batch limit.');
+  const workspace = input.dependentWorkspace ? { virtual: input.dependentWorkspace.virtual, real: input.dependentWorkspace.real } : null;
+  const batch: StoredDependentSpawn = { id: randomUUID(), status: 'pending', dependencies, workers, context, workspace };
+  unpublishedDependentSpawns.add(batch);
+  batches.push(batch);
+  changed();
+  return { queued: dependentStatus(batch), runId: familyKey(owner),
+    commit() {
+      const current = selectedFamily(caller);
+      if (!current || current.agents.get(PRIME_ID) !== prime || current.transfer || !batches.includes(batch))
+        throw new AgentError('DEPENDENCY_OWNER_CHANGED: the queued family changed before acceptance.');
+      unpublishedDependentSpawns.delete(batch);
+      changed('telemetry');
+    },
+    rollback() { unpublishedDependentSpawns.delete(batch); const i = batches.indexOf(batch); if (i >= 0) batches.splice(i, 1); changed(); } };
+}
+
+function normalizeQueuedWorkers(workers: SpawnInput['workers'], validateOffer = true): SpawnInput['workers'] {
+  if (!Array.isArray(workers) || !workers.length || workers.length > 8) throw new AgentError('DEPENDENCY_INVALID: expected one to eight workers.');
+  return workers.map((worker, index) => {
+    if (!worker || typeof worker.task !== 'string' || !worker.task.trim() || worker.task.length > (worker.reviewer ? REVIEW_TEXT_CHARS : MAX_TASK_CHARS) ||
+        (worker.label !== undefined && (typeof worker.label !== 'string' || worker.label.length > MAX_LABEL_CHARS)))
+      throw new AgentError('DEPENDENCY_INVALID: invalid worker brief.');
+    const model = worker.model === undefined ? undefined : normalizeModel(index, worker.model);
+    const reasoning_effort = worker.reasoning_effort === undefined ? undefined : normalizeReasoningEffort(index, worker.reasoning_effort);
+    if (validateOffer) validateWorkerModel(index, model ?? null, reasoning_effort ?? null, getChatModels().models);
+    return { task: worker.task.trim(), ...(worker.label ? { label: worker.label.trim() } : {}),
+      ...(model !== undefined ? { model } : {}), ...(reasoning_effort !== undefined ? { reasoning_effort } : {}), ...(worker.reviewer === true ? { reviewer: true } : {}) };
+  });
+}
+
+function restoreDependentSpawns(entries: StoredDependentSpawn[]): StoredDependentSpawn[] {
+  const restored: StoredDependentSpawn[] = [];
+  if (entries.length > MAX_DEPENDENT_BATCHES) return [];
+  const seen = new Map<string, number>();
+  for (const raw of entries) if (raw && typeof raw.id === 'string') seen.set(raw.id, (seen.get(raw.id) ?? 0) + 1);
+  for (const raw of entries.slice(0, MAX_DEPENDENT_BATCHES)) {
+    try {
+      if (!raw || typeof raw.id !== 'string' || !managedAllocationRunPattern.test(raw.id) || seen.get(raw.id) !== 1 ||
+          !['pending', 'admitted', 'failed'].includes(raw.status) ||
+          (raw.context !== null && (typeof raw.context !== 'string' || raw.context.length > MAX_CONTEXT_CHARS)) ||
+          (raw.workspace !== null && (!raw.workspace || typeof raw.workspace.virtual !== 'string' || !raw.workspace.virtual.startsWith('/') ||
+            raw.workspace.virtual.length > 4096 || typeof raw.workspace.real !== 'string' || !raw.workspace.real || raw.workspace.real.length > 4096))) continue;
+      const workers = normalizeQueuedWorkers(raw.workers, false);
+      const dependencies = normalizeDependencies(raw.dependencies);
+      if (!dependencies.length) continue;
+      const worker_ids = raw.status === 'admitted' && Array.isArray(raw.worker_ids) && raw.worker_ids.length === workers.length &&
+        raw.worker_ids.every(id => typeof id === 'string' && /^worker-[1-9][0-9]*$/.test(id)) && new Set(raw.worker_ids).size === workers.length ? raw.worker_ids : undefined;
+      if (raw.status === 'admitted' && !worker_ids) continue;
+      const assignments = raw.status === 'admitted' && raw.assignments ? normalizeDependencies(raw.assignments) : undefined;
+      if (assignments && (assignments.length !== workers.length || !assignments.every(assignment => worker_ids?.includes(assignment.worker_id)))) continue;
+      restored.push({ id: raw.id, status: raw.status, workers, dependencies, context: raw.context,
+        workspace: raw.workspace ? { virtual: raw.workspace.virtual, real: raw.workspace.real } : null,
+        ...(worker_ids ? { worker_ids: [...worker_ids] } : {}),
+        ...(assignments ? { assignments } : {}),
+        ...(typeof raw.reason === 'string' ? { reason: raw.reason.slice(0, 500) } : {}) });
+    } catch { /* An invalid saved brief is not authority to open a worker. */ }
+  }
+  return restored;
+}
+
+export function pendingDependentSpawnInputs(): Array<{ input: SpawnInput; reason?: string; ready: boolean }> {
+  return allFamilies().flatMap(owner => owner.transfer || unpublishedRuns.has(owner as Run) ? [] : dependentBatches(owner)
+    .filter(batch => batch.status === 'pending' && !unpublishedDependentSpawns.has(batch))
+    .map(batch => {
+      const disposition = dependencyDisposition(owner, batch.dependencies);
+      const failure = dependentFailures.get(batch);
+      const capacity = !('runId' in owner && activeSpawnStages.has(owner)) &&
+        batch.workers.length + ('runId' in owner ? workingWorkers(owner).length : 0) <= getConfig().multiAgent.maxWorkers &&
+        batch.workers.length <= globalFreeWorkerSlots();
+      return { input: { caller: { conversationId: owner.primeConversationId, setupProfileId: owner.setupProfileId, runId: familyKey(owner) },
+        workers: structuredClone(batch.workers), context: batch.context, depends_on: structuredClone(batch.dependencies), dependentBatchId: batch.id,
+        dependentWorkspace: structuredClone(batch.workspace) },
+        ready: disposition.ready && capacity && !failure, reason: failure?.reason ?? disposition.reason };
+    }));
+}
+
+/** Publish a failed batch and its report together, only after the critical snapshot accepts both. */
+export async function failDependentSpawn(input: SpawnInput, reason: string): Promise<boolean> {
+  // Internal cancellation must also see a hidden reactivation crossing its acceptance barrier.
+  const owner = selectedFamily(exactCaller(input.caller), true);
+  const batch = owner && dependentBatches(owner).find(item => item.id === input.dependentBatchId && item.status === 'pending');
+  if (!owner || !batch) return false;
+  const prime = owner.agents.get(PRIME_ID)!;
+  let failure = dependentFailures.get(batch);
+  if (!failure) {
+    // A Stop may race worktree allocation or the admission write. Withdraw staged workers
+    // before serializing failure; the admission's final assertion also fences that old stage.
+    if ('runId' in owner) {
+      const stage = activeSpawnStages.get(owner);
+      if (stage?.dependentSpawn === batch) settleSpawnStage(stage, false);
+    }
+    failure = { reason: reason.slice(0, 500) };
+    const report = newMessage('scheduler', PRIME_ID, `[Queued worker batch ${batch.id} failed] ${failure.reason}`);
+    try {
+      assertRoom(prime, 1);
+      unpublishedMessages.add(report);
+      enqueue(prime, report);
+      failure.report = report;
+    } catch { unpublishedMessages.delete(report); /* The status still retains the failure. */ }
+    dependentFailures.set(batch, failure);
+    changed();
+  }
+  // If this write fails, the staged cancellation remains a denial fence in memory and the
+  // next maintenance pass retries it. Never reopen a cancelled batch on an IO failure.
+  if (!(await persistCriticalSwarmNow())) throw new AgentError('DEPENDENCY_DURABILITY_UNAVAILABLE: queued cancellation is not yet durable.');
+  if (dependentFailures.get(batch) !== failure || batch.status !== 'pending') return false;
+  batch.status = 'failed';
+  batch.reason = failure.reason;
+  dependentFailures.delete(batch);
+  if (failure.report) unpublishedMessages.delete(failure.report);
+  recount(prime);
+  changed('telemetry');
+  return true;
+}
+
+/** Stop/Block cancels only the named prime's queued work, not already admitted workers. */
+export async function cancelDependentSpawnsForPrime(conversationId: string, reason = 'DEPENDENCY_CANCELLED: the prime was stopped or blocked.'): Promise<number> {
+  for (const request of dependentRequests.get(conversationId) ?? []) request.cancelled = true;
+  const inputs = allFamilies().filter(owner => owner.primeConversationId === conversationId).flatMap(owner =>
+    dependentBatches(owner).filter(batch => batch.status === 'pending').map(batch => ({
+      caller: { conversationId, setupProfileId: owner.setupProfileId, runId: familyKey(owner) },
+      workers: batch.workers, depends_on: batch.dependencies, dependentBatchId: batch.id
+    })));
+  const results = await Promise.all(inputs.map(input => failDependentSpawn(input, reason)));
+  return results.filter(Boolean).length;
 }
 
 /**
@@ -1825,6 +2270,7 @@ export interface StagedSpawn extends SpawnResult {
   newlyStagedWorkerIds: readonly string[];
   /** Makes this stage eligible for critical snapshots only after resource setup completes. */
   prepareDurability: () => void;
+  assertDependencies: () => void;
   commit: () => void;
   rollback: () => void;
 }
@@ -1844,6 +2290,11 @@ function settleSpawnStage(stage: SpawnStageState, accepted: boolean): void {
   unpublishedRuns.delete(stage.run);
 
   if (accepted) {
+    if (stage.dependentSpawn) {
+      stage.dependentSpawn.status = 'admitted';
+      stage.dependentSpawn.worker_ids = stage.created.map(agent => agent.info.id);
+      stage.dependentSpawn.assignments = stage.created.map(agent => ({ worker_id: agent.info.id, assignment_id: agent.info.assignmentId! }));
+    }
     // The exact topology already crossed the immediate durable barrier. Publishing it changes
     // only live readers and the ordinary/debounced mirror, not the critical durability revision.
     if (runs.get(stage.run.runId) === stage.run) changed('telemetry');
@@ -1865,6 +2316,7 @@ function settleSpawnStage(stage: SpawnStageState, accepted: boolean): void {
       releasePrimeWorkspace(current.primeConversationId, current.runId);
       dormantRuns.set(familyKey(stage.resumedDormant), {
         ...stage.resumedDormant,
+        formerRunIds: current.formerRunIds,
         agents: current.agents,
         transfer: current.transfer
       });
@@ -1988,7 +2440,16 @@ export function stageSpawn(input: SpawnInput): StagedSpawn {
   const stage = owner ? activeSpawnStages.get(owner) : undefined;
   // An exact retry can match workers that were already accepted earlier. That is not a new
   // mutation and therefore needs no publication transaction.
-  if (!stage) return { ...result, newlyStaged: false, newlyStagedWorkerIds: [], prepareDurability: () => undefined, commit: () => undefined, rollback: () => undefined };
+  const dependencies = normalizeDependencies(input.depends_on);
+  const assertDependencies = (): void => {
+    if (!dependencies.length) return;
+    if (!owner || runs.get(result.runId) !== owner) throw new AgentError('DEPENDENCY_OWNER_CHANGED: the predecessor family is no longer active.');
+    requireSuccessfulDependencies(owner, dependencies);
+    if (input.dependentBatchId && (stage?.settled || owner.transfer || !ownsPrime(exactCaller(input.caller), owner) ||
+        !dependentBatches(owner).some(batch => batch.id === input.dependentBatchId && batch.status === 'pending' && !dependentFailures.has(batch))))
+      throw new AgentError('DEPENDENCY_BATCH_CHANGED: queued admission no longer owns this batch.');
+  };
+  if (!stage) return { ...result, newlyStaged: false, newlyStagedWorkerIds: [], prepareDurability: () => undefined, assertDependencies, commit: assertDependencies, rollback: () => undefined };
   return {
     ...result,
     newlyStaged: true,
@@ -1997,13 +2458,15 @@ export function stageSpawn(input: SpawnInput): StagedSpawn {
       if (stage.settled || activeSpawnStages.get(stage.run) !== stage) {
         throw new AgentError('SPAWN_STAGE_EXPIRED: the worker reservation is no longer pending');
       }
+      assertDependencies();
       if (stage.durableReady) return;
       stage.durableReady = true;
       // B's in-flight writer could have flushed before this stage completed allocation.
       // A new revision forces A's own acceptance barrier to publish its prepared topology.
       changed();
     },
-    commit: () => settleSpawnStage(stage, true),
+    assertDependencies,
+    commit: () => { assertDependencies(); settleSpawnStage(stage, true); },
     rollback: () => settleSpawnStage(stage, false)
   };
 }
@@ -2170,10 +2633,53 @@ export function requestWorkerBootstraps(ids: readonly string[], runId?: string):
  * So a spawn that fails for any reason leaves zero workers behind, and no conversation ever
  * becomes prime as a by-product of some other outcome.
  */
+function normalizeDependencies(value: readonly WorkerDependency[] | undefined): WorkerDependency[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > 8) throw new AgentError('DEPENDENCY_INVALID: depends_on must contain at most eight predecessor assignments.');
+  const seen = new Set<string>();
+  return value.map(item => {
+    if (!item || typeof item.worker_id !== 'string' || !/^worker-[1-9][0-9]*$/.test(item.worker_id) ||
+        typeof item.assignment_id !== 'string' || !managedAllocationRunPattern.test(item.assignment_id) || seen.has(item.worker_id)) {
+      throw new AgentError('DEPENDENCY_INVALID: each predecessor needs a unique worker_id and exact assignment_id.');
+    }
+    seen.add(item.worker_id);
+    return { worker_id: item.worker_id, assignment_id: item.assignment_id.toLowerCase() };
+  }).sort((a, b) => a.worker_id.localeCompare(b.worker_id));
+}
+
+function requireSuccessfulDependencies(owner: Family, dependencies: readonly WorkerDependency[]): void {
+  for (const dependency of dependencies) {
+    const agent = owner.agents.get(dependency.worker_id);
+    if (!agent || agent.info.role !== 'worker' || unpublishedAgents.has(agent) || agent.info.assignmentId !== dependency.assignment_id) {
+      throw new AgentError(`DEPENDENCY_ASSIGNMENT_UNAVAILABLE: ${dependency.worker_id} does not own this assignment in the selected family.`);
+    }
+    const completion = agent.info.completion;
+    if (completion?.assignment_id === dependency.assignment_id && completion.outcome !== 'success') {
+      throw new AgentError(`DEPENDENCY_UNSUCCESSFUL: ${dependency.worker_id} reported ${completion.outcome}. No workers were created.`);
+    }
+    if (agent.info.state === 'failed') throw new AgentError(`DEPENDENCY_UNSUCCESSFUL: ${dependency.worker_id} failed. No workers were created.`);
+    if (completion?.assignment_id !== dependency.assignment_id || completion.outcome !== 'success' ||
+        (agent.info.state !== 'sleeping' && agent.info.state !== 'finished')) {
+      throw new AgentError(`DEPENDENCY_NOT_READY: ${dependency.worker_id} has no accepted successful report for this assignment. No workers were created.`);
+    }
+  }
+}
+
 export function spawn(input: SpawnInput, options: SpawnOptions = {}): SpawnResult {
   requireEnabled();
   input = { ...input, caller: exactCaller(input.caller) };
   requireFamilySelection(input.caller);
+  const dependencies = normalizeDependencies(input.depends_on);
+  let dependentSpawn: StoredDependentSpawn | undefined;
+  if (dependencies.length) {
+    const owner = selectedFamily(input.caller);
+    if (!owner || !ownsPrime(input.caller, owner)) throw new AgentError('DEPENDENCY_OWNER_UNAVAILABLE: dependencies belong to the selected prime family.');
+    requireSuccessfulDependencies(owner, dependencies);
+    if (input.dependentBatchId) {
+      dependentSpawn = dependentBatches(owner).find(batch => batch.id === input.dependentBatchId && batch.status === 'pending' && !unpublishedDependentSpawns.has(batch) && !dependentFailures.has(batch));
+      if (!dependentSpawn || !options.stageTopology) throw new AgentError('DEPENDENCY_BATCH_CHANGED: queued batch is no longer pending.');
+    }
+  }
   let run = runForCaller(input.caller, true);
   if (run && activeSpawnStages.has(run)) {
     throw new AgentError(
@@ -2212,14 +2718,7 @@ export function spawn(input: SpawnInput, options: SpawnOptions = {}): SpawnResul
   });
 
   const conversationId = input.caller.conversationId ?? null;
-  if (!hasCallerIdentity(input.caller)) {
-    throw new IdentityLostError(
-      'UNIDENTIFIED_CALLER: this app could not prove which ChatGPT conversation this call came from, so it will not ' +
-        'make this chat the prime agent of a run. No workers were created. The paired browser extension has to be ' +
-        'connected and this conversation has to be showing its connector activity; wait a moment and call ' +
-        'agents action=spawn again.'
-    );
-  }
+  if (!hasCallerIdentity(input.caller)) throw unidentifiedCallerError();
 
   if (run) {
     const caller = resolve(input.caller);
@@ -2233,8 +2732,14 @@ export function spawn(input: SpawnInput, options: SpawnOptions = {}): SpawnResul
     if (run.transfer) throw new AgentError("PRIME_TRANSFER_IN_PROGRESS: this prime is being compacted/resumed.");
   }
 
-  if (conversationId && (isWorkerConversation(conversationId) || retiredWorkerForConversation(conversationId) ||
-      retiredManagedWorkerConversations.has(conversationId))) {
+  // A call that came without page proof may still carry a provider key that a page once tied to a
+  // worker's chat. That key is the worker, even while its family is parked and no active run can
+  // resolve it, so it cannot start a prime either. A worker key no page ever proved stays unknown.
+  const keyConversation = !conversationId && validProviderSessionKey(input.caller.providerSessionKey)
+    ? providerSessionOwner(input.caller.providerSessionKey)?.conversationId ?? null : null;
+  const callerChat = conversationId ?? keyConversation;
+  if (callerChat && (isWorkerConversation(callerChat) || retiredWorkerForConversation(callerChat) ||
+      retiredManagedWorkerConversations.has(callerChat))) {
     throw new AgentError('WORKTREE_OWNER_UNAVAILABLE: retired worker conversations cannot create new prime runs or workers.');
   }
   if (input.caller.runId && !run && !dormantRunForCaller(input.caller)) throw busyFor(input.caller);
@@ -2263,7 +2768,9 @@ export function spawn(input: SpawnInput, options: SpawnOptions = {}): SpawnResul
         runId: randomUUID(),
         setupProfileId: setupProfileId(input.caller.setupProfileId),
         primeConversationId: conversationId,
-        primeRequestId: conversationId ? undefined : input.caller.requestId!,
+        primeRequestId: conversationId ? undefined : input.caller.requestId ?? undefined,
+        primeProviderSessionKey: conversationId ? undefined : validProviderSessionKey(input.caller.providerSessionKey)
+          ? input.caller.providerSessionKey : undefined,
         localOwnerId: input.caller.localOwnerId,
         startedAt: Date.now(),
         agents: new Map([[PRIME_ID, makePrime(conversationId)]]),
@@ -2290,7 +2797,7 @@ export function spawn(input: SpawnInput, options: SpawnOptions = {}): SpawnResul
   // slot-holding/in flight. Once a worker has stopped and become part of durable history,
   // `spawn` means exactly what it says: create a fresh worker. Reusing an old sleeper is an
   // explicit `message` operation, never an implicit side effect of another spawn.
-  const repeat = matchExistingRequest(planned, live);
+  const repeat = dependentSpawn ? null : matchExistingRequest(planned, live, dependencies);
   if (repeat) {
     const runId = activeRun.runId;
     if (!options.deferDelivery) requestWorkerBootstraps(repeat.map((agent) => agent.info.id), run.runId);
@@ -2345,6 +2852,7 @@ export function spawn(input: SpawnInput, options: SpawnOptions = {}): SpawnResul
   for (const [index, worker] of planned.entries()) {
     const id = ids[index] as string;
     const agent = makeWorker(id, worker.label || id, worker.task, worker.model, worker.reasoningEffort);
+    if (dependencies.length) agent.info.dependencies = dependencies.map(dependency => ({ ...dependency }));
     agent.info.workerAllocationRunId = activeRun.runId;
     if (worker.reviewer) { agent.info.reviewer = true; agent.info.reviewAskedAt = Date.now(); }
     activeRun.agents.set(id, agent);
@@ -2361,6 +2869,7 @@ export function spawn(input: SpawnInput, options: SpawnOptions = {}): SpawnResul
     const stage: SpawnStageState = {
       run: activeRun,
       created: createdAgents,
+      dependentSpawn,
       // Old direct/unit staging has no resource transaction; managed Git allocation does.
       durableReady: getConfig().multiAgent.autoWorktrees !== true,
       becamePrime,
@@ -2392,7 +2901,8 @@ export function spawn(input: SpawnInput, options: SpawnOptions = {}): SpawnResul
  */
 function matchExistingRequest(
   requested: ReadonlyArray<{ label: string; task: string; model: string | null; reasoningEffort: ReasoningEffort | null }>,
-  live: readonly Agent[]
+  live: readonly Agent[],
+  dependencies: readonly WorkerDependency[]
 ): Agent[] | null {
   if (requested.length === 0 || live.length === 0) return null;
   // An unambiguous encoding of the (label, task, model, reasoning) tuple rather than a separator character.
@@ -2412,6 +2922,7 @@ function matchExistingRequest(
     const found = live.find(
       (agent) =>
         !taken.has(agent) &&
+        JSON.stringify(agent.info.dependencies ?? []) === JSON.stringify(dependencies) &&
         (shape(agent.info.label, agent.info.task, agent.info.model, agent.info.reasoningEffort) ===
           shape(worker.label || agent.info.id, worker.task, worker.model, worker.reasoningEffort) ||
           shape(agent.info.label, agent.info.task, agent.info.model, agent.info.reasoningEffort) ===
@@ -2700,7 +3211,14 @@ function stageMessagesActive(
 ): StagedAgentMessages {
   const run = runForCaller(caller);
   const from = requireMember(caller);
-  if (run && (activeSpawnStages.has(run) || run.transfer)) throw new AgentError('OWNER_TRANSITION_IN_PROGRESS: wait for this run spawn or prime transfer to settle.');
+  // Compact & Resume moves the existing prime row and its inbox, not the worker or
+  // its family. A bound working worker may publish plain reports into that same
+  // durable queue even while its frontend moves. No waking, labels or prime sends.
+  const transferReport = from.info.role === 'worker' && Boolean(caller.conversationId) &&
+    from.info.conversationId === caller.conversationId &&
+    (from.info.state === 'active' || from.info.state === 'detached') &&
+    items.every(item => item.to?.trim() === PRIME_ID && item.label === undefined);
+  if (run && (activeSpawnStages.has(run) || (run.transfer && !transferReport))) throw new AgentError('OWNER_TRANSITION_IN_PROGRESS: wait for this run spawn or prime transfer to settle.');
   if (activeFinishStages.has(from)) {
     throw new AgentError(
       `FINISH_IN_PROGRESS: ${from.info.id} is still crossing its durable finish barrier and cannot send another message yet.`
@@ -3158,7 +3676,86 @@ function finishTarget(caller: Caller): Agent {
   throw new AgentError(`${dormant.info.id} is dormant but has not finished, so finish cannot be retried from this state.`);
 }
 
-function planFinish(agent: Agent, result: string): { info: AgentInfo; report: AgentMessage } {
+function completionTag(completion: WorkerCompletion | undefined): string {
+  return completion ? `\n[assignment ${completion.assignment_id}; outcome ${completion.outcome}]` : '';
+}
+
+function normalizeReportDetails(value: WorkerReportDetails | undefined): WorkerReportDetails | undefined {
+  if (value === undefined) return undefined;
+  if (!value || typeof value !== 'object' || Array.isArray(value) ||
+      Object.keys(value).some(key => !(REPORT_DETAIL_KEYS as readonly string[]).includes(key))) {
+    throw new AgentError('REPORT_DETAILS_INVALID: expected changes, validation, blockers or next_steps arrays.');
+  }
+  const details: WorkerReportDetails = {};
+  let chars = 0;
+  for (const key of REPORT_DETAIL_KEYS) {
+    const entries = value[key];
+    if (entries === undefined) continue;
+    if (!Array.isArray(entries) || entries.length > 8 || entries.some(item => typeof item !== 'string' || !item.trim() || item.length > 500)) {
+      throw new AgentError(`REPORT_DETAILS_INVALID: ${key} permits at most eight nonempty strings of at most 500 characters.`);
+    }
+    chars += entries.reduce((sum, item) => sum + item.length, 0);
+    if (entries.length) details[key] = entries.map(item => item.trim());
+  }
+  if (chars > MAX_MESSAGE_CHARS) throw new AgentError('REPORT_DETAILS_INVALID: combined details exceed 4000 characters.');
+  return Object.keys(details).length ? details : undefined;
+}
+
+function appendWorkerReport(agent: Agent, report: StoredWorkerReport | undefined): StoredWorkerReport[] | undefined {
+  if (!report) return agent.reports;
+  return [...(agent.reports ?? []).filter(previous => previous.assignment_id !== report.assignment_id), report].slice(-MAX_WORKER_REPORTS);
+}
+
+/** Explicit, bounded report retrieval by exact family and assignment; never grants dependency authority. */
+export function workerReportForCaller(caller: Caller, dependency: WorkerDependency): WorkerReport | null {
+  caller = exactCaller(caller);
+  requireEnabled();
+  requireFamilySelection(caller);
+  if (!hasCallerIdentity(caller)) throw new IdentityLostError();
+  const [requested] = normalizeDependencies([dependency]);
+  const owner = selectedFamily(caller);
+  if (!requested) return null;
+  const agent = owner?.agents.get(requested.worker_id);
+  if (!owner || !agent || agent.info.role !== 'worker' || unpublishedAgents.has(agent) ||
+      (!ownsPrime(caller, owner) && (!caller.conversationId || agent.info.conversationId !== caller.conversationId))) return null;
+  const report = agent.reports?.find(entry => entry.assignment_id === requested.assignment_id);
+  if (!report) return null;
+  return { ...structuredClone(report), current: agent.info.assignmentId === report.assignment_id &&
+    agent.info.completion?.assignment_id === report.assignment_id && agent.info.completion.outcome === report.outcome &&
+    (agent.info.state === 'sleeping' || agent.info.state === 'finished') };
+}
+
+/** Family-scoped summaries for workers and their prime; full report details retain their own access check. */
+export function workerReportIndexForCaller(input: Caller): Array<{ worker_id: string; assignment_id: string; outcome: WorkerCompletion['outcome']; completed_at: number; current: boolean; excerpt: string }> {
+  const caller = exactCaller(input);
+  if (!getConfig().multiAgent.enabled || !hasCallerIdentity(caller)) return [];
+  const owner = selectedFamily(caller);
+  if (!owner) return [];
+  return [...owner.agents.values()].filter(agent => agent.info.role === 'worker' && !unpublishedAgents.has(agent))
+    .flatMap(agent => (agent.reports ?? []).map(report => ({
+      worker_id: report.worker_id, assignment_id: report.assignment_id, outcome: report.outcome, completed_at: report.completed_at,
+      current: agent.info.assignmentId === report.assignment_id && agent.info.completion?.assignment_id === report.assignment_id &&
+        agent.info.completion.outcome === report.outcome && (agent.info.state === 'sleeping' || agent.info.state === 'finished'),
+      excerpt: maskSecrets(report.result).text.slice(0, 500)
+    }))).sort((a, b) => b.completed_at - a.completed_at).slice(0, 16);
+}
+
+function exactCompletion(agent: Agent, completion: WorkerCompletion | undefined): WorkerCompletion | undefined {
+  if (completion === undefined) return undefined;
+  if (!completion || typeof completion.assignment_id !== 'string' ||
+      completion.assignment_id !== agent.info.assignmentId ||
+      !['success', 'failed', 'cancelled'].includes(completion.outcome)) {
+    throw new AgentError('ASSIGNMENT_MISMATCH: finish must identify the current exact worker assignment and a valid outcome.');
+  }
+  if (!canStageFinish(agent) && (agent.info.completion?.assignment_id !== completion.assignment_id ||
+      agent.info.completion.outcome !== completion.outcome)) {
+    throw new AgentError('ASSIGNMENT_ALREADY_STOPPED: this assignment has no matching accepted completion.');
+  }
+  const details = normalizeReportDetails(completion.details);
+  return { assignment_id: completion.assignment_id, outcome: completion.outcome, ...(details ? { details } : {}) };
+}
+
+function planFinish(agent: Agent, result: string, completion?: WorkerCompletion): { info: AgentInfo; report: AgentMessage; structuredReport?: StoredWorkerReport } {
   const run = runForAgent(agent);
   // What the prime told this worker and cannot be shown to have reached it. Taken before
   // terminalisation and said out loud, because this app cannot prove a tool result arrived —
@@ -3188,6 +3785,7 @@ function planFinish(agent: Agent, result: string): { info: AgentInfo; report: Ag
     sleptAt: now,
     detachedAt: null,
     result: result.slice(0, MAX_MESSAGE_CHARS),
+    completion: completion ? { assignment_id: completion.assignment_id, outcome: completion.outcome } : undefined,
     revivable: !terminal,
     silenceParked: false,
     silenceRecoveryTurnId: null,
@@ -3244,9 +3842,11 @@ function planFinish(agent: Agent, result: string): { info: AgentInfo; report: Ag
   const report = newMessage(
     agent.info.id,
     PRIME_ID,
-    `[${agent.info.id} ${terminal ? 'finished' : 'reported'}] ${info.result}${caveat}${capacity}`
+    `[${agent.info.id} ${terminal ? 'finished' : 'reported'}] ${info.result}${completionTag(completion)}${caveat}${capacity}`
   );
-  return { info, report };
+  return { info, report, ...(completion ? { structuredReport: {
+    ...completion, worker_id: agent.info.id, result: info.result ?? '', completed_at: now
+  } } : {}) };
 }
 
 /**
@@ -3270,7 +3870,7 @@ function upgradeStagedFinishAtCeiling(agent: Agent): boolean {
   ) {
     return false;
   }
-  const terminal = planFinish(agent, stage.info.result ?? '');
+  const terminal = planFinish(agent, stage.info.result ?? '', stage.info.completion);
   stage.info.state = 'finished';
   stage.info.finishedAt = stage.info.sleptAt ?? terminal.info.finishedAt ?? Date.now();
   stage.info.revivable = false;
@@ -3279,7 +3879,7 @@ function upgradeStagedFinishAtCeiling(agent: Agent): boolean {
   return true;
 }
 
-function publishFinish(agent: Agent, info: AgentInfo, report: AgentMessage, durability: SwarmMutationDurability): void {
+function publishFinish(agent: Agent, info: AgentInfo, report: AgentMessage, durability: SwarmMutationDurability, structuredReport?: StoredWorkerReport): void {
   // Only the authority fields are committed from the plan. Liveness/detach telemetry may
   // legitimately have advanced while an immediate disk write was awaiting I/O and must not be
   // rewound to the copy captured before that await.
@@ -3288,6 +3888,8 @@ function publishFinish(agent: Agent, info: AgentInfo, report: AgentMessage, dura
   agent.info.sleptAt = info.sleptAt;
   agent.info.detachedAt = null;
   agent.info.result = info.result;
+  agent.info.completion = info.completion;
+  agent.reports = appendWorkerReport(agent, structuredReport);
   agent.info.revivable = info.revivable;
   agent.info.silenceParked = false;
   agent.info.silenceRecoveryTurnId = null;
@@ -3313,7 +3915,7 @@ function runProjectionStillOwned(owner: Run): boolean {
   return [...dormantRuns.values()].some((history) => history.agents === owner.agents);
 }
 
-function stageFinish(agent: Agent, result: string, acknowledgedMessageIds: readonly string[] = []): StagedFinish {
+function stageFinish(agent: Agent, result: string, acknowledgedMessageIds: readonly string[] = [], completion?: WorkerCompletion): StagedFinish {
   const run = runForAgent(agent);
   if (!canStageFinish(agent)) {
     logInfo(`multi-agent: ${agent.info.id} called finish again after it had already stopped (${agent.info.state})`);
@@ -3331,7 +3933,7 @@ function stageFinish(agent: Agent, result: string, acknowledgedMessageIds: reado
     );
   }
   if (!run) throw new AgentError('No sub-agent run is active.');
-  const planned = planFinish(agent, result);
+  const planned = planFinish(agent, result, completion);
   const stage: FinishStageState = {
     run,
     agent,
@@ -3368,7 +3970,7 @@ function stageFinish(agent: Agent, result: string, acknowledgedMessageIds: reado
       // finish is still the accepted authority projection and carries the worker's real result
       // plus its prime report, so publish it into the same parked owner map rather than dropping
       // it merely because the active incarnation was released while the fsync was in flight.
-      publishFinish(agent, stage.info, stage.report, 'telemetry');
+      publishFinish(agent, stage.info, stage.report, 'telemetry', stage.structuredReport);
       return;
     }
     // A failed write generation can remain queued for durable.ts retry. Emit a newer safe
@@ -3389,8 +3991,9 @@ function stageFinish(agent: Agent, result: string, acknowledgedMessageIds: reado
 }
 
 /** Plans an explicit worker finish behind its durable acceptance barrier. */
-export function stageFinishAgent(caller: Caller, result: string): StagedFinish {
-  return stageFinish(finishTarget(caller), result);
+export function stageFinishAgent(caller: Caller, result: string, completion?: WorkerCompletion): StagedFinish {
+  const agent = finishTarget(caller);
+  return stageFinish(agent, result, [], exactCompletion(agent, completion));
 }
 
 /**
@@ -3472,6 +4075,7 @@ export function failAgent(
   agent.info.finishedAt = Date.now();
   agent.info.detachedAt = null;
   agent.info.result = reason.slice(0, MAX_MESSAGE_CHARS);
+  agent.info.completion = undefined;
   // Only a failure that says nothing about the turn itself may be undone by the turn proving
   // otherwise. A tab that never opened, a worker a person cleared, and a bootstrap that ran
   // out of retries are all verdicts about the work; a chat that was closed is not.
@@ -3830,7 +4434,7 @@ function planRevivalText(agent: Agent): { text: string; messageIds: string[] } {
 
 type WorkerAssignment = Pick<
   AgentInfo,
-  'label' | 'task' | 'result' | 'silenceParked' | 'silenceRecoveryTurnId' | 'silenceRecoveryRequestOriginMax'
+  'label' | 'task' | 'result' | 'assignmentId' | 'completion' | 'dependencies' | 'silenceParked' | 'silenceRecoveryTurnId' | 'silenceRecoveryRequestOriginMax'
 >;
 
 /**
@@ -3846,6 +4450,9 @@ function beginRevival(agent: Agent, label?: string): WorkerAssignment {
     label: agent.info.label,
     task: agent.info.task,
     result: agent.info.result,
+    assignmentId: agent.info.assignmentId,
+    completion: agent.info.completion,
+    dependencies: agent.info.dependencies,
     silenceParked: agent.info.silenceParked,
     silenceRecoveryTurnId: agent.info.silenceRecoveryTurnId,
     silenceRecoveryRequestOriginMax: agent.info.silenceRecoveryRequestOriginMax
@@ -3858,6 +4465,9 @@ function beginRevival(agent: Agent, label?: string): WorkerAssignment {
     .filter((message) => message.ackedAt === null && !message.offeredViaRevival)
     .map((message) => message.text).join('\n\n').slice(0, MAX_TASK_CHARS);
   agent.info.result = null;
+  agent.info.assignmentId = randomUUID();
+  agent.info.completion = undefined;
+  agent.info.dependencies = undefined;
   agent.info.state = 'waking';
   // `sleptAt` stays: the worker is still stopped while waking, and that timestamp is what tells
   // a turn the page reports *now* apart from the page replaying the turn that ended before the
@@ -4408,7 +5018,11 @@ export function noteAgentAlive(
   // Native preambles/statuses often hydrate after finish; they retain their
   // transcript without retracting the report or reclaiming its worker slot.
   // A new accepted turn or exact tool call still proves the worker is working.
-  const reportedOutput = source === 'output' && agent.info.result !== null;
+  // A new assignment clears result before its browser wake is delivered. Output from the
+  // previous answer can still arrive with a new observation timestamp, so it cannot establish
+  // that this assignment started, even after its send ACK. Only a turn start or exact MCP
+  // call can arbitrate a pending wake. Ordinary silence-based sleep recovery still uses output.
+  const reportedOutput = source === 'output' && (agent.info.result !== null || agent.info.state === 'waking');
   if (sleeping && (staleTurn || reportedOutput)) {
     return { agentId: agent.info.id, revived: false, report: null };
   }
@@ -4458,6 +5072,9 @@ export function noteAgentAlive(
   agent.info.silenceRecoveryRequestOriginMax = null;
   agent.info.lastSeenAt = workAt;
   agent.info.result = null;
+  // A late native turn disproves the stopped completion. Fence delayed finish retries.
+  if (was === 'sleeping' || was === 'failed') agent.info.assignmentId = randomUUID();
+  agent.info.completion = undefined;
   if (!agent.info.activatedAt) agent.info.activatedAt = now;
   // Two revivals need saying, and both for the same reason: the prime was told something
   // about this worker that has just stopped being true, and left standing it is how the same
@@ -4780,6 +5397,17 @@ export function closableWorkerConversations(keep: number): string[] {
   stopped.sort((a, b) => a.usedAt - b.usedAt);
   const surplus = Math.max(0, stopped.length - Math.max(0, keep));
   return stopped.slice(0, surplus).map((entry) => entry.conversationId);
+}
+
+/**
+ * Any worker of an active family. Worker chats are ChatGPT web pages that also send host session
+ * metadata, and a page-less call cannot be told apart from a worker whose page proof is late (the
+ * same chat can even call through another Setup profile, with another key). So while one exists,
+ * a provider key that owns no family must wait for page proof, and without proof it cannot spawn.
+ * Dormant families are excluded: their workers sleep, and waking one makes it active again.
+ */
+export function hasActiveWorkers(): boolean {
+  return [...runs.values()].some(run => [...run.agents.values()].some(agent => agent.info.role === 'worker'));
 }
 
 /** Any dormant worker conversation remains an identity fence, reusable or terminal. */
@@ -5277,6 +5905,8 @@ export function restoreRetiredWorkers(snapshot: RetiredWorkersSnapshot | null): 
 interface SerializedAgent {
   info: AgentInfo;
   queue: AgentMessage[];
+  reports?: StoredWorkerReport[];
+  dependentSpawns?: StoredDependentSpawn[];
 }
 
 interface DormantRunSnapshot {
@@ -5284,6 +5914,7 @@ interface DormantRunSnapshot {
   setupProfileId?: string;
   primeConversationId: string | null;
   primeRequestId?: string;
+  primeProviderSessionKey?: string;
   localOwnerId?: string;
   startedAt: number;
   parkedAt: number;
@@ -5292,20 +5923,21 @@ interface DormantRunSnapshot {
 
 export interface SwarmSnapshot {
   /**
-   * 7 adds provisional request owners and multiple recovered fleets per prime. 6 introduced
-   * independent activeRuns plus dormant histories. Top-level fields remain a sole-run
-   * compatibility projection; versions 6/7 restore from activeRuns.
+   * 8 adds provider-session prime owners. 7 adds provisional request owners and multiple
+   * recovered fleets per prime. 6 introduced independent activeRuns plus dormant histories.
+   * Top-level fields remain a sole-run compatibility projection; versions 6–8 restore from activeRuns.
    * Versions 4/5 migrate their single active incarnation; versions
    * before 4 are discarded because their worker identity depended on routing codes this build
    * cannot honour.
    */
-  version: 4 | 5 | 6 | 7;
-  activeRuns?: Array<{ runId: string; formerRunIds?: string[]; setupProfileId?: string; primeConversationId: string | null; primeRequestId?: string; localOwnerId?: string; startedAt: number; agents: SerializedAgent[] }>;
+  version: 4 | 5 | 6 | 7 | 8;
+  activeRuns?: Array<{ runId: string; formerRunIds?: string[]; setupProfileId?: string; primeConversationId: string | null; primeRequestId?: string; primeProviderSessionKey?: string; localOwnerId?: string; startedAt: number; agents: SerializedAgent[] }>;
   savedAt: number;
   /** Top-level fields are the active incarnation; all are null/empty while only history remains. */
   runId: string | null;
   setupProfileId?: string;
   primeConversationId: string | null;
+  primeProviderSessionKey?: string;
   localOwnerId?: string;
   startedAt: number | null;
   agents: SerializedAgent[];
@@ -5321,7 +5953,7 @@ export interface SwarmSnapshot {
  * The immediate snapshot includes accepted finish overlays while the ordinary snapshot omits
  * them, so a failed staged finish can never leak an offer into a debounced disk write.
  */
-function collectManagedWorktreeCleanupOffers(groups: readonly (readonly SerializedAgent[])[]): ManagedWorktreeCleanupOffer[] {
+function collectManagedWorktreeCleanupOffers(groups: readonly (readonly Pick<Agent, 'info'>[])[]): ManagedWorktreeCleanupOffer[] {
   const offers = new Map(managedWorktreeCleanupHistory);
   const candidates = new Map<string, ManagedWorktreeCleanupOffer[]>();
   for (const group of groups) for (const { info } of group) {
@@ -5351,7 +5983,11 @@ function collectManagedWorktreeCleanupOffers(groups: readonly (readonly Serializ
  * independently verify the marker and Git lease before any filesystem operation.
  */
 export function managedWorktreeCleanupOffers(): ManagedWorktreeCleanupOffer[] {
-  return snapshotSwarm()?.managedWorktreeCleanupOffers?.map(offer => ({ ...offer })) ?? [];
+  // The ordinary snapshot exposes only published agent infos. Cleanup eligibility
+  // uses those same fields, so cloning every inbox and report is unnecessary here.
+  const groups = allFamilies().filter(owner => !('runId' in owner) || !unpublishedRuns.has(owner))
+    .map(owner => [...owner.agents.values()].filter(agent => !unpublishedAgents.has(agent)));
+  return collectManagedWorktreeCleanupOffers(groups).map(offer => ({ ...offer }));
 }
 
 /** Compatibility name for consumers describing offers as allocation identities. */
@@ -5399,7 +6035,7 @@ const archivedAssignments = new Map<string, string>();
  * pruning. Callers do not wait on it, so it never rejects: a malformed entry is skipped.
  */
 export async function archiveWorkerAssignments(snapshot: SwarmSnapshot | null): Promise<void> {
-  if (!snapshot || ![4, 5, 6, 7].includes(snapshot.version) || !Number.isFinite(snapshot.savedAt)) return;
+  if (!snapshot || ![4, 5, 6, 7, 8].includes(snapshot.version) || !Number.isFinite(snapshot.savedAt)) return;
   const groups = snapshot.version >= 6 && Array.isArray(snapshot.activeRuns)
     ? snapshot.activeRuns : [{ agents: snapshot.agents }];
   const workers = [...groups, ...(Array.isArray(snapshot.dormantRuns) ? snapshot.dormantRuns : [])]
@@ -5459,19 +6095,23 @@ function buildSwarmSnapshot(includeUnpublished: boolean): SwarmSnapshot | null {
   // Legacy top-level projection is deliberately empty with multiple owners. Version 6 readers
   // use activeRuns exclusively; retaining a sole-owner projection keeps older diagnostic readers useful.
   const sole = active.length === 1 ? active[0] : null;
-  const snapshot: SwarmSnapshot = { version: 7, savedAt: Date.now(), runId: sole?.runId ?? null,
+  const snapshot: SwarmSnapshot = { version: 8, savedAt: Date.now(), runId: sole?.runId ?? null,
     ...(sole?.setupProfileId ? { setupProfileId: sole.setupProfileId } : {}),
-    primeConversationId: sole?.primeConversationId ?? null, startedAt: sole?.startedAt ?? null,
+    primeConversationId: sole?.primeConversationId ?? null,
+    ...(sole?.primeProviderSessionKey ? { primeProviderSessionKey: sole.primeProviderSessionKey } : {}),
+    startedAt: sole?.startedAt ?? null,
     agents: sole ? serializeAgents(sole.agents, includeUnpublished) : [],
     activeRuns: active.map(r => ({ runId: r.runId, ...(r.formerRunIds?.length ? { formerRunIds: r.formerRunIds } : {}),
       ...(r.setupProfileId ? { setupProfileId: r.setupProfileId } : {}), primeConversationId: r.primeConversationId,
       primeRequestId: r.primeRequestId,
+      primeProviderSessionKey: r.primeProviderSessionKey,
       localOwnerId: r.localOwnerId,
       startedAt: r.startedAt, agents: serializeAgents(r.agents, includeUnpublished) })),
     ...(retiredManagedWorkerConversations.size ? { managedRetiredConversations: [...retiredManagedWorkerConversations] } : {}),
     dormantRuns: dormant.map(h => ({ ...(h.formerRunIds?.length ? { formerRunIds: h.formerRunIds } : {}),
       ...(h.setupProfileId ? { setupProfileId: h.setupProfileId } : {}), primeConversationId: h.primeConversationId, startedAt: h.startedAt,
       primeRequestId: h.primeRequestId,
+      primeProviderSessionKey: h.primeProviderSessionKey,
       localOwnerId: h.localOwnerId,
       parkedAt: h.parkedAt, agents: serializeAgents(h.agents, includeUnpublished) })) };
   const offers = collectManagedWorktreeCleanupOffers([
@@ -5501,6 +6141,7 @@ function serializeAgents(agents: Map<string, Agent>, includeUnpublished: boolean
               finishedAt: finish.info.finishedAt,
               sleptAt: finish.info.sleptAt,
               result: finish.info.result,
+              completion: finish.info.completion,
               revivable: finish.info.revivable,
               silenceParked: finish.info.silenceParked,
               silenceRecoveryTurnId: finish.info.silenceRecoveryTurnId,
@@ -5532,7 +6173,16 @@ function serializeAgents(agents: Map<string, Agent>, includeUnpublished: boolean
       if (includeUnpublished && agent.info.id === PRIME_ID) {
         queue.push(...stagedFinishes.map((stage) => ({ ...stage.report })));
       }
-      return { info, queue };
+      const reports = appendWorkerReport(agent, finish && !finish.settled && finish.run.agents === agents ? finish.structuredReport : undefined);
+      const dependentSpawns = agent.dependentSpawns?.filter(batch => includeUnpublished || !unpublishedDependentSpawns.has(batch)).map(batch => {
+        if (!includeUnpublished) return batch;
+        const failure = dependentFailures.get(batch);
+        if (failure) return { ...batch, status: 'failed' as const, reason: failure.reason };
+        return stagedEligible && stage?.dependentSpawn === batch
+          ? { ...batch, status: 'admitted' as const, worker_ids: stage.created.map(worker => worker.info.id),
+            assignments: stage.created.map(worker => ({ worker_id: worker.info.id, assignment_id: worker.info.assignmentId! })) } : batch;
+      });
+      return { info, queue, ...(reports?.length ? { reports: structuredClone(reports) } : {}), ...(dependentSpawns?.length ? { dependentSpawns: structuredClone(dependentSpawns) } : {}) };
     });
 }
 
@@ -5562,7 +6212,7 @@ export function restoreSwarm(snapshot: SwarmSnapshot | null): void {
   persistedCriticalRevision = 0;
   criticalPersistFlight = null;
   if (!snapshot || !Array.isArray(snapshot.agents)) return;
-  if (snapshot.version !== 4 && snapshot.version !== 5 && snapshot.version !== 6 && snapshot.version !== 7) {
+  if (snapshot.version !== 4 && snapshot.version !== 5 && snapshot.version !== 6 && snapshot.version !== 7 && snapshot.version !== 8) {
     logInfo('multi-agent: discarded a run saved by an older build — spawn again to start a new one.');
     return;
   }
@@ -5605,14 +6255,18 @@ export function restoreSwarm(snapshot: SwarmSnapshot | null): void {
   const ordinaryPrimes = new Set<string>();
 
   const occupiedRequests = new Set<string>();
+  const occupiedProviderKeys = new Set<string>();
   const validRequestOwner = (value: unknown): value is string =>
     typeof value === 'string' && /^[a-z0-9_-]{1,100}$/i.test(value);
-  const acceptOwner = (primeConversationId: string | null, agents: Map<string, Agent>, primeRequestId?: string, localOwnerId?: string): boolean => {
+  const acceptOwner = (primeConversationId: string | null, agents: Map<string, Agent>, primeRequestId?: string,
+    localOwnerId?: string, primeProviderSessionKey?: string): boolean => {
     const prime = agents.get(PRIME_ID);
     if (!prime || prime.info.role !== 'prime' || prime.info.conversationId !== primeConversationId) return false;
-    if (localOwnerId !== undefined && (!validLocalOwner(localOwnerId) || primeConversationId || primeRequestId)) return false;
-    if (!primeConversationId && !validRequestOwner(primeRequestId) && !validLocalOwner(localOwnerId)) return false;
+    if (localOwnerId !== undefined && (!validLocalOwner(localOwnerId) || primeConversationId || primeRequestId || primeProviderSessionKey)) return false;
+    if (primeProviderSessionKey !== undefined && (!validProviderSessionKey(primeProviderSessionKey) || primeConversationId || localOwnerId)) return false;
+    if (!primeConversationId && !validRequestOwner(primeRequestId) && !validLocalOwner(localOwnerId) && !validProviderSessionKey(primeProviderSessionKey)) return false;
     if (primeRequestId && (!validRequestOwner(primeRequestId) || occupiedRequests.has(primeRequestId))) return false;
+    if (primeProviderSessionKey && occupiedProviderKeys.has(primeProviderSessionKey)) return false;
     if (primeConversationId && (occupiedWorkers.has(primeConversationId) ||
       (snapshot.version < 7 && occupiedPrimes.has(primeConversationId)) ||
       (!primeRequestId && ordinaryPrimes.has(primeConversationId)))) return false;
@@ -5629,13 +6283,15 @@ export function restoreSwarm(snapshot: SwarmSnapshot | null): void {
       if (!primeRequestId) ordinaryPrimes.add(primeConversationId);
     }
     if (primeRequestId) occupiedRequests.add(primeRequestId);
+    if (primeProviderSessionKey) occupiedProviderKeys.add(primeProviderSessionKey);
     return true;
   };
 
   if (snapshot.version >= 5 && Array.isArray(snapshot.dormantRuns)) {
     for (const saved of snapshot.dormantRuns) {
       if (!saved || (!(typeof saved.primeConversationId === 'string' && saved.primeConversationId) &&
-        !(snapshot.version === 7 && saved.primeConversationId === null && (validRequestOwner(saved.primeRequestId) || validLocalOwner(saved.localOwnerId)))) || !Array.isArray(saved.agents)) {
+        !(snapshot.version >= 7 && saved.primeConversationId === null && (validRequestOwner(saved.primeRequestId) || validLocalOwner(saved.localOwnerId) ||
+          (snapshot.version >= 8 && validProviderSessionKey(saved.primeProviderSessionKey))))) || !Array.isArray(saved.agents)) {
         repaired = true;
         continue;
       }
@@ -5653,7 +6309,9 @@ export function restoreSwarm(snapshot: SwarmSnapshot | null): void {
         ? previousRunId : randomUUID();
       const restoredSetupProfileId = setupProfileId(saved.setupProfileId);
       if (saved.setupProfileId !== undefined && !restoredSetupProfileId) repaired = true;
-      if (dormantRuns.has(runId) || !acceptOwner(saved.primeConversationId, restored.agents, snapshot.version === 7 ? saved.primeRequestId : undefined, saved.localOwnerId)) {
+      if (dormantRuns.has(runId) || !acceptOwner(saved.primeConversationId, restored.agents,
+        snapshot.version >= 7 ? saved.primeRequestId : undefined, saved.localOwnerId,
+        snapshot.version >= 8 ? saved.primeProviderSessionKey : undefined)) {
         repaired = true;
         logWarn(`multi-agent: discarded conflicting dormant history for ${saved.primeConversationId}`);
         continue;
@@ -5667,7 +6325,8 @@ export function restoreSwarm(snapshot: SwarmSnapshot | null): void {
         formerRunIds: savedFormerRunIds(saved.formerRunIds, runId),
         ...(restoredSetupProfileId ? { setupProfileId: restoredSetupProfileId } : {}),
         primeConversationId: saved.primeConversationId,
-        primeRequestId: snapshot.version === 7 ? saved.primeRequestId : undefined,
+        primeRequestId: snapshot.version >= 7 ? saved.primeRequestId : undefined,
+        primeProviderSessionKey: snapshot.version >= 8 ? saved.primeProviderSessionKey : undefined,
         localOwnerId: saved.localOwnerId,
         startedAt: Number.isFinite(saved.startedAt) ? saved.startedAt : snapshot.savedAt || Date.now(),
         parkedAt: Number.isFinite(saved.parkedAt) ? saved.parkedAt : snapshot.savedAt || Date.now(),
@@ -5684,7 +6343,8 @@ export function restoreSwarm(snapshot: SwarmSnapshot | null): void {
     if (!saved) { repaired = true; continue; }
     const hasActive =
       ((typeof saved.primeConversationId === 'string' && Boolean(saved.primeConversationId)) ||
-        (snapshot.version === 7 && saved.primeConversationId === null && (('primeRequestId' in saved && validRequestOwner(saved.primeRequestId)) || validLocalOwner(saved.localOwnerId)))) &&
+        (snapshot.version >= 7 && saved.primeConversationId === null && (('primeRequestId' in saved && validRequestOwner(saved.primeRequestId)) ||
+          validLocalOwner(saved.localOwnerId) || (snapshot.version >= 8 && validProviderSessionKey(saved.primeProviderSessionKey))))) &&
       typeof saved.runId === 'string' &&
       Boolean(saved.runId) &&
       Array.isArray(saved.agents);
@@ -5694,11 +6354,13 @@ export function restoreSwarm(snapshot: SwarmSnapshot | null): void {
     }
     if (hasActive) {
       const primeConversationId = saved.primeConversationId;
-      const primeRequestId = snapshot.version === 7 && 'primeRequestId' in saved && validRequestOwner(saved.primeRequestId)
+      const primeRequestId = snapshot.version >= 7 && 'primeRequestId' in saved && validRequestOwner(saved.primeRequestId)
         ? saved.primeRequestId : undefined;
+      const primeProviderSessionKey = snapshot.version >= 8 ? saved.primeProviderSessionKey : undefined;
       const restored = deserializeAgents(saved.agents, snapshot.savedAt);
       repaired ||= restored.repaired;
-      if (runs.has(saved.runId!) || dormantRuns.has(saved.runId!) || !acceptOwner(primeConversationId, restored.agents, primeRequestId, saved.localOwnerId)) {
+      if (runs.has(saved.runId!) || dormantRuns.has(saved.runId!) ||
+          !acceptOwner(primeConversationId, restored.agents, primeRequestId, saved.localOwnerId, primeProviderSessionKey)) {
         logWarn(`multi-agent: discarded active run for ${primeConversationId} because its conversation ownership conflicted`);
         repaired = true;
       } else {
@@ -5720,6 +6382,7 @@ export function restoreSwarm(snapshot: SwarmSnapshot | null): void {
           ...(restoredSetupProfileId ? { setupProfileId: restoredSetupProfileId } : {}),
           primeConversationId,
           primeRequestId,
+          primeProviderSessionKey,
           localOwnerId: saved.localOwnerId,
           startedAt: Number.isFinite(saved.startedAt) ? (saved.startedAt as number) : snapshot.savedAt || Date.now(),
           agents: restored.agents,
@@ -5777,9 +6440,54 @@ function deserializeAgents(entries: readonly SerializedAgent[], savedAt: number)
       managedAllocationRunPattern.test(rawAllocation)
       ? rawAllocation.toLowerCase() : undefined;
     if (rawAllocation !== undefined && !allocation) repaired = true;
+    const rawAssignment = entry.info.assignmentId;
+    const assignmentId = entry.info.role === 'worker'
+      ? typeof rawAssignment === 'string' && managedAllocationRunPattern.test(rawAssignment)
+        ? rawAssignment.toLowerCase() : randomUUID()
+      : undefined;
+    const rawCompletion = entry.info.completion;
+    const completion = assignmentId && rawCompletion?.assignment_id === assignmentId &&
+      ['success', 'failed', 'cancelled'].includes(rawCompletion.outcome) &&
+      (entry.info.state === 'sleeping' || entry.info.state === 'finished') &&
+      typeof entry.info.result === 'string' && !entry.info.silenceParked
+      ? { assignment_id: assignmentId, outcome: rawCompletion.outcome } : undefined;
+    if (rawCompletion !== undefined && !completion) repaired = true;
+    let dependencies: WorkerDependency[] | undefined;
+    try {
+      const normalized = normalizeDependencies(entry.info.dependencies);
+      if (normalized.length && entry.info.role === 'worker') dependencies = normalized;
+    } catch { repaired = true; }
+    if (rawAssignment !== assignmentId) repaired = true;
+    const reports: StoredWorkerReport[] = [];
+    if (entry.info.role === 'worker' && Array.isArray(entry.reports)) {
+      for (const raw of entry.reports.slice(-MAX_WORKER_REPORTS)) {
+        if (!raw || raw.worker_id !== entry.info.id || typeof raw.assignment_id !== 'string' ||
+            !managedAllocationRunPattern.test(raw.assignment_id) || !['success', 'failed', 'cancelled'].includes(raw.outcome) ||
+            typeof raw.result !== 'string' || raw.result.length > MAX_MESSAGE_CHARS ||
+            !Number.isFinite(raw.completed_at) || raw.completed_at < 0 || reports.some(report => report.assignment_id === raw.assignment_id)) {
+          repaired = true;
+          continue;
+        }
+        try {
+          const details = normalizeReportDetails(raw.details);
+          reports.push({ worker_id: raw.worker_id, assignment_id: raw.assignment_id, outcome: raw.outcome,
+            result: raw.result, completed_at: raw.completed_at, ...(details ? { details } : {}) });
+        } catch { repaired = true; }
+      }
+      if (entry.reports.length > MAX_WORKER_REPORTS) repaired = true;
+    } else if (entry.reports !== undefined) repaired = true;
+    // Older snapshots held the exact current completion but no independent report history.
+    if (completion && !reports.some(report => report.assignment_id === completion.assignment_id) && typeof entry.info.result === 'string') {
+      reports.push({ ...completion, worker_id: entry.info.id, result: entry.info.result.slice(0, MAX_MESSAGE_CHARS),
+        completed_at: entry.info.sleptAt ?? entry.info.finishedAt ?? savedAt });
+      repaired = true;
+    }
     const agent: Agent = {
       info: {
         ...entry.info,
+        assignmentId,
+        completion,
+        dependencies,
         workerAllocationRunId: allocation,
         managedWorktree: entry.info.managedWorktree === true,
         managedWorktreeCleaned: entry.info.managedWorktree === true && cleanupAcknowledged(entry.info),
@@ -5803,6 +6511,8 @@ function deserializeAgents(entries: readonly SerializedAgent[], savedAt: number)
             : null,
         silenceParked: entry.info.silenceParked === true
       },
+      ...(reports.length ? { reports: reports.slice(-MAX_WORKER_REPORTS) } : {}),
+      ...(entry.info.role === 'prime' && Array.isArray(entry.dependentSpawns) ? { dependentSpawns: restoreDependentSpawns(entry.dependentSpawns) } : {}),
       queue: (Array.isArray(entry.queue) ? entry.queue : []).map((message) => ({
         ...message,
         offeredAt:
@@ -5851,6 +6561,7 @@ function deserializeAgents(entries: readonly SerializedAgent[], savedAt: number)
 
 /** Test seam: forgets everything without touching disk. */
 export function resetAgentsForTests(): void {
+  dependentRequests.clear();
   requestOwnerEpoch++;
   requestOwnerRecovery = null;
   requestOwnerRecoveryAgain = false;

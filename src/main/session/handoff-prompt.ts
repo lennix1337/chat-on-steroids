@@ -47,6 +47,7 @@ export function nativeHandoffPrompt(
       'messages and your own replies, including interim updates — is the ') +
     'material. Write it so an agent who reads only your brief can carry on correctly.\n\n' +
     `${briefInstructions}\n\n` +
+    'Make the next executable step explicit. Distinguish a started process from its recorded exit, a reported plan from verified work, and a pending person-run step from a completed one. The app can attach its own bounded operational checkpoint; it cannot infer the user specification or the reasons for decisions from tool metadata. Preserve those in your brief. Do not repeat credentials or secret payloads.\n\n' +
     (includeToolCalls ? '' : 'Tool-detail setting: preserve verified outcomes and distinguish them from claims, but omit raw tool-call arguments and result bodies from the brief. Do not copy tool transcripts. This setting controls the brief, not the history you already saw.\n\n') +
     'Your reply to this message must be the brief itself and nothing else: no preamble, no closing remark, no ' +
     'question back, and no tool calls. The app reads this reply, stores it, and opens the fresh chat with it.'

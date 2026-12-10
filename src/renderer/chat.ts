@@ -191,6 +191,15 @@ let loadedOlderSessions = false;
 const projectHistory = new Map<string, { cursor: { updatedAt: number; id: string } | null; asked: boolean; loading: boolean; failed?: boolean }>();
 let activeId: string | null = null;
 let selectedId: string | null = null;
+const LAST_CHAT_KEY = 'chat-on-steroids.last-selected-chat';
+let restoringLastChat = false;
+
+function saveLastChat(id: string | null): void {
+  try {
+    if (id) window.localStorage.setItem(LAST_CHAT_KEY, id);
+    else window.localStorage.removeItem(LAST_CHAT_KEY);
+  } catch { /* Storage may be unavailable; selection itself must still work. */ }
+}
 /** #1826: the chat's schedule dialog, opened from its ⋯ menu and its schedule line. */
 let scheduleDialog: { open(sessionId: string, draft: string): Promise<void> } | null = null;
 let newChatSelected = true;
@@ -516,20 +525,37 @@ async function removeProjectFromSidebar(id: string): Promise<void> {
     projects = projects.map(row => row.id === id ? removed : row);
     expandedProjects.delete(id); projectVisibleCounts.delete(id); projectHistory.delete(id);
     if (inboxProject === id) inboxProject = null;
+    const oldKey = `project:${id}`;
+    const movingComposer = selectedProjectId === id && !selectedId;
+    if (movingComposer || draftKey() === 'new') rememberDraft();
+    const authoredDraft = inputDrafts.get(oldKey) ?? '';
+    const images = imageDrafts.get(oldKey) ?? [];
+    let movedDraft = false;
+    if (authoredDraft.trim() || images.length) {
+      if (inputDrafts.has('new') || imageDrafts.get('new')?.length || taskPlans.has('new')) {
+        // The unfiled composer already owns another message. Keep the displaced
+        // project draft separate in the existing local recovery notice.
+        const now = Date.now(), inputId = crypto.randomUUID();
+        setStartingInput(inputId, { id: inputId, sessionId: null, projectId: null, text: authoredDraft,
+          images: images.filter((file): file is InputImage => 'dataUrl' in file),
+          attachments: images.filter((file): file is InputAttachment => 'id' in file),
+          mode: 'auto', dueAt: now, model: null, reasoningEffort: null, state: 'failed', owner: null,
+          createdAt: now, conversationId: null, error: 'Project removed; your draft is available to restore.' });
+      } else {
+        inputDrafts.set('new', authoredDraft); setDraftAttachments('new', images);
+        const task = newChatTasks.get(oldKey); if (task) newChatTasks.set('new', task);
+        movedDraft = true;
+      }
+      inputDrafts.delete(oldKey); deleteDraftAttachments(oldKey); newChatTasks.delete(oldKey);
+    }
     if (selectedProjectId === id) {
       if (!selectedId) {
-        const oldKey = draftKey();
-        const authoredDraft = authoredComposerText();
         selectedProjectId = null; selectionGeneration++; chatFind?.selectionChanged(); replaceComposerDraft();
-        // Keep the visible draft and its attachments while moving to unfiled.
-        inputDrafts.set(draftKey(), authoredDraft); inputDrafts.delete(oldKey); newChatTasks.delete(oldKey);
-        skillPicker?.restore();
-        const images = imageDrafts.get(oldKey);
-        if (images) setDraftAttachments(draftKey(), images);
-        else deleteDraftAttachments(draftKey());
-        deleteDraftAttachments(oldKey);
+        restoreDraft();
         setComposerPlaceholder(() => t('Ask anything…'));
       } else selectedProjectId = null;
+    } else if (draftKey() === 'new' && movedDraft) {
+      restoreDraft();
     }
     paintSessions(); void refreshInputQueue();
     toast(t('Project removed; conversations kept'));
@@ -611,7 +637,7 @@ const newChatTasks = new Map<string, { objective: string; automation: string; lo
 const imageDrafts = new Map<string, Array<InputImage | InputAttachment>>();
 const startingInputs = new Map<string, InputEntry>();
 let publishedDraftAttachments: string | undefined;
-function publishDraftAttachments(): void {
+async function publishDraftAttachments(retryId?: string): Promise<boolean> {
   const retained = new Set<string>();
   for (const images of imageDrafts.values()) for (const file of images) if ('id' in file) retained.add(file.id);
   // A send clears its composer before admission. Keep its files until the outbox owns them
@@ -619,10 +645,15 @@ function publishDraftAttachments(): void {
   for (const row of startingInputs.values()) for (const file of row.attachments ?? []) retained.add(file.id);
   const ids = [...retained].sort();
   const signature = ids.join(',');
-  if (signature === publishedDraftAttachments) return;
+  if (!retryId && signature === publishedDraftAttachments) return true;
   publishedDraftAttachments = signature;
   const retryOnNextChange = () => { if (publishedDraftAttachments === signature) publishedDraftAttachments = undefined; };
-  void api.retainDraftAttachments?.(ids).then(result => { if (!result.ok) retryOnNextChange(); }, retryOnNextChange);
+  try {
+    const result = await (retryId ? api.retainDraftAttachments?.(ids, retryId) : api.retainDraftAttachments?.(ids));
+    if (result?.ok) return true;
+  } catch { /* Keep the outbox owner if publishing the draft failed. */ }
+  retryOnNextChange();
+  return false;
 }
 function setDraftAttachments(key: string, attachments: Array<InputImage | InputAttachment>): void {
   if (attachments.length) imageDrafts.set(key, attachments);
@@ -653,6 +684,7 @@ const dismissedInputNotices = new Set<string>((() => {
   } catch { return []; }
 })());
 function dismissInputNotice(id: string): void {
+  if (startingInputs.get(id)?.state === 'failed') forgetStartingInput(id);
   dismissedInputNotices.add(id);
   try { window.localStorage.setItem(INPUT_NOTICE_KEY, JSON.stringify([...dismissedInputNotices].slice(-100))); }
   catch { /* A storage failure still allows dismissal for this window lifetime. */ }
@@ -1016,6 +1048,11 @@ let historyDemand: { sessionId: string; selection: number; direction: number; op
 let historyStart: number | null = null;
 /** The last swarm the app reported, so the header can summarise it without the log. */
 let swarm: SwarmState | null = null;
+type SwarmAgent = SwarmState['agents'][number];
+const activeAgentByChat = new Map<string, SwarmAgent>();
+const workerByChat = new Map<string, SwarmAgent>();
+const workersByPrime = new Map<string, SwarmAgent[]>();
+const agentChatKey = (id: string, conversationId: string): string => `${id}\0${conversationId}`;
 /**
  * ChatGPT conversations the user has blocked from using local tools.
  *
@@ -1178,16 +1215,7 @@ function sessionBadges(summary: SessionSummary): Badge[] {
   // chat from 20 minutes ago suddenly said "active" again when a new worker-2 started.
   // Conversation id is the durable identity of the actual ChatGPT tab, so only that exact
   // worker session may borrow the live swarm state.
-  const agent = origin?.agentId
-    ? swarm?.agents.find(
-        (entry) =>
-          entry.id === origin.agentId &&
-          Boolean(entry.conversationId) &&
-          entry.conversationId === summary.conversationId
-      )
-    : swarm?.agents.find(
-        (entry) => entry.role === 'prime' && entry.conversationId === summary.conversationId
-      );
+  const agent = activeAgentByChat.get(agentChatKey(origin?.agentId ?? 'prime', summary.conversationId));
   // Owning a run is not the same as running a turn. Exact chat activity wins; only an idle
   // worker falls back to its broker lifecycle label.
   // Exact recorded tool activity belongs to the session, not to the renderer's current swarm
@@ -1383,7 +1411,9 @@ function sessionRow(summary: SessionSummary): HTMLElement {
       }
     }
     items.push(
-      { action: 'rename', icon: 'i-pencil', label: () => t('Rename'), title: () => t("Rename this chat in the app. Its title in ChatGPT stays the same."), run: () => startRename(summary) },
+      { action: 'rename', icon: 'i-pencil', label: () => t('Rename'), title: () => deps.state()?.config.sessions.renameWebChatTitles
+        ? t('When you rename a personal chat here, also rename it in its open ChatGPT tab if the previous title still matches.')
+        : t("Rename this chat in the app. Its title in ChatGPT stays the same."), run: () => startRename(summary) },
       { action: 'open', icon: 'i-out', label: () => t('Open in browser'), title: () => t("Open this chat in your browser"), run: () => void run(api.openSessionChat(summary.id)) },
       // ChatGPT opens /c/<id> wherever the chat lives, a project included (#1107).
       { action: 'copy-link', icon: 'i-copy', label: () => t('Copy link'), title: () => t("Copy this chat's ChatGPT link"),
@@ -1487,7 +1517,7 @@ function sessionRow(summary: SessionSummary): HTMLElement {
  * The chat being named in the sidebar (#1107). Kept outside the row because activity repaints the
  * sidebar many times a second: the field, its text and its caret survive every repaint.
  */
-let renaming: { id: string; original: string; value: string; start: number; end: number } | null = null;
+let renaming: { id: string; original: string; value: string; start: number; end: number; editId?: string } | null = null;
 
 /** Slash commands that act on the open chat; New Chat does not offer them. */
 const CHAT_COMMANDS = new Set(['rename', 'pin', 'status', 'compact', 'copy', 'export', 'share', 'find']);
@@ -1615,6 +1645,11 @@ function openSharePage(sessionId: string): void {
 function startRename(summary: SessionSummary): void {
   const current = summary.title || '';
   renaming = { id: summary.id, original: current, value: current, start: 0, end: current.length };
+  if (summary.conversationId && deps.state()?.config.sessions.renameWebChatTitles) {
+    const editId = crypto.randomUUID();
+    renaming.editId = editId;
+    void api.prepareWebRename(summary.id, editId).catch(() => undefined);
+  }
   removeSessionTooltip();
   paintSessions();
 }
@@ -1665,7 +1700,7 @@ async function finishRename(save: boolean): Promise<void> {
   paintSessions();
   if (!save || value === edit.original.trim()) return;
   // Empty asks for the title the app would show without a name: ChatGPT's own.
-  await run(api.renameSession(edit.id, value || null));
+  await run(edit.editId ? api.renameSession(edit.id, value || null, edit.editId) : api.renameSession(edit.id, value || null));
   await loadSessions('changed');
 }
 
@@ -1708,6 +1743,7 @@ async function deleteSession(id: string): Promise<void> {
   if (selectedId === id) {
     resetActiveDetailRefresh();
     selectedId = null;
+    saveLastChat(null);
     requestSelectedTabFollow(null);
     events = [];
     totalEvents = 0;
@@ -1830,6 +1866,7 @@ async function readSessions(detail: 'reread' | 'changed' = 'reread'): Promise<vo
   if (selectedId !== null && !sessions.some((s) => s.id === selectedId)) {
     resetActiveDetailRefresh();
     selectedId = null;
+    saveLastChat(null);
     detailFor = null;
     detailCursor = null;
     requestSelectedTabFollow(null);
@@ -1837,6 +1874,7 @@ async function readSessions(detail: 'reread' | 'changed' = 'reread'): Promise<vo
   paintSessions();
   chatSearch?.refresh();
   const row = selectedId === null ? undefined : sessions.find(entry => entry.id === selectedId);
+  if (row?.conversationId) saveLastChat(row.id);
   if (selectedId && (changed.all || changed.ids.has(selectedId))) void reviewPanel?.refreshChatEdits();
   selectedTabFollow?.observe(row);
   if (detail === 'changed' && selectedId !== null && activeDetailInFlight?.sessionId === selectedId) {
@@ -2745,9 +2783,69 @@ function paintSessions(): void {
 }
 
 /** The panels beside the chat follow the selected chat whichever sidebar drew it. */
-function syncSelectedWorkspace(): void {
+function syncAgentPanel(): void {
+  if (!agentPanel) return;
   const workers = sessions.filter(entry => entry.origin?.kind === 'worker' && entry.origin.fromSessionId === selectedId && selectedId !== null);
-  agentPanel?.update(selectedId, workers);
+  const primeChat = selectedId ? sessions.find(entry => entry.id === selectedId)?.conversationId : null;
+  const recorded = new Set(workers.flatMap(worker => worker.conversationId && worker.origin?.agentId ? [agentChatKey(worker.origin.agentId, worker.conversationId)] : []));
+  const pending = primeChat ? (workersByPrime.get(primeChat) ?? []).filter(agent => !agent.conversationId || !recorded.has(agentChatKey(agent.id, agent.conversationId))) : [];
+  agentPanel.update(selectedId, workers, pending);
+}
+
+/** Live broker state, not the historical sessions nor another prime's workers.
+ * Do not call an active main turn idle merely because it has delegated work. */
+function paintWorkerWait(): void {
+  let host = document.getElementById('workerWaitStatus');
+  if (!host) {
+    host = el('div', 'worker-wait-status');
+    host.id = 'workerWaitStatus';
+    host.setAttribute('role', 'status');
+    host.hidden = true;
+    $('recoveryStatus').before(host);
+  }
+  const prime = openChatSummary();
+  const owners = prime?.conversationId ? swarm?.agents.filter(agent =>
+    agent.role === 'prime' && agent.conversationId === prime.conversationId) ?? [] : [];
+  const runIds = new Set(owners.map(owner => owner.runId).filter(Boolean));
+  const workers = prime && runIds.size ? swarm!.agents.filter(agent => agent.role === 'worker' &&
+    runIds.has(agent.runId) && agent.primeConversationId === prime.conversationId) : [];
+  const busy = workers.filter(agent => ['active', 'invited', 'waking', 'detached'].includes(agent.state));
+  if (!busy.length) {
+    host.hidden = true;
+    delete host.dataset.signature;
+    host.replaceChildren();
+    return;
+  }
+  const currentControls = controlledSessionId === selectedId && controlledSelection === selectionGeneration;
+  const ownCalls = runningToolsFor === selectedId ? runningTools : [];
+  const reportWait = ownCalls.length > 0 && ownCalls.every(call => call.title === 'Waiting for worker reports');
+  const waiting = reportWait || !ownCalls.length && (currentControls && ['workers', 'reviewer'].includes(goalWaitView?.reason ?? '') ||
+    !(currentControls ? controlledTurnId : prime?.activeTurnId) && !sessionWorking(prime!));
+  const rows = workers.map(agent => ({
+    id: agent.id, label: agent.label, state: agent.state,
+    approval: !!agent.conversationId && approvalChats.has(agent.conversationId)
+  }));
+  const sig = JSON.stringify([selectedId, [...runIds], waiting, rows]);
+  if (host.dataset.signature === sig) return;
+  host.dataset.signature = sig;
+  const heading = el('div', 'worker-wait-heading');
+  heading.append(icon('i-agents'), el('span', '', () => waiting
+    ? t('Waiting for workers · {0} of {1} in progress', [busy.length, workers.length])
+    : t('Workers in progress · {0} of {1}', [busy.length, workers.length])));
+  const list = el('div', 'worker-wait-list');
+  for (const agent of rows) {
+    const row = el('span', 'worker-wait-member');
+    row.dataset.state = agent.approval ? 'approval' : agent.state;
+    row.append(el('span', 'worker-wait-dot'), el('span', 'worker-wait-name', () => workerName(agent.id, agent.label)),
+      el('span', 'worker-wait-label', () => agent.approval ? t('Needs approval') : t(AGENT_STATE_WORDS[agent.state] ?? agent.state)));
+    list.append(row);
+  }
+  host.replaceChildren(heading, list);
+  host.hidden = false;
+}
+
+function syncSelectedWorkspace(): void {
+  syncAgentPanel();
   filePanel?.update(selectedLocalProject());
   const project = selectedLocalProject();
   reviewPanel?.update(project, project && !project.remote && openChatSummary()?.projectId === project.id ? selectedId : null);
@@ -3266,6 +3364,7 @@ let controlledFinishWaiting = false;
 let controlledPageless = false;
 let controlledQueueAtFinish = false;
 let controlledCanInject = false;
+let controlledCanInjectImages = false;
 let controlledCanSendDirectly = false;
 let controlledRecovery: RecoveryCountdown[] = [];
 let pendingComposerInputs: InputEntry[] = [];
@@ -3357,6 +3456,9 @@ function paintGoalProgress(): void {
 }
 const cancelledStarts = new Set<string>();
 function inputBelongsToCurrentSelection(entry: Pick<InputEntry, 'id' | 'sessionId' | 'deliveredSessionId'>): boolean {
+  const refused = startingInputs.get(entry.id);
+  if (selectedId === null && refused?.state === 'failed' && refused.sessionId === null)
+    return newChatSelected && projectGroup(refused.projectId) === selectedProjectId;
   return selectedId === null
     ? pendingNewInput?.generation === selectionGeneration && entry.id === pendingNewInput.id
     : (entry.sessionId ?? entry.deliveredSessionId) === selectedId;
@@ -3370,6 +3472,13 @@ function cancellablePendingInput(entry: InputEntry): boolean {
 
 function pendingComposerInput(): InputEntry | undefined {
   return [...startingInputs.values(), ...pendingComposerInputs].find(cancellablePendingInput);
+}
+/** A second submit cannot reserve another chat while this composer owns an opening. */
+function openingAwaitingBinding(): boolean {
+  if (selectedId !== null && sessions.find(row => row.id === selectedId)?.conversationId) return false;
+  return [...startingInputs.values(), ...pendingComposerInputs].some(row =>
+    (selectedId === null ? pendingNewInput?.generation === selectionGeneration && row.id === pendingNewInput.id
+      : row.opening && row.sessionId === selectedId) && ['queued', 'browser'].includes(row.state));
 }
 let durationTimer: number | undefined;
 /** Whether the selected chat's running turn takes a message now (Send directly). */
@@ -3391,9 +3500,11 @@ function paintDeliveryControls(): void {
   const canInject = selectedId !== null && controlledSessionId === selectedId && controlledSelection === selectionGeneration && controlledCanInject;
   const canSendDirectly = selectedId !== null && controlledSessionId === selectedId && controlledSelection === selectionGeneration && controlledCanSendDirectly;
   const files = imageDrafts.get(draftKey()) ?? [];
-  const nativeFiles = files.some(file => 'id' in file) && !(canInject && injectableAttachments(files));
-  $('queueAtFinish').hidden = !queueAtFinish || nativeFiles;
-  ui($('afterTurnLabel'), 'textContent', () => queueAtFinish && !nativeFiles ? t("Queue at Session finish") : t("After this turn"));
+  const hasNativeAttachments = files.some(file => 'id' in file);
+  const canInjectFiles = controlledCanInjectImages && injectableAttachments(files);
+  const nativeFiles = hasNativeAttachments && !(canInject && canInjectFiles);
+  $('queueAtFinish').hidden = !queueAtFinish || hasNativeAttachments;
+  ui($('afterTurnLabel'), 'textContent', () => queueAtFinish && !hasNativeAttachments ? t("Queue at Session finish") : t("After this turn"));
   const generate = $<HTMLButtonElement>('generateFinishGoal');
   const queued = [...startingInputs.values(), ...pendingComposerInputs].some(entry =>
     (entry.sessionId ?? entry.deliveredSessionId) === selectedId && ['queued', 'browser', 'tool'].includes(entry.state));
@@ -3408,8 +3519,8 @@ function paintDeliveryControls(): void {
   const injectionAction = $('sendOptions').querySelector<HTMLElement>('[data-delivery="tool"]');
   // A text for the running turn goes through ChatGPT's composer either way (Send directly); Inject now
   // stays a separate choice only where it differs: a Pro turn, or images into the tool result.
-  const explicitInjection = (canInject && (!files.length || injectableAttachments(files))) ||
-    (canSendDirectly && files.length > 0 && injectableAttachments(files));
+  const explicitInjection = (canInject && (!files.length || canInjectFiles)) ||
+    (canSendDirectly && files.length > 0 && canInjectFiles);
   if (injectionAction) injectionAction.hidden = !explicitInjection;
   // Each running turn starts from the Follow-up default; a choice made in the menu lasts for that turn.
   const turnKey = working && (canInject || canSendDirectly || queueAtFinish) ? `${selectedId}:${controlledTurnId}` : null;
@@ -3418,7 +3529,6 @@ function paintDeliveryControls(): void {
     if (turnKey) $<HTMLSelectElement>('sendMode').value = followUpQueues() ? 'after-turn' : 'auto';
   }
   if ($<HTMLSelectElement>('sendMode').value === 'tool' && !explicitInjection) $<HTMLSelectElement>('sendMode').value = 'auto';
-  if (canInject && explicitInjection && $<HTMLSelectElement>('sendMode').value === 'auto') $<HTMLSelectElement>('sendMode').value = 'tool';
   if (!canInject && !canSendDirectly && !queueAtFinish) $<HTMLSelectElement>('sendMode').value = 'auto';
   const pending = pendingComposerInput();
   const held = selectedId !== null && controlledSessionId === selectedId && controlledSelection === selectionGeneration && controlledHeldTurnId !== null;
@@ -3428,19 +3538,21 @@ function paintDeliveryControls(): void {
   $('sendOptions').hidden = !canInject && !canSendDirectly && !queueAtFinish;
   const send = $<HTMLButtonElement>('chatSend');
   const planMode = taskPlans.has(draftKey()), preparedPlan = currentPreparedPlan();
-  send.disabled = !!preparedPlan && (preparedPlan.sending || preparedPlan.stages.some(stage => !stage.trim()));
+  const openingWait = !stop && openingAwaitingBinding();
+  send.disabled = openingWait || !!preparedPlan && (preparedPlan.sending || preparedPlan.stages.some(stage => !stage.trim()));
   send.dataset.action = stop ? 'stop' : 'send';
-  ui(send, 'aria-label', () => stop ? (controlledStopPending ? t("Stop requested") : t("Stop turn")) : t("Send message"));
+  ui(send, 'aria-label', () => openingWait ? t("Sending opening message to ChatGPT…") : stop ? (controlledStopPending ? t("Stop requested") : t("Stop turn")) : t("Send message"));
   paintedPendingCancel = stop && !working && !held && pending ? { id: pending.id, target: selectedId, selection: selectionGeneration } : null;
   if (stop && !working && !held && pending) ui(send, 'aria-label', () => t("Cancel delivery"));
   const planAction = selectedId && !chatKnownIdle(selectedId) ? t("Queue plan at Session finish") : t("Start full plan");
   if (preparedPlan && !stop) send.setAttribute('aria-label', planAction);
   else if (planMode && !stop) ui(send, 'aria-label', () => t("Generate plan"));
   send.classList.toggle('is-plan-ready', !!preparedPlan && !stop);
-  ui(send, 'title', () => stop && !working && !held && pending ? t("Cancel delivery") : preparedPlan && !stop ? planAction : planMode && !stop ? t("Click to generate plan") : '');
+  ui(send, 'title', () => openingWait ? t("Sending opening message to ChatGPT…") : stop && !working && !held && pending ? t("Cancel delivery") : preparedPlan && !stop ? planAction : planMode && !stop ? t("Click to generate plan") : '');
   send.classList.toggle('is-stop', stop);
   for (const button of $('sendOptions').querySelectorAll<HTMLElement>('[data-delivery]')) {
-    button.setAttribute('aria-checked', String(button.dataset.delivery === (nativeFiles && working && $<HTMLSelectElement>('sendMode').value !== 'tool' ? 'after-turn' : $<HTMLSelectElement>('sendMode').value)));
+    const mode = $<HTMLSelectElement>('sendMode').value;
+    button.setAttribute('aria-checked', String(button.dataset.delivery === (nativeFiles && working && mode !== 'tool' ? 'after-turn' : canInject && explicitInjection && mode === 'auto' ? 'tool' : mode)));
   }
 }
 function dockAction(label: string | (() => string), symbol: string, click: (event: MouseEvent) => void): HTMLButtonElement {
@@ -3804,7 +3916,7 @@ async function refreshSessionControls(): Promise<void> {
   const opening = pendingComposerInputs.find(row => row.opening && row.sessionId === id && ['queued', 'browser'].includes(row.state));
   if (!sessions.find(row => row.id === id)?.conversationId) {
     controlledSessionId = id; controlledSelection = selectionGeneration; controlledTurnId = null; controlledHeldTurnId = null;
-    controlledCanInject = false; controlledCanSendDirectly = false; controlledQueueAtFinish = false;
+    controlledCanInject = false; controlledCanInjectImages = false; controlledCanSendDirectly = false; controlledQueueAtFinish = false;
     controlledStopPending = false; controlledFinishWaiting = false; controlledPageless = false;
     menu.hidden = false;
     goalDraftView = null; goalWaitView = null; finishGoalDraftView = null; controlledRecovery = [];
@@ -3837,6 +3949,7 @@ async function refreshSessionControls(): Promise<void> {
   controlledPageless = controls?.pageless === true;
   controlledQueueAtFinish = controls?.queueAtFinish === true;
   controlledCanInject = controls?.canInject ?? controlledTurnId !== null;
+  controlledCanInjectImages = controls?.canInjectImages ?? (controlledCanInject || controls?.canSendDirectly === true);
   controlledCanSendDirectly = controls?.canSendDirectly === true;
   controlledRecovery = controls?.recovery ?? [];
   paintDeliveryControls();
@@ -3848,7 +3961,8 @@ async function refreshSessionControls(): Promise<void> {
   const objective = $<HTMLTextAreaElement>('sessionObjective');
   if (objective.dataset.sessionId !== id || !objective.dataset.edited) {
     objective.value = controls.objective;
-    objective.dataset.saved = controls.objective;
+    if (controls.objectiveSavePending) delete objective.dataset.saved;
+    else objective.dataset.saved = controls.objective;
     objective.dataset.sessionId = id;
     delete objective.dataset.edited;
     $<HTMLSelectElement>('sessionObjectiveMode').value = controls.automation === 'loop' ? 'loop' : 'goal';
@@ -6676,7 +6790,8 @@ function compactionRow(block: CompactionBlock, previous?: HTMLElement, latest = 
   for (const note of block.notes) raw.append(el('p', 'raw-facts', `${clockTime(note.time)} — ${note.message.text}`));
   // An abandoned run that already saved ChatGPT's summary can open the new chat with it,
   // without asking ChatGPT to write it again (#1215). The app refuses a summary that is no
-  // longer the chat's latest, so only the newest Compact & Resume row offers it.
+  // longer the chat's latest. A later abandoned attempt with no saved handoff
+  // does not supersede the last valid summary.
   const abandoned = block.notes.some((note) => ABANDONED_NOTE.test(note.message.text));
   if (latest && abandoned && block.handoff && !block.resume && selectedId) {
     const sessionId = selectedId, handoffId = block.handoff.handoffId;
@@ -7212,7 +7327,8 @@ function paintDetail(followBottom = historyBefore === null): void {
   const workedSegments = exchangeSegments(events, steeredAsks);
   const workers = sessions.filter(entry => entry.origin?.kind === 'worker' && entry.origin.fromSessionId === selectedId && selectedId !== null);
   const items = timelineItems(shown);
-  const latestCompaction = items.filter(item => item.kind === 'compaction').at(-1);
+  const latestCompaction = items.findLast(item => item.kind === 'compaction' &&
+    (item.block.handoff || item.block.resume || !item.block.notes.some(note => ABANDONED_NOTE.test(note.message.text))));
   const writing = messageBeingWritten();
   heldAtPaint = writing?.seq ?? null;
   const laterMessages = laterMessageCounts(items);
@@ -8016,6 +8132,7 @@ function pollRunningTools(): void {
     runningTools = reply.ok ? reply.data : [];
     runningToolsFor = session;
     paintTurnNow();
+    paintWorkerWait();
     if (had !== runningTools.length > 0) paintPendingInputs();
   });
 }
@@ -8299,6 +8416,7 @@ function paintStateLine(): void {
   // The turn lines carry the caption outside developer mode; the header keeps developer detail.
   note.classList.toggle('is-mirrored', !developer);
   const recovering = paintRecoveryStatus();
+  paintWorkerWait();
   const goalWaiting = controlledSessionId === selectedId && controlledSelection === selectionGeneration && !!goalWaitView;
   if (goalWaiting) paintGoalProgress();
   // A stopped line is the app's word too, and it lapses the same way when the page comes back idle.
@@ -8479,12 +8597,46 @@ async function showExtensionPath(): Promise<void> {
   }
 }
 
+// Context measurements and delivery-attempt telemetry can change the broker snapshot without
+// changing any displayed value. Keep the latest snapshot, but skip the DOM work in that case.
+function sameAgentPresentation(before: SwarmAgent[], after: SwarmAgent[]): boolean {
+  return before.length === after.length && before.every((a, index) => {
+    const b = after[index]!;
+    return a.id === b.id && a.runId === b.runId && a.role === b.role && a.state === b.state &&
+      a.conversationId === b.conversationId && a.primeConversationId === b.primeConversationId &&
+      a.label === b.label && a.task === b.task && a.result === b.result && a.createdAt === b.createdAt &&
+      a.finishedAt === b.finishedAt && a.pending === b.pending && a.delivered === b.delivered;
+  });
+}
+
 function paintSwarm(state: SwarmState): void {
+  const previous = swarm;
+  const settingsChanged = !previous || previous.retainedHistory !== state.retainedHistory || !sameAgentPresentation(previous.agents, state.agents);
   swarm = state;
+  if (!settingsChanged && sameAgentPresentation(previous?.retainedWorkers ?? [], state.retainedWorkers ?? [])) return;
+  activeAgentByChat.clear(); workerByChat.clear(); workersByPrime.clear();
+  for (const agent of state.agents) {
+    if (!agent.conversationId) continue;
+    const key = agentChatKey(agent.id, agent.conversationId);
+    if (!activeAgentByChat.has(key)) activeAgentByChat.set(key, agent);
+  }
+  for (const agent of [...state.agents, ...(state.retainedWorkers ?? [])]) {
+    if (agent.role !== 'worker') continue;
+    if (agent.conversationId) {
+      const key = agentChatKey(agent.id, agent.conversationId);
+      if (workerByChat.has(key)) continue;
+      workerByChat.set(key, agent);
+    }
+    if (agent.primeConversationId) {
+      const group = workersByPrime.get(agent.primeConversationId) ?? [];
+      group.push(agent); workersByPrime.set(agent.primeConversationId, group);
+    }
+  }
+  // paintStateLine already repaints the sidebar if its badge signature changed. The panel also
+  // needs broker-only updates (opening workers, assignment text), without redrawing other docks.
   paintStateLine();
-  // Session rows borrow their live badge from the swarm, so a worker that just went to sleep
-  // must not keep saying "active" until some unrelated session update repaints the list.
-  paintSessions();
+  syncAgentPanel();
+  if (!settingsChanged) return;
   const list = $('swarmList');
   if (state.agents.length === 0) {
     list.replaceChildren(
@@ -8650,6 +8802,7 @@ export function chatSettingsPatch(current: Config): {
       advisoryTokens: threshold,
       limitTokens: urgentFrom(threshold),
       checkWebChatTitles: $<HTMLInputElement>('checkWebChatTitles').checked,
+      renameWebChatTitles: $<HTMLInputElement>('renameWebChatTitles').checked,
       storageLimitGiB: (RECORDING_STORAGE_LIMITS_GIB as readonly number[]).includes(Number($<HTMLSelectElement>('recordingStorageLimit').value))
         ? Number($<HTMLSelectElement>('recordingStorageLimit').value) as RecordingStorageLimitGiB
         : current.sessions.storageLimitGiB ?? DEFAULT_RECORDING_STORAGE_GIB
@@ -8671,6 +8824,7 @@ export function chatSettingsPatch(current: Config): {
       maxWorkers: number('maWorkers', current.multiAgent.maxWorkers, 1, 8),
       globalMaxWorkers: number('globalMaWorkers', current.multiAgent.globalMaxWorkers ?? 0, 0, 64),
       chatsAtOnce: Math.min(10, Math.max(0, Number.parseInt($<HTMLSelectElement>('chatsAtOnce').value, 10) || 0)),
+      adaptiveChatsAtOnce: $<HTMLInputElement>('adaptiveChatsAtOnce').checked,
       allowUnattributedCalls: $<HTMLInputElement>('allowUnattributedCalls').checked,
       strictChatAllowlist: $<HTMLInputElement>('strictChatAllowlist').checked,
       recoverAgentTabs: $<HTMLInputElement>('recoverAgentTabs').checked,
@@ -9121,7 +9275,7 @@ const CHAT_INPUTS = [
   'goalReviewer',
   'autoCompact',
   'autoCompactTokens',
-  'maWorkers', 'globalMaWorkers', 'chatsAtOnce',
+  'maWorkers', 'globalMaWorkers', 'chatsAtOnce', 'adaptiveChatsAtOnce',
   'allowUnattributedCalls',
   'strictChatAllowlist',
   'recoverAgentTabs',
@@ -9139,6 +9293,7 @@ const CHAT_INPUTS = [
   'handoffLength',
   'recordingStorageLimit',
   'checkWebChatTitles',
+  'renameWebChatTitles',
   'goalPrompt',
   'goalObjectivePrompt',
   'goalLoopPrompt',
@@ -9235,6 +9390,7 @@ export function chatApply(state: AppState, previous?: Config): void {
     previous === undefined ? undefined : String(previous.sessions.storageLimitGiB ?? DEFAULT_RECORDING_STORAGE_GIB)
   );
   applyChatChecked($<HTMLInputElement>('checkWebChatTitles'), config.sessions.checkWebChatTitles === true, previous?.sessions.checkWebChatTitles);
+  applyChatChecked($<HTMLInputElement>('renameWebChatTitles'), config.sessions.renameWebChatTitles === true, previous?.sessions.renameWebChatTitles);
   if (previous && (previous.ui.chatBrowser !== config.ui.chatBrowser ||
       previous.sessions.checkWebChatTitles !== config.sessions.checkWebChatTitles)) {
     webTitleSettingsRevision++;
@@ -9250,6 +9406,7 @@ export function chatApply(state: AppState, previous?: Config): void {
     previous?.multiAgent.globalMaxWorkers
   );
   applyChatValue($<HTMLSelectElement>('chatsAtOnce'), String(config.multiAgent.chatsAtOnce ?? 0), previous?.multiAgent.chatsAtOnce);
+  applyChatChecked($<HTMLInputElement>('adaptiveChatsAtOnce'), config.multiAgent.adaptiveChatsAtOnce === true, previous?.multiAgent.adaptiveChatsAtOnce);
   if (previous && workerSlotLimit(previous.multiAgent) !== workerSlotLimit(config.multiAgent)) agentPanel?.refreshSlots();
   applyChatChecked(
     $<HTMLInputElement>('allowUnattributedCalls'),
@@ -9343,8 +9500,41 @@ export function chatVisible(next: boolean): void {
 
 async function refreshAll(): Promise<void> {
   await loadSessions();
+  await restoreLastChat();
   const swarmNow = await run(api.getSwarm());
   if (swarmNow) paintSwarm(swarmNow);
+}
+
+/** Restore only the exact local session, never the newest/active chat as a substitute.
+ * An explicit selection (including New Chat) wins over a pending startup lookup. */
+async function restoreLastChat(): Promise<void> {
+  if (!visible || selectionGeneration !== 0 || restoringLastChat) return;
+  let id: string | null = null;
+  try { id = window.localStorage.getItem(LAST_CHAT_KEY); } catch { return; }
+  if (!id || id.length > 256) return;
+  restoringLastChat = true;
+  try {
+    let summary = sessions.find(row => row.id === id);
+    if (!summary) {
+      // The saved chat can be older than the first catalog page. A failed read is not deletion.
+      const result = await api.getSession(id, { limit: 1 });
+      if (!visible || selectionGeneration !== 0) return;
+      if (!result.ok) {
+        if (result.error === 'Session not found') saveLastChat(null);
+        return;
+      }
+      if (result.data?.summary?.id !== id) return;
+      summary = result.data.summary;
+      mergeSessionRows([summary]);
+    }
+    if (!visible || selectionGeneration !== 0) return;
+    // An opening without a native conversation is not a recoverable chat identity.
+    // Its temporary follow grant must never cross a renderer restart.
+    if (!summary.conversationId) { saveLastChat(null); return; }
+    selectedCatalogFallback = summary;
+    selectSession(id, true);
+  } catch { /* Keep the saved identity for the next successful catalog refresh. */ }
+  finally { restoringLastChat = false; }
 }
 
 function clearActiveDetailTimers(): void {
@@ -9461,8 +9651,10 @@ function inputMessageRow(entry: InputEntry, notice: boolean): HTMLElement {
   const authored = authoredTextOf(entry);
   if (entry.scheduled) row.append(el('div', 'pending-message-origin', () => scheduledLabel(entry)));
   else if (entry.via === 'telegram') row.append(el('div', 'pending-message-origin', () => t('From Telegram')));
-  if (authored) {
-    const text = el('div', 'pending-message-text', authored);
+  if (authored || entry.purpose === 'prime-wait') {
+    const text = entry.purpose === 'prime-wait'
+      ? el('div', 'pending-message-text', () => t('Waiting for worker reports'))
+      : el('div', 'pending-message-text', authored);
     text.setAttribute('dir', 'auto');
     row.append(text);
   }
@@ -9478,17 +9670,20 @@ function inputMessageRow(entry: InputEntry, notice: boolean): HTMLElement {
     const dismiss = dockAction(() => t("Dismiss delivery notice"), 'i-x', () => {});
     dismiss.onclick = async () => {
       dismiss.disabled = true;
+      if (startingInputs.get(entry.id)?.state === 'failed') { dismissInputNotice(entry.id); return; }
       const result = await run(api.cancelInput(entry.id));
       if (result) dismissInputNotice(entry.id);
       else dismiss.disabled = false;
       void refreshInputQueue();
     };
     row.append(dismiss);
+    // A retired worker wait cannot be restored as an ordinary authored prompt.
+    if (entry.purpose === 'prime-wait') return row;
     const retry = dockAction(() => t("Retry delivery"), 'i-retry', () => {});
     retry.classList.add('delivery-retry');
     const unqueuedPlan = entry.stages !== undefined && !entry.stagesApplied;
     ui(retry, 'title', () => unqueuedPlan ? t("Retry stage one with the complete plan and queued checkpoints") : t("Restore this message to the composer for review and sending"));
-    retry.onclick = () => {
+    retry.onclick = async () => {
       if (unqueuedPlan) { void retryPlannedInput(entry); return; }
       const input = $<HTMLTextAreaElement>('chatInput');
       // An edit in progress is an unsent draft too, even with the composer cleared: retrying must not replace it.
@@ -9510,6 +9705,7 @@ function inputMessageRow(entry: InputEntry, notice: boolean): HTMLElement {
       if (entry.images?.length) setDraftAttachments(draftKey(), [...entry.images]);
       if (entry.attachments?.length) setDraftAttachments(draftKey(), [...(entry.images ?? []), ...entry.attachments]);
       rememberDraft(); skillPicker?.restore(); paintComposerImages(); paintDeliveryControls(); paintEditNotice(); input.focus();
+      if (entry.attachments?.length && !startingInputs.has(entry.id) && !await publishDraftAttachments(entry.id)) return;
       dismissInputNotice(entry.id);
     };
     row.append(retry);
@@ -9650,10 +9846,10 @@ function paintPendingInputs(): void {
   // A pre-acceptance or failed-materialization row belongs only to its exact draft.
   // A fresh New Chat never inherits another opening.
   const unbound = (entry: InputEntry) => selectedId === null && pendingNewInput?.id === entry.id && pendingNewInput.generation === selectionGeneration && !entry.deliveredSessionId && entry.purpose !== 'decision' && ['queued', 'browser'].includes(entry.state);
-  const notice = (entry: InputEntry) => belongsToSelection(entry) && entry.purpose !== 'decision' && entry.purpose !== 'rotation' &&
+  const notice = (entry: InputEntry) => belongsToSelection(entry) && !entry.retryRestored && entry.purpose !== 'decision' && entry.purpose !== 'rotation' &&
     ['failed', 'cancelled'].includes(entry.state) && !!entry.error && !dismissedInputNotices.has(entry.id);
   const anchored = (entry: InputEntry) => anchoredPendingInput(entry, all);
-  const rows = all.filter((entry) => !dismissedInputNotices.has(entry.id) && (belongsToSelection(entry) || unbound(entry) || notice(entry)) && !(!notice(entry) && anchored(entry)) && !(queuedFollowup(entry) && ['queued', 'tool', 'browser'].includes(entry.state)) &&
+  const rows = all.filter((entry) => !entry.retryRestored && !dismissedInputNotices.has(entry.id) && (belongsToSelection(entry) || unbound(entry) || notice(entry)) && !(!notice(entry) && anchored(entry)) && !(queuedFollowup(entry) && ['queued', 'tool', 'browser'].includes(entry.state)) &&
     (notice(entry) || unbound(entry) || selectedId !== null || projectGroup(entry.projectId) === selectedProjectId) &&
     (notice(entry) || !['sent', 'cancelled'].includes(entry.state) || (entry.state === 'sent' && entry.messageId && !anchored(entry))));
   for (const entry of startingInputs.values()) if (belongsToSelection(entry) && !anchored(entry) && !all.some(row => row.id === entry.id)) rows.push(entry);
@@ -9738,6 +9934,7 @@ async function refreshInputQueue(): Promise<void> {
   const [all, pausedHelpers] = await Promise.all([run(api.listInputs()), run(api.listPausedHelpers())]);
   if (!all || selection !== selectionGeneration || request !== inputQueueGeneration) return;
   pendingComposerInputs = all; composerInputsLoaded = true;
+  for (const entry of all) if (startingInputs.get(entry.id)?.state === 'failed') forgetStartingInput(entry.id);
   for (const id of dismissedInputNotices) if (!all.some(entry => entry.id === id)) dismissedInputNotices.delete(id);
   paintDeliveryControls();
   const accepted = pendingNewInput && all.find(entry => entry.id === pendingNewInput!.id);
@@ -10004,7 +10201,7 @@ async function sendComposer(delivery?: 'finish' | 'auto' | 'after-turn', plan?: 
   const projectId = selectedId ? sessions.find(row => row.id === selectedId)?.projectId ?? null : selectedProjectId;
   const images = imageDrafts.get(key) ?? [];
   const text = plan?.[0] ?? (authoredComposerText().trim() || (images.length ? 'Please look at the attached files.' : ''));
-  if ($<HTMLButtonElement>('chatSend').disabled) return;
+  if ($<HTMLButtonElement>('chatSend').disabled || (text && openingAwaitingBinding())) return;
   if (!text) {
     // An empty/repeated form submission is not a Stop gesture. Only activation
     // of the button while it actually displays Stop/Cancel owns this branch.
@@ -10056,7 +10253,7 @@ async function sendComposer(delivery?: 'finish' | 'auto' | 'after-turn', plan?: 
   const modelSettings = composerSendModel() ?? await ensureComposerModel();
   // Discovery can outlive navigation or draft edits. Only the latest unchanged
   // authored send may continue; a second click must never send the same text twice.
-  if (discoveryGeneration !== composerDiscoveryGeneration || discoverySelection !== selectionGeneration || discoverySession !== selectedId ||
+  if (discoveryGeneration !== composerDiscoveryGeneration || discoverySelection !== selectionGeneration || discoverySession !== selectedId || openingAwaitingBinding() ||
       authoredComposerText() !== discoveryDraft || (imageDrafts.get(key) ?? []).some((image, index) => image !== images[index]) ||
       (imageDrafts.get(key)?.length ?? 0) !== images.length) return false;
   if (!modelSettings) { toast(t("Model discovery could not confirm your selection. Choose an available model and thinking effort, then send again.")); return false; }
@@ -10068,14 +10265,14 @@ async function sendComposer(delivery?: 'finish' | 'auto' | 'after-turn', plan?: 
   if (editing && plan) { toast(t('An edit is sent as one message, not as a plan.')); return false; }
   const edit = editing ? { messageId: editing.messageId } : undefined;
   const chosenMode = edit ? 'auto' : delivery ?? $<HTMLSelectElement>('sendMode').value;
-  const mode = chosenMode === 'tool' ? 'auto' : chosenMode === 'after-turn' && controlledSessionId === selectedId && controlledSelection === selectionGeneration && controlledQueueAtFinish ? 'finish' : chosenMode;
+  const mode = chosenMode === 'tool' ? 'auto' : chosenMode === 'after-turn' && !images.some(file => 'id' in file) && controlledSessionId === selectedId && controlledSelection === selectionGeneration && controlledQueueAtFinish ? 'finish' : chosenMode;
   const dueAt = Date.now();
   const id = crypto.randomUUID();
   const authoredDraft = authoredComposerText();
   const attachmentPayload = { images: images.filter((file): file is InputImage => 'dataUrl' in file), attachments: images.filter((file): file is InputAttachment => 'id' in file),
     ...(chosenMode === 'tool' && !plan ? { delivery: 'tool' as const } : {}),
-    ...(mode === 'auto' && !plan && selectedId && controlledSessionId === selectedId && controlledSelection === generation &&
-      controlledCanInject && images.some(file => 'id' in file) && injectableAttachments(images) ? { attachmentDelivery: 'tool' as const } : {}) };
+    ...(chosenMode === 'auto' && !plan && selectedId && controlledSessionId === selectedId && controlledSelection === generation &&
+      controlledCanInject && controlledCanInjectImages && images.some(file => 'id' in file) && injectableAttachments(images) ? { attachmentDelivery: 'tool' as const } : {}) };
   const objective = plan ? planObjective : mode === 'finish' ? undefined : $<HTMLTextAreaElement>('sessionObjective').value.trim() || undefined;
   const authoredSource = plan ? 'objective' as const : 'text' as const;
   // Branch in new chat (#482): the first message of a branch, or its retry before ChatGPT has it.
@@ -10104,28 +10301,40 @@ async function sendComposer(delivery?: 'finish' | 'auto' | 'after-turn', plan?: 
   void refreshInputQueue();
   paintDeliveryControls();
   try {
-    const result = await run(api.sendInput({ id, sessionId, projectId, text, ...attachmentPayload, ...(picture ? { imageRequest: true as const } : {}), ...(branch ? { branch } : {}), ...(edit ? { edit } : {}), stages: plan?.slice(1), objective, authoredSource, automation: mode === 'finish' ? undefined : $<HTMLSelectElement>('chatAutomation').value as InputAutomation, loopAfterTurn: openingLoopDelivery(), mode: mode === 'finish' ? 'finish' : mode === 'auto' ? 'auto' : 'after-turn', dueAt, ...modelSettings }));
+    const reply = await api.sendInput({ id, sessionId, projectId, text, ...attachmentPayload, ...(picture ? { imageRequest: true as const } : {}), ...(branch ? { branch } : {}), ...(edit ? { edit } : {}), stages: plan?.slice(1), objective, authoredSource, automation: mode === 'finish' ? undefined : $<HTMLSelectElement>('chatAutomation').value as InputAutomation, loopAfterTurn: openingLoopDelivery(), mode: mode === 'finish' ? 'finish' : mode === 'auto' ? 'auto' : 'after-turn', dueAt, ...modelSettings });
+    const result = reply.ok ? reply.data : null;
+    if (!reply.ok) toast(t(reply.error));
     if (cancelledStarts.has(id)) return;
     if (!result) {
       // A disk failure after outbox commit still owns this input. Keep its exact
       // queue/error visible rather than restoring a second copy into the composer.
       const retained = (await run(api.listInputs()))?.find(row => row.id === id);
+      if (cancelledStarts.has(id)) return;
       if (retained) {
         pendingComposerInputs = [...pendingComposerInputs.filter(row => row.id !== id), retained];
         showAutoSkillReceipt(retained);
         await adoptAcceptedOpening(retained);
         return true;
       }
-      // A refused edit stays an edit of that question, with its text back to send again.
-      if (editing && selectedId === sessionId && selectionGeneration === generation) {
-        editingQuestion = editing; paintEditNotice();
-        inputDrafts.set(key, authoredDraft); input.value = authoredDraft; skillPicker?.restore();
-      } else if (selectedId === sessionId && selectionGeneration === generation && !authoredComposerText()) {
-        inputDrafts.set(key, authoredDraft); input.value = authoredDraft; skillPicker?.restore();
+      // Restore into an empty original saved draft even after navigation. An
+      // edit needs its live question owner; a conflicting draft needs its own
+      // recovery notice, never a merge of the two messages or their files.
+      const restoreKey = sessionId === null && projectId && projectGroup(projectId) === null ? 'new' : key;
+      const visible = draftKey() === restoreKey;
+      if (visible && (!editing || selectionGeneration === generation) &&
+          !editingQuestion && !imageDrafts.get(restoreKey)?.length && (!taskPlans.has(restoreKey) || !!plan) &&
+          authoredComposerText() === (editing?.previousDraft ?? '')) {
+        if (editing) { editingQuestion = editing; paintEditNotice(); }
+        inputDrafts.set(restoreKey, authoredDraft); input.value = authoredDraft; skillPicker?.restore();
+        if (images.length) setDraftAttachments(restoreKey, images);
+        paintComposerImages();
+      } else if (!visible && !editing && !inputDrafts.has(restoreKey) && !imageDrafts.get(restoreKey)?.length && !taskPlans.has(restoreKey)) {
+        inputDrafts.set(restoreKey, authoredDraft);
+        if (images.length) setDraftAttachments(restoreKey, images);
+      } else {
+        const starting = startingInputs.get(id);
+        if (starting) setStartingInput(id, { ...starting, state: 'failed', error: reply.ok ? 'Not sent' : reply.error });
       }
-      else if (!inputDrafts.get(key)) inputDrafts.set(key, authoredDraft);
-      if (images.length) setDraftAttachments(key, [...images, ...(imageDrafts.get(key) ?? [])]);
-      if (draftKey() === key) paintComposerImages();
       if (pendingNewInput?.id === id) pendingNewInput = null;
       return;
     }
@@ -10137,14 +10346,14 @@ async function sendComposer(delivery?: 'finish' | 'auto' | 'after-turn', plan?: 
     if (sessionId === null && selectionGeneration === generation && pendingNewInput?.id === id && result.automation &&
         ($<HTMLSelectElement>('chatAutomation').value !== result.automation || openingLoopDelivery() !== result.loopAfterTurn))
       await run(api.setInputAutomation(result.id, $<HTMLSelectElement>('chatAutomation').value as InputAutomation, openingLoopDelivery()));
-    if (sessionId === null && selectionGeneration === generation) {
+    if (sessionId === null && selectionGeneration === generation && pendingNewInput?.id === id) {
       pendingNewInput = { id: result.id, generation };
       await adoptAcceptedOpening(result);
     }
     $('composerStatus').textContent = '';
     void refreshInputQueue();
     return true;
-  } finally { cancelledStarts.delete(id); forgetStartingInput(id); paintDeliveryControls(); void refreshInputQueue(); }
+  } finally { cancelledStarts.delete(id); if (startingInputs.get(id)?.state !== 'failed') forgetStartingInput(id); paintDeliveryControls(); void refreshInputQueue(); }
 }
 
 // ------------------------------------------------------------------- wiring
@@ -10192,7 +10401,7 @@ function showView(name: string): void {
   paintJumpLatest();
 }
 
-function selectSession(id: string): void {
+function selectSession(id: string, restoring = false): void {
   quoteSelection?.reset();
   newChatBranch = null;
   // An edit belongs to its chat: leaving it gives the composer back the draft it held before.
@@ -10207,6 +10416,7 @@ function selectSession(id: string): void {
   selectedId = id;
   refreshBackgroundProcesses();
   const selected = sessions.find(row => row.id === id);
+  saveLastChat(selected?.conversationId ? id : null);
   applyComposerSessionModel(`${id}:${selectionGeneration}`, composerSessionSelection(selected) ?? null);
   const parent = selected?.origin?.kind === 'worker' ? selected.origin.fromSessionId : null;
   if (parent) expandedWorkers.add(parent);
@@ -10237,7 +10447,7 @@ function selectSession(id: string): void {
     paintDetail(false);
     paintHandoff();
     // With Background chats on, the chat's tab becomes the selected one in that window (#1249).
-    requestSelectedTabFollow(id);
+    if (!restoring) requestSelectedTabFollow(id);
   }
   void loadDetail();
   void refreshInputQueue();
@@ -10273,6 +10483,7 @@ function selectNewChat(projectId: string | null = null, branch: typeof newChatBr
   selectedCatalogFallback = null;
   resetActiveDetailRefresh();
   newChatSelected = true; selectedId = null; selectedProjectId = projectId; detailFor = null; detailCursor = null;
+  saveLastChat(null);
   requestSelectedTabFollow(null);
   refreshBackgroundProcesses();
   sendAnchor = null; readingAfterSend = false; readerAtEnd = true;
@@ -10349,8 +10560,8 @@ export function initChat(next: Deps): void {
     openMain: selectSession, working: sessionWorking,
     modelLabel: chatModelName,
     slotLimit: () => workerSlotLimit(deps.state()?.config.multiAgent),
-    agent: worker => [...(swarm?.agents ?? []), ...(swarm?.retainedWorkers ?? [])].find(entry => entry.role === 'worker' && entry.id === worker.origin?.agentId &&
-      !!entry.conversationId && entry.conversationId === worker.conversationId) ?? null,
+    agent: worker => worker.conversationId && worker.origin?.agentId
+      ? workerByChat.get(agentChatKey(worker.origin.agentId, worker.conversationId)) ?? null : null,
     render: (source, id, current, outlines) => {
       const rows = foldAgentCommunication(source).flatMap(event => {
         if (!['user_message', 'assistant_message', 'native_image', 'tool_call', 'page_tool', 'agent_message', 'chat_error'].includes(event.kind)) return [];
@@ -10545,9 +10756,10 @@ export function initChat(next: Deps): void {
   }
   const appendImages = (owner: ComposerDraftOwner, chosen: InputAttachment[] | null | undefined): boolean => {
     if (!chosen?.length) return false;
-    if (!ownsComposerDraft(owner)) { toast(t("Files were not added because the draft changed.")); return false; }
+    const discard = () => { void api.discardStagedAttachments?.(chosen.map(file => file.id)).catch(() => undefined); };
+    if (!ownsComposerDraft(owner)) { discard(); toast(t("Files were not added because the draft changed.")); return false; }
     const combined = [...(imageDrafts.get(owner.key) ?? []), ...chosen];
-    if (combined.length > 20 || combined.reduce((sum, file) => sum + ('size' in file ? file.size : 0), 0) > 512 * 1024 * 1024) { toast(t("Attach up to 20 files and 512 MB per message")); return false; }
+    if (combined.length > 20 || combined.reduce((sum, file) => sum + ('size' in file ? file.size : 0), 0) > 512 * 1024 * 1024) { discard(); toast(t("Attach up to 20 files and 512 MB per message")); return false; }
     setDraftAttachments(owner.key, combined); paintComposerImages();
     return true;
   };

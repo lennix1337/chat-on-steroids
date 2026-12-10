@@ -12,11 +12,12 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { Handoff } from '../../shared/session.js';
 import { continuationMarkerOf, unescapeMarkdown } from '../../shared/session.js';
 import { logInfo } from '../logger.js';
-import { getSession, readSessionPlan, readSessionUserRequests, saveHandoff } from './store.js';
+import { getSession, readRecentEvents, readSessionPlan, readSessionUserRequests, saveHandoff } from './store.js';
 import type { UserRequest } from '../../shared/user-requests.js';
 import { destinationContinuationMarker } from './handoff-prompt.js';
 import { MAX_CHATGPT_MESSAGE_CHARS, userPromptText } from '../../shared/user-prompt.js';
 import type { AgentPlan } from '../../shared/agent-plan.js';
+import type { HandoffCallEvidence, PreparedHandoff } from '../../shared/handoff.js';
 
 export interface PrepareHandoffInput {
   sessionId: string;
@@ -31,6 +32,7 @@ export interface PrepareHandoffInput {
   /** Exact frontend/turn that authored this continuation brief. */
   sourceConversationId?: string | null;
   sourceTurnId?: string | null;
+  sourceProjectId?: string | null;
 }
 
 /** A public, non-authority id for provenance. The raw continuation token is never persisted here. */
@@ -47,7 +49,8 @@ export function handoffMatchesContinuation(
   handoff: Handoff,
   token: string,
   sourceConversationId: string,
-  sourceTurnId: string | null
+  sourceTurnId: string | null,
+  sourceProjectId: string | null
 ): boolean {
   if (handoff.version === undefined && handoff.provenance === undefined) return true;
   if (handoff.version !== 1 || !handoff.provenance) return false;
@@ -55,14 +58,19 @@ export function handoffMatchesContinuation(
   return !!continuationId &&
     handoff.provenance?.continuationId === continuationId &&
     handoff.provenance.sourceConversationId === sourceConversationId &&
-    handoff.provenance.sourceTurnId === sourceTurnId;
+    handoff.provenance.sourceTurnId === sourceTurnId &&
+    (handoff.provenance.sourceProjectId === undefined || handoff.provenance.sourceProjectId === sourceProjectId);
 }
+
+const PLAN_NOTICE_HEAD = '\n\nSaved task plan at handoff (reported progress, not verification evidence):\n';
+const REQUEST_NOTICE_HEAD = '\n\nSteps still waiting for the person (handed over with ask_user_to_run; they run them, not you):\n';
+const EVIDENCE_NOTICE_HEAD = '\n\nRecent exact local tool records (bounded sample; not proof that the task is complete):\n';
 
 function handoffPlanNotice(plan: AgentPlan | null): string {
   if (!plan?.plan.length) return '';
   const steps = plan.plan.map((step, index) =>
     `${index + 1}. [${step.status}] ${step.step}${step.details ? `\n${step.details}` : ''}`).join('\n');
-  return '\n\nSaved task plan at handoff (reported progress, not verification evidence):\n' +
+  return PLAN_NOTICE_HEAD +
     (plan.explanation ? `${plan.explanation}\n` : '') + steps +
     '\nContinue the unfinished work using this plan and the brief. Report progress with update_plan.';
 }
@@ -71,11 +79,66 @@ function handoffPlanNotice(plan: AgentPlan | null): string {
 export function handoffUserRequestsNotice(requests: readonly UserRequest[]): string {
   const open = requests.filter(request => request.state === 'open');
   if (!open.length) return '';
-  return '\n\nSteps still waiting for the person (handed over with ask_user_to_run; they run them, not you):\n' +
-    // Bounded, so many open steps cannot crowd out the brief itself; status names every one.
-    open.slice(0, 10).map(request => `- ${request.id}: ${request.purpose}\n  Command: ${request.command.length > 300 ? `${request.command.slice(0, 300)}…` : request.command}\n  Folder: ${request.folder}`).join('\n') +
-    (open.length > 10 ? `\n- and ${open.length - 10} more` : '') +
+  const preview = (value: string): string => value.length > 300 ? `${value.slice(0, 300)}…` : value;
+  return REQUEST_NOTICE_HEAD +
+    open.map((request, index) => `- ${request.id}: ${request.purpose}` +
+      (index < 10 ? `\n  Command: ${preview(request.command)}\n  Folder: ${preview(request.folder)}` : '')).join('\n') +
+    (open.length > 10 ? '\nOnly the first ten command/folder previews are included; every open request ID is listed.' : '') +
     '\nDo not assume their results. Check them with user_request_status before relying on them.';
+}
+
+/** The journal owns these facts. Read a bounded recent window, never raw tool payloads into the brief. */
+async function handoffEvidence(sessionId: string, sourceConversationId: string | null): Promise<HandoffCallEvidence[]> {
+  if (!sourceConversationId) return [];
+  const events = await readRecentEvents(sessionId, 24, {
+    kinds: ['tool_call'], maxBytes: 2 * 1024 * 1024,
+    acceptEvent: event => event.kind === 'tool_call' && event.source === 'mcp' &&
+      event.call?.attributionMethod === 'request_id' && event.call.conversationId === sourceConversationId
+  });
+  const latest = new Map<string, HandoffCallEvidence>();
+  for (const event of events) {
+    if (event.kind !== 'tool_call') continue;
+    const { callId, tool, outcome, process, validationRevision } = event.call;
+    if (typeof callId !== 'string' || callId.length > 256 || typeof tool !== 'string' || tool.length > 256) continue;
+    if (latest.has(callId) && latest.get(callId)!.seq >= event.seq) continue;
+    latest.set(callId, { seq: event.seq, callId, tool, outcome,
+      ...(validationRevision && Array.isArray(validationRevision.before?.paths) ? { validation: {
+        state: validationRevision.state, exitCode: validationRevision.exitCode, pathCount: validationRevision.before.paths.length
+      } } : {}),
+      ...(process && typeof process.sessionId === 'string' && process.sessionId.length <= 256 ? { process: {
+        sessionId: process.sessionId, completedAt: process.completedAt, exitCode: process.exitCode,
+        benignExit: process.benignExit
+      } } : {}) });
+  }
+  return [...latest.values()].sort((a, b) => a.seq - b.seq);
+}
+
+function handoffEvidenceNotice(calls: readonly HandoffCallEvidence[]): string {
+  if (!calls.length) return '';
+  return EVIDENCE_NOTICE_HEAD + calls.map(call => {
+    const process = call.process;
+    const state = process ? `; process ${JSON.stringify(process.sessionId)}: ` +
+      (process.completedAt === undefined ? 'completion not recorded' : `completed; exit=${process.exitCode ?? 'unknown'}${process.benignExit ? ' (expected)' : ''}`) : '';
+    const validation = call.validation ? `; declared source scope ${call.validation.state}, ${call.validation.pathCount} files, exit=${call.validation.exitCode ?? 'unknown'}` : '';
+    return `- #${call.seq} ${JSON.stringify(call.tool)} (call ${JSON.stringify(call.callId)}): ${call.outcome}${state}${validation}`;
+  }).join('\n') + '\nUse these records to locate prior work and recheck uncertain outcomes. For named-source revision evidence, use session_context action=quality query=validation; matching bytes are not test coverage. An ok tool response is not proof of successful execution or verification.';
+}
+
+/** Reopen from the authored content, not the previous app-generated checkpoint or clipped bootstrap. */
+export function handoffAuthoredText(handoff: Handoff): string | null {
+  const checkpoint = (handoff as Partial<PreparedHandoff>).checkpoint;
+  if (checkpoint !== undefined) {
+    if (!checkpoint || checkpoint.version !== 1 || !Number.isSafeInteger(checkpoint.authoredChars) ||
+      checkpoint.authoredChars < 1 || checkpoint.authoredChars > handoff.text.length) return null;
+    if (checkpoint.fullBrief !== undefined) {
+      return typeof checkpoint.fullBrief === 'string' && checkpoint.fullBrief.length > checkpoint.authoredChars
+        ? checkpoint.fullBrief : null;
+    }
+    return handoff.text.slice(0, checkpoint.authoredChars);
+  }
+  // Compatibility with old saved briefs, which had no structured boundary.
+  const boundaries = [PLAN_NOTICE_HEAD, REQUEST_NOTICE_HEAD].map(marker => handoff.text.lastIndexOf(marker)).filter(index => index >= 0);
+  return boundaries.length ? handoff.text.slice(0, Math.min(...boundaries)) : handoff.text;
 }
 
 /**
@@ -99,7 +162,7 @@ export function resumeBootstrapText(summary: string, token = ''): string {
 /** Keep TASK and NEXT / DO NOT when a brief exceeds the replacement message budget. */
 function boundBrief(text: string, maxChars: number): string {
   if (text.length <= maxChars) return text;
-  const marker = '\n\n[… the middle of this brief was longer than the app carries across and was left out …]\n\n';
+  const marker = '\n\n[… the middle of this brief was longer than the app carries across and was left out of this message; the full authored brief is retained. Use session_context action=handoff with successive offsets to retrieve it …]\n\n';
   const room = maxChars - marker.length;
   const headRoom = Math.floor(room * 0.4);
   const head = text.slice(0, headRoom);
@@ -192,32 +255,39 @@ export function newHandoffId(now: Date = new Date()): string {
  * and the retry wrote a second one. The continuation publishes the prepared file only after
  * its semantic state is durable; restart recovery repairs the tiny opposite crash window.
  */
-export async function prepareHandoff(input: PrepareHandoffInput): Promise<Handoff> {
-  let text = input.text.trim();
+export async function prepareHandoff(input: PrepareHandoffInput): Promise<PreparedHandoff> {
+  const authored = input.text.trim();
+  let text = authored;
   if (!text) throw new Error('A handoff cannot be empty');
   const summary = await getSession(input.sessionId);
   if (!summary) throw new Error('That session no longer exists');
   // Freeze the actual saved plan with the brief. A pointer to the removed session
   // tool cannot supply it to the replacement model. Budget this same snapshot once.
-  const planNotice = handoffPlanNotice(await readSessionPlan(input.sessionId)) +
-    handoffUserRequestsNotice(await readSessionUserRequests(input.sessionId));
+  const sourceConversationId = input.sourceConversationId === undefined ? summary.conversationId : input.sourceConversationId;
+  const [plan, requests, calls] = await Promise.all([
+    readSessionPlan(input.sessionId), readSessionUserRequests(input.sessionId),
+    handoffEvidence(input.sessionId, sourceConversationId)
+  ]);
+  const planNotice = handoffPlanNotice(plan) + handoffUserRequestsNotice(requests) + handoffEvidenceNotice(calls);
   const overhead = resumeBootstrapText('', input.continuationToken).length + planNotice.length;
-  text = boundBrief(text, MAX_CHATGPT_MESSAGE_CHARS - overhead);
+  text = boundBrief(authored, MAX_CHATGPT_MESSAGE_CHARS - overhead);
   // Checked again here, and not only at the bridge route that can word the refusal well,
   // because this is the one function that writes a handoff to disk. A stub that reaches the
   // store is indistinguishable from a real brief for the rest of its life.
   const shortfall = briefShortfall(text, input.sourceTokens ?? summary.estimatedTokens);
   if (shortfall) throw new Error(shortfall);
-  const sourceConversationId = input.sourceConversationId === undefined
-    ? summary.conversationId
-    : input.sourceConversationId;
   const sourceIndex = sourceConversationId ? summary.chatIds.indexOf(sourceConversationId) : -1;
-  const handoff: Handoff = {
+  const handoff: PreparedHandoff = {
     version: 1,
     id: newHandoffId(),
     sessionId: input.sessionId,
     createdAt: Date.now(),
     text: text + planNotice,
+    checkpoint: {
+      version: 1, authoredChars: text.length,
+      ...(text !== authored ? { fullBrief: authored } : {}),
+      plan, openRequestIds: requests.filter(request => request.state === 'open').map(request => request.id), calls
+    },
     sourceEvents: input.sourceEvents ?? summary.events,
     sourceTokens: input.sourceTokens ?? summary.estimatedTokens,
     // The working folder is deliberately not here. It belongs to the durable local session
@@ -228,6 +298,7 @@ export async function prepareHandoff(input: PrepareHandoffInput): Promise<Handof
       sourceConversationId,
       sourceGeneration: sourceIndex >= 0 ? sourceIndex + 1 : null,
       sourceTurnId: input.sourceTurnId ?? null,
+      ...(input.sourceProjectId !== undefined ? { sourceProjectId: input.sourceProjectId } : {}),
       continuationId: handoffContinuationId(input.continuationToken)
     }
   };

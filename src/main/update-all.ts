@@ -13,6 +13,8 @@ export function updateAll(quit: () => void, openDownload: (url: string) => Promi
   const run = (async (): Promise<UpdateAllResult> => {
     await checkForUpdates();
     const update = updateStatus();
+    // A fork update is a review, not permission to replace the running installation.
+    if (update.reviewOnly && update.latest && update.stage !== 'failed') return 'review-upstream';
     const failed = update.stage === 'failed';
     // Ask after the download, when quitting can actually install the named build. Until the
     // person approves exactly that version in the app, neither installer shutdown nor future

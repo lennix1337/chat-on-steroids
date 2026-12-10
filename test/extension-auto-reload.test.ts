@@ -4,24 +4,41 @@ import { expect, it, vi } from 'vitest';
 
 const background = readFileSync(new URL('../extension/background.js', import.meta.url), 'utf8');
 const code = background.slice(background.indexOf('let extensionReloadPending = false;'), background.indexOf('async function maintainOnce() {'));
+const restoreCode = background.slice(background.indexOf('async function restoreExtensionReloadRecovery('), background.indexOf('let connectionWriteQueue =', background.indexOf('async function restoreExtensionReloadRecovery(')));
 
-function worker(options: { running?: string; pings?: Array<object | null>; prepared?: object; attempt?: string; firefox?: boolean; openings?: Record<string, object>; clock?: { now: number } } = {}) {
+function worker(options: { running?: string; pings?: Array<object | null>; prepared?: object; attempt?: string; firefox?: boolean; openings?: Record<string, object>; clock?: { now: number }; journal?: unknown[]; closes?: unknown[]; duringPersist?: () => void; duringCheckpoint?: () => void; failCheckpoint?: boolean; documents?: Record<string, string>; stored?: Record<string, unknown>; session?: Record<string, unknown>; token?: string } = {}) {
   const store: Record<string, unknown> = options.attempt ? { extensionReloadAttempt: options.attempt } : {};
+  Object.assign(store, options.stored ?? {});
+  const session: Record<string, unknown> = options.session ?? {};
   const reload = vi.fn();
   const call = vi.fn(async () => ({ ok: true, data: options.prepared ?? { build: 'bbbbbbbbbbbb', ready: true } }));
   const pings = options.pings ?? [{ ok: true, busy: false }];
   const context = vm.createContext({
     CHATGPT_TAB_URLS: ['https://chatgpt.com/*'], workerStampReady: Promise.resolve(), workerStampValue: options.running ?? 'aaaaaaaaaaaa', call,
+    connectionEpoch: 0, token: options.token ?? 'paired', browserId: 'browser-one', disconnected: false, MAX_JOURNAL: 4000,
     ...(options.clock ? { Date: { now: () => options.clock!.now } } : {}),
-    inputOpenings: options.openings ?? {},
+    inputOpenings: options.openings ?? {}, stopOpenings: {}, commandAckOutbox: [], deferredRevivals: [],
+    journal: options.journal ?? [], closeOutbox: options.closes ?? [],
+    tabDocuments: options.documents ?? {},
+    persistLive: async () => options.duringPersist?.(),
+    persistJournal: async () => true,
     tabReply: async (id: number) => pings[id - 1] ?? null,
+    conversationForTab: (tab: { id: number }) => `chat-${tab.id}`,
     chrome: { runtime: { reload, ...(options.firefox ? { getBrowserInfo: async () => ({ name: 'Firefox' }) } : {}) }, tabs: { query: async () => pings.map((_, index) => ({ id: index + 1 })) },
-      storage: { local: { get: async (key: string) => ({ [key]: store[key] }), set: async (value: Record<string, unknown>) => Object.assign(store, value) } } }
+      storage: { local: { get: async (key: string) => ({ [key]: store[key] }), set: async (value: Record<string, unknown>) => {
+        if (value.extensionReloadRecovery) {
+          if (options.failCheckpoint) throw new Error('QUOTA_BYTES');
+          options.duringCheckpoint?.();
+        }
+        Object.assign(store, structuredClone(value));
+      }, remove: async (key: string) => { delete store[key]; } }, session: {
+        get: async (key: string) => ({ [key]: session[key] }), set: async (value: Record<string, unknown>) => Object.assign(session, structuredClone(value))
+      } } }, console
   });
-  vm.runInContext(`${code}\nglobalThis.run = reloadForExtensionUpdate; globalThis.hold = () => extensionUpdateHold;`, context);
-  const run = (offer: unknown = { build: 'bbbbbbbbbbbb', busy: false }, busy: { inputs?: string[]; commands?: string[]; sending?: string[] } = {}) =>
-    (context.run as Function)(offer, new Set(busy.inputs ?? []), new Set(busy.commands ?? []), busy.sending ? new Set(busy.sending) : null);
-  return { run, reload, call, store, hold: () => (context.hold as Function)() as string | null };
+  vm.runInContext(`${code}\n${restoreCode}\nglobalThis.run = reloadForExtensionUpdate; globalThis.hold = () => extensionUpdateHold; globalThis.restore = restoreExtensionReloadRecovery;`, context);
+  const run = (offer: unknown = { build: 'bbbbbbbbbbbb', busy: false }, busy: { inputs?: string[]; commands?: string[]; sending?: string[]; activeChats?: string[] } = {}) =>
+    (context.run as Function)(offer, new Set(busy.inputs ?? []), new Set(busy.commands ?? []), busy.sending ? new Set(busy.sending) : null, new Set(busy.activeChats ?? []));
+  return { run, reload, call, store, session, restore: (saved: unknown, live: Record<string, unknown>) => (context.restore as Function)(saved, live), hold: () => (context.hold as Function)() as string | null };
 }
 
 it('reloads into the offered build once everything is idle and the folder is ready', async () => {
@@ -50,6 +67,15 @@ it('waits for a generating page and for an older page that cannot say whether it
     await h.run();
     expect(h.reload).not.toHaveBeenCalled();
   }
+});
+
+it('does not reload an unresponsive recorder for a chat the app still owns as active', async () => {
+  const h = worker({ pings: [null] });
+  await h.run(undefined, { activeChats: ['chat-1'] });
+  expect(h.hold()).toBe('chat-busy');
+  expect(h.call).not.toHaveBeenCalled();
+  await h.run(undefined, { activeChats: ['another-chat'] });
+  expect(h.reload).toHaveBeenCalledTimes(1);
 });
 
 it('never reloads for no offer, the same build, a folder that is not ready, or a repeated attempt', async () => {
@@ -178,4 +204,105 @@ it('waits when the app says a tool call started since its last status (CodeRabbi
   await h.run();
   expect(h.reload).not.toHaveBeenCalled();
   expect(h.hold()).toBe('app-busy');
+});
+
+it('checkpoints pending observations and departures instead of treating an idle browser as busy', async () => {
+  const journal = [{ conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', event: { kind: 'user_message', text: 'retained' } }];
+  const closes = [{ conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', byExtension: true }];
+  const h = worker({ journal, closes });
+  await h.run();
+  expect(h.reload).toHaveBeenCalledTimes(1);
+  expect(h.store.extensionReloadRecovery).toMatchObject({ journal, closes });
+  expect(h.session.extensionReloadRecoveryId).toBe('aaaaaaaaaaaa>bbbbbbbbbbbb');
+  const restarted = worker({ stored: h.store });
+  const live: Record<string, unknown> = {};
+  await restarted.restore(restarted.store.extensionReloadRecovery, live);
+  expect(live.journal).toEqual(journal);
+  expect(live.closeOutbox).toEqual([{ ...closes[0], recheckPresence: true }]);
+  expect(restarted.store.extensionReloadRecovery).toBeUndefined();
+});
+
+it('does not replace the journal when the old browser session survived an interrupted reload', async () => {
+  const first = worker({ journal: [{ event: { kind: 'progress' } }] });
+  await first.run();
+  const live = { ...first.session, journal: [{ event: { kind: 'user_message', text: 'newer' } }] };
+  const restarted = worker({ stored: first.store });
+  await restarted.restore(restarted.store.extensionReloadRecovery, live);
+  expect(live.journal).toEqual([{ event: { kind: 'user_message', text: 'newer' } }]);
+  expect(restarted.store.extensionReloadRecovery).toBeUndefined();
+  expect(restarted.store.extensionReloadAttempt).toBeUndefined();
+});
+
+it('never attaches recovered provisional rows to a recycled browser tab or a different pairing', async () => {
+  const first = worker({ journal: [{ provisional: 'reload-tab-42', event: { kind: 'user_message' } }], documents: { '42': 'old-document' } });
+  await first.run();
+  const wrongOwner = worker({ stored: first.store, token: 'another-pairing' });
+  const wrongLive = {};
+  await wrongOwner.restore(wrongOwner.store.extensionReloadRecovery, wrongLive);
+  expect(wrongLive).toEqual({});
+  expect(wrongOwner.store.extensionReloadRecovery).toBeDefined();
+  const restarted = worker({ stored: first.store });
+  const live: Record<string, unknown> = {};
+  await restarted.restore(restarted.store.extensionReloadRecovery, live);
+  expect(live.journal).toEqual([{ provisional: 'tab-42:old-document', event: { kind: 'user_message' } }]);
+});
+
+it('does not reload when the durable checkpoint cannot be stored', async () => {
+  const journal = [{ event: { kind: 'user_message' } }];
+  const h = worker({ journal, failCheckpoint: true });
+  await h.run();
+  expect(h.hold()).toBe('recovery-storage');
+  expect(h.reload).not.toHaveBeenCalled();
+  expect(journal).toHaveLength(1);
+  expect(h.store.extensionReloadAttempt).toBeUndefined();
+});
+
+it('does not reload if another observation arrives while the checkpoint is being stored', async () => {
+  const journal = [{ event: { kind: 'user_message' } }];
+  const h = worker({ journal, duringCheckpoint: () => journal.push({ event: { kind: 'assistant_message' } }) });
+  await h.run();
+  expect(h.hold()).toBe('observations');
+  expect(h.reload).not.toHaveBeenCalled();
+  expect(journal).toHaveLength(2);
+  expect(h.store.extensionReloadRecovery).toBeUndefined();
+  expect(h.store.extensionReloadAttempt).toBeUndefined();
+});
+
+it('does not spend a reload permit after slow storage has consumed its safe window', async () => {
+  const clock = { now: 1_000_000 };
+  const h = worker({ clock, journal: [{ event: { kind: 'user_message' } }], duringCheckpoint: () => { clock.now += 10_001; } });
+  await h.run();
+  expect(h.reload).not.toHaveBeenCalled();
+  expect(h.store.extensionReloadRecovery).toBeUndefined();
+  expect(h.store.extensionReloadAttempt).toBeUndefined();
+});
+
+it('defers a reload when observations arrive during the final persistence barrier', async () => {
+  const journal: unknown[] = [];
+  let race = true;
+  const h = worker({ journal, duringPersist: () => { if (race) journal.push({}); } });
+  await h.run();
+  expect(h.hold()).toBe('observations');
+  expect(h.reload).not.toHaveBeenCalled();
+  expect(h.store.extensionReloadAttempt).toBeUndefined();
+  race = false;
+  journal.pop();
+  await h.run();
+  expect(h.reload).toHaveBeenCalledTimes(1);
+});
+
+it('honors the app command barrier and automatically retries after it clears', async () => {
+  const h = worker({ prepared: { ready: false, hold: 'commands' } });
+  await h.run();
+  expect(h.hold()).toBe('commands');
+  expect(h.reload).not.toHaveBeenCalled();
+  h.call.mockResolvedValueOnce({ ok: true, data: { ready: true, build: 'bbbbbbbbbbbb' } });
+  await h.run();
+  expect(h.reload).toHaveBeenCalledTimes(1);
+});
+
+it('commits only one reload for simultaneous update checks', async () => {
+  const h = worker();
+  await Promise.all([h.run(), h.run()]);
+  expect(h.reload).toHaveBeenCalledTimes(1);
 });
