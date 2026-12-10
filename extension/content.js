@@ -14105,12 +14105,23 @@
   // The provider may be waiting for a connector result before the Desktop has
   // attributed the request or even received it. A zero /activity count is not
   // evidence that this exact native turn has no outstanding call.
-  function nativeCallOutstanding() {
+  /** ChatGPT's unanswered call in the latest native turn, or null. */
+  function outstandingNativeCall() {
     const latest = CLF_DOM.turns().at(-1);
     const native = latest?.role === 'assistant' ? fiberTurnFor(latest) : null;
-    return Boolean(native && native.conversationId === conversationId && !native.conversationConflict &&
-      !native.endMessageId && !native.terminalWithoutFinal &&
-      (native.calls?.some(call => call.answered !== true) || native.codeModeCalls?.some(call => call.answered !== true)));
+    if (!native || native.conversationId !== conversationId || native.conversationConflict ||
+      native.endMessageId || native.terminalWithoutFinal) return null;
+    return native.calls?.find(call => call.answered !== true) ?? native.codeModeCalls?.find(call => call.answered !== true) ?? null;
+  }
+
+  function nativeCallOutstanding() {
+    return outstandingNativeCall() !== null;
+  }
+
+  /** A stable id of the unanswered native call, so the app can tell one long call from the next. */
+  function outstandingNativeCallId() {
+    const call = outstandingNativeCall();
+    return call ? String(call.requestId || call.messageId || '').slice(0, 100) || null : null;
   }
 
   // Continue may arrive before the browser journal's final reaches the app. Check the
@@ -14224,6 +14235,7 @@
     // repair can say why instead of only "the page changed" (#1086).
     const changed = !expected ? null : expected.turnId !== turnId ? 'turn' : expected.questionId !== questionId ? 'question'
       : expected.revision !== turnProgressRevision ? 'progress' : null;
+    const nativeCall = outstandingNativeCallId();
     return verdict([[!current(), 'page-changed'], [stopRequestedAt, 'stop-requested'],
       // The app may declare ChatGPT's unanswered call stale: it runs none for this chat.
       [pendingTools !== 0 || CLF_DOM.approvalWaiting() || (message.staleNativeCall !== true && nativeCallOutstanding()), 'tool-running'],
@@ -14231,7 +14243,7 @@
       [message.preserveLive === true && !refreshed, 'page-unreadable'],
       [desktopInputBusy, 'sending'], [nativeBusy, 'page-busy'], [job?.busy, 'compaction'], [draft(), 'draft'],
       [changed, 'changed']],
-    { revision: turnProgressRevision, turnId, questionId,
+    { revision: turnProgressRevision, turnId, questionId, ...(nativeCall ? { nativeCall } : {}),
       ...(changed ? { changed, ...(changed === 'progress' && turnProgressSource ? { progressBy: turnProgressSource } : {}) } : {}) });
   }
 

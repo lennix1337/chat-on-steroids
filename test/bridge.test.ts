@@ -13359,6 +13359,16 @@ describe('unattributed activity recovery', () => {
       await vi.advanceTimersByTimeAsync(120_000);
       const newCall = (await maintenanceBatch()).find(row => row.conversationId === chat);
       expect(newCall).not.toHaveProperty('staleNativeCall');
+      // Back to back, with no gap: the page names a different unanswered call, which gets its own clock.
+      await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=tool-running&call=call-a`);
+      await vi.advanceTimersByTimeAsync(STALE_TOOL_HOLD_MS - 60_000);
+      await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=tool-running&call=call-a`);
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect((await maintenanceBatch()).find(row => row.conversationId === chat)).toMatchObject({ staleNativeCall: true });
+      await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=tool-running&call=call-b`);
+      await vi.advanceTimersByTimeAsync(120_000);
+      const nextCall = (await maintenanceBatch()).find(row => row.conversationId === chat);
+      expect(nextCall).not.toHaveProperty('staleNativeCall');
     } finally { vi.useRealTimers(); await saveConfig(previous); }
   });
 

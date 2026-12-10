@@ -26588,7 +26588,8 @@ describe('ordinary Continue native recovery', () => {
     // Without the live-stream guard, only the unanswered call was holding, and the stale mark drops it.
     const noStream = { type: 'clf-repair-check', conversationId: chat, preserveLive: false };
     if (kind === 'tool') {
-      expect(await live.runtimeMessage(noStream)).toMatchObject({ safe: false, why: 'tool-running' });
+      // The page names the unanswered call, so the app can tell this call from the next one.
+      expect(await live.runtimeMessage(noStream)).toMatchObject({ safe: false, why: 'tool-running', nativeCall: 'wfr_pending' });
       expect(await live.runtimeMessage({ ...noStream, staleNativeCall: true })).not.toMatchObject({ why: 'tool-running' });
     } else {
       // With no unanswered call the stale mark has nothing to drop: the answer stays the same.

@@ -4704,7 +4704,7 @@ async function performBrowserRepairs(repairs, policy, current = () => true) {
         if (check?.cleared === 'own-sent') await call(`/status?repairCleared=${encodeURIComponent(token)}`);
         if (check?.safe === false || (inspectTurn && preserveLive && check?.safe !== true)) {
           // The repair stays handed for the next pass; the app logs once why the page held it.
-          await call(`/status?repairHeld=${encodeURIComponent(token)}&why=${encodeURIComponent(check?.why || (preserveLive ? 'page-unreadable' : 'unknown'))}`);
+          await call(`/status?repairHeld=${encodeURIComponent(token)}&why=${encodeURIComponent(check?.why || (preserveLive ? 'page-unreadable' : 'unknown'))}${typeof check?.nativeCall === 'string' ? `&call=${encodeURIComponent(check.nativeCall)}` : ''}`);
           continue;
         }
         if (!current()) return;

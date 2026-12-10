@@ -3915,7 +3915,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       await failRepairAttempt(repairFailed.slice(0, 64), action, url.searchParams.get('why'), url.searchParams.get('detail')?.slice(0, 80) ?? null, url.searchParams.get('approval') === '1');
     }
     const repairHeld = url.searchParams.get('repairHeld');
-    if (repairHeld) noteRepairHeld(repairHeld.slice(0, 64), url.searchParams.get('why'));
+    if (repairHeld) noteRepairHeld(repairHeld.slice(0, 64), url.searchParams.get('why'), url.searchParams.get('call')?.slice(0, 100) || null);
     const repairCleared = url.searchParams.get('repairCleared');
     if (repairCleared) noteRepairCleared(repairCleared.slice(0, 64));
     const revivals = pendingBrowserRevivals();
@@ -9719,6 +9719,8 @@ interface Repair {
   /** When the page first held this repair because ChatGPT still shows a tool call running. */
   toolHeldSince?: number;
   toolHeldLastAt?: number;
+  /** The page's id of the unanswered native call the stale clock started on. */
+  toolHeldCall?: string;
   /** Stable local owner; the browser action is valid only while this session is still here. */
   sessionId: string;
   endedTurns: number;
@@ -12799,7 +12801,7 @@ const repairHoldsLogged = new Set<string>();
  * pass. That is correct, but it used to be silent: a chat could show "Reload pending…" for as long
  * as the page stayed busy, and the log only proved that repairs were handed out (#820).
  */
-function noteRepairHeld(token: string, why: string | null): void {
+function noteRepairHeld(token: string, why: string | null, call: string | null = null): void {
   const reason = why && Object.hasOwn(REPAIR_HOLD_REASONS, why) ? why : 'unknown';
   const held = [...repairsInFlight].find(([, repair]) => repair.token === token);
   if (!held) return;
@@ -12811,9 +12813,12 @@ function noteRepairHeld(token: string, why: string | null): void {
   // another chat or turn restarts the clock.
   if (reason === 'tool-running') {
     // A gap longer than the limit without a tool-running answer means that call ended: a new one starts a new clock.
+    // A different unanswered call than the one the clock started on is a new call: its own clock.
     const now = Date.now();
     const lastAt = held[1].toolHeldLastAt;
     if (lastAt !== undefined && now - lastAt > STALE_TOOL_HOLD_MS) delete held[1].toolHeldSince;
+    if (call !== null && held[1].toolHeldCall !== undefined && call !== held[1].toolHeldCall) delete held[1].toolHeldSince;
+    if (held[1].toolHeldSince === undefined || held[1].toolHeldCall === undefined) held[1].toolHeldCall = call ?? undefined;
     held[1].toolHeldSince ??= now;
     held[1].toolHeldLastAt = now;
   } else if (reason === 'page-changed' || reason === 'changed') delete held[1].toolHeldSince;
