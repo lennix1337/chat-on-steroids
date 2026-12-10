@@ -4537,7 +4537,8 @@ Hidden, inert, disabled or ambiguous controls do not authorize clicks.
 If the exact native Project row itself opens the Project home instead of revealing a link,
 that navigation enters the same destination-readiness phase. It still requires the exact home,
 no displayed source turns and an empty, ready editor; a foreign route or draft is refused.
-If the ready source exposes zero eligible Project links until its deadline, and its actual
+If the ready source exposes zero eligible Project links for four seconds after native reveal
+attempts, or until its normal hydration deadline, and its actual
 scoped URL proves the exact recorded Project and source conversation, the same marked tab may
 replace its route with that Project's home. This happens before destinationAttempt. The new
 document redeems the same command with its Project id (the bridge checks it before leasing),
@@ -4575,7 +4576,8 @@ adds), how many briefs this page remembers typing, and the lengths of the four n
 same way. Numbers only, no text of it. They are clues, not proof: `typed=0`, or no listed length near `len`, points
 at a draft this page never typed (another window, an emptied storage) but an older brief is not listed, and a draft
 that was edited a lot looks the same; a length a little off a listed one points at ChatGPT giving it back changed.
-Passive focus, selection and caret navigation do not revoke Project entry; actual trusted edits,
+Passive focus, selection and caret navigation do not revoke Project entry; synchronous trusted
+input emitted by the app's own fingerprint-verified residue deletion is not a user edit. Actual trusted edits,
 control activation, cancellation or a foreign route do. No extra tab compensates for a missing result.
 When an automatic Compact & Resume's page acks `project-entry:source-ready-timeout…` or
 `…transition-timeout…` (nothing sent), the bridge releases that attempt's destination claim

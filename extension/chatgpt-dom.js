@@ -4535,6 +4535,9 @@ var CLF_DOM = (() => {
    */
   const PROJECT_SOURCE_READY_MS = 60_000;
   const PROJECT_TRANSITION_MS = 12_000;
+  // A ready, exactly scoped source with no native link need not spend the full
+  // hydration deadline before the caller tries its already-authorized home.
+  const PROJECT_DIRECT_READY_MS = 4_000;
   /** Clicks again after ChatGPT's own route rewrite drops the first one; two rewrites are seen. */
   const PROJECT_RECLICKS = 2;
 
@@ -4543,7 +4546,7 @@ var CLF_DOM = (() => {
    * The failure callback reports only which existing fail-closed boundary ended the attempt; it
    * does not change navigation, retry, ownership or Send behavior.
    */
-  async function enterProject(entry, stillCurrent = () => true, failure = () => {}, corePath = null, directHome = false) {
+  async function enterProject(entry, stillCurrent = () => true, failure = () => {}, corePath = null, directHome = false, earlyDirectHome = false) {
     const reportFailure = reason => { try { failure(reason); } catch {} };
     if (!entry || !/^g-p-[0-9a-f]{32}$/.test(entry.id) || (directHome
       ? projectHomeId() !== entry.id || !!conversationId()
@@ -4568,16 +4571,26 @@ var CLF_DOM = (() => {
       // Where the source chat was when the link was clicked, and how many times its own route
       // rewrite has since taken that click away.
       let clickedPath = '', reclicks = 0, sidebarRevealed = false, sectionExpanded = false, projectExpanded = false;
+      let noLinkSince = null, noLinkPath = '', clearingEditor = null, nativeRowDeadline = 0;
+      const resetDirectReady = () => { noLinkSince = null; noLinkPath = ''; };
+      const clearOwnedDraft = () => {
+        clearingEditor = composer();
+        try { return clearResumeResidue(corePath); }
+        finally { clearingEditor = null; }
+      };
       const sourceDeadline = Date.now() + PROJECT_SOURCE_READY_MS;
       const interruptEvents = ['pointerdown', 'keydown', 'input', 'change', 'paste', 'drop'];
       const interrupt = event => {
         if (!event.isTrusted) return;
+        // execCommand('delete') emits native trusted input synchronously. It
+        // is not a user takeover while clearing our exact fingerprinted draft.
+        if (event.type === 'input' && clearingEditor?.contains(event.target)) return;
         // Merely bringing this tab forward, selecting text, or inspecting the
         // composer must not abandon a saved handoff. Actual navigation/control
         // activation or editing still gives the person priority.
         if (event.type === 'pointerdown' && !interactivePointer(event)) return;
         if (event.type === 'keydown' && passiveKey(event)) return;
-        finish(false, 'user-interrupted');
+        finish(false, 'user-interrupted:event=' + event.type);
       };
       const finish = (result, reason = 'unknown') => {
         if (done) return;
@@ -4609,7 +4622,7 @@ var CLF_DOM = (() => {
           if (!composer()?.isConnected || !composerSubmitReady() || hasComposerAttachments()) {
             // An earlier brief of the app's own that ChatGPT kept in this Project home (#2068).
             // ChatGPT can restore the draft after it was emptied, so this may happen again, a few times only.
-            if (residueClears < 3 && clearResumeResidue(corePath)) { residueClears++; return check(); }
+            if (residueClears < 3 && clearOwnedDraft()) { residueClears++; return check(); }
             lastObservation = `composer-not-ready:draft=${draftEvidence(corePath)}:clears=${residueClears}:chips=${mentionChipCount()}${draftSize(corePath)}`;
             return;
           }
@@ -4649,9 +4662,10 @@ var CLF_DOM = (() => {
         // actual editor is mounted and ready.
         const source = composer();
         if (!source?.isConnected || !composerSubmitReady() || hasComposerAttachments()) {
+          resetDirectReady();
           // The source chat's composer can hold the app's own text that ChatGPT put back as a draft (the handoff
           // request it just sent): emptied like the Project home's, never a person's.
-          if (source?.isConnected && sourceResidueClears < 3 && clearResumeResidue(corePath)) { sourceResidueClears++; return check(); }
+          if (source?.isConnected && sourceResidueClears < 3 && clearOwnedDraft()) { sourceResidueClears++; return check(); }
           lastObservation = `source-not-ready:draft=${draftEvidence(corePath)}:clears=${sourceResidueClears}:chips=${mentionChipCount()}${draftSize(corePath)}`;
           return;
         }
@@ -4661,7 +4675,7 @@ var CLF_DOM = (() => {
           if (links.length === 0) {
             // The source header may no longer expose a Project-home link. The
             // native sidebar can reveal the same exact target without guessing a URL.
-            if (!sidebarRevealed && revealSidebar()) { sidebarRevealed = true; return; }
+            if (!sidebarRevealed && revealSidebar()) { sidebarRevealed = true; resetDirectReady(); return; }
             if (!sectionExpanded) {
               // Identify Projects by its native create marker, not a translated
               // label. Only a unique collapsed control inside that section is
@@ -4676,7 +4690,7 @@ var CLF_DOM = (() => {
                       !toggle.closest('[data-app-action-sidebar-project-id]') && !toggle.hasAttribute('data-app-action-sidebar-project-create') &&
                       !!controlled && sections[0].contains(controlled) && !!controlled.querySelector('[data-app-action-sidebar-project-create]');
                   });
-                if (toggles.length === 1) { sectionExpanded = true; toggles[0].click(); return; }
+                if (toggles.length === 1) { sectionExpanded = true; resetDirectReady(); toggles[0].click(); return; }
               }
             }
             if (!projectExpanded) {
@@ -4685,6 +4699,8 @@ var CLF_DOM = (() => {
                   entryVisible(row) && row.getAttribute('aria-disabled') !== 'true');
               if (rows.length === 1) {
                 projectExpanded = true;
+                resetDirectReady();
+                nativeRowDeadline = Date.now() + PROJECT_TRANSITION_MS;
                 // The row may navigate asynchronously or merely reveal the link.
                 // Do not spend the final milliseconds of source hydration on its click.
                 clearTimeout(timer);
@@ -4694,7 +4710,15 @@ var CLF_DOM = (() => {
                 return check();
               }
             }
-          }
+            const home = earlyDirectHome && projectHomeFromSource(entry);
+            if (home) {
+              if (noLinkSince === null || noLinkPath !== location.pathname) {
+                noLinkSince = Date.now(); noLinkPath = location.pathname;
+              } else if (Date.now() - noLinkSince >= PROJECT_DIRECT_READY_MS && Date.now() >= nativeRowDeadline) {
+                return finish(false, 'source-ready-timeout:last=candidate-count-0');
+              }
+            } else resetDirectReady();
+          } else resetDirectReady();
           return;
         }
         // Loading the source and following its link are separate page transitions.

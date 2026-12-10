@@ -12783,7 +12783,8 @@
         () => commandAlive() && alive && !attempt?.cancelled && (!attempt || commandAttempt === attempt),
         reason => { if (typeof reason === 'string' && reason) projectEntryFailure = reason; },
         currentCoreMention()?.path ?? null,
-        directHome
+        directHome,
+        true
       ))) {
         // A provider layout may expose no native Project control. Reuse this exact
         // tab and command, before destinationAttempt, via the proven source scope.
@@ -12802,10 +12803,10 @@
           location.replace(url.href);
           return;
         }
-        if (projectEntryFailure === 'user-interrupted') return void (await fail(t(
+        if (projectEntryFailure === 'user-interrupted' || projectEntryFailure.startsWith('user-interrupted:event=')) return void (await fail(t(
           'content_compact_resume_cancelled',
           'Resume cancelled'
-        ), 'project-entry:user-interrupted'));
+        ), 'project-entry:' + projectEntryFailure));
         return void (await fail(t(
           'content_bootstrap_project_open_failed',
           'ChatGPT could not open the source Project through its native link; nothing was sent'

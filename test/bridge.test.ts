@@ -10490,6 +10490,7 @@ describe('targeted open', () => {
     ['source-ready-timeout:last=source-not-ready', true, true],
     ['transition-timeout:last=source-route', true, true],
     ['user-interrupted', true, false],
+    ['user-interrupted:event=input', true, false],
     ['source-ready-timeout:last=source-not-ready', false, false]
   ] as const)('keeps the brief of a Compact & Resume whose new chat ChatGPT did not open in time (%s, automatic: %s)', async (detail, automatic, kept) => {
     setBrowserOpener(async (url) => { opened.push(url); });

@@ -7,7 +7,7 @@ interface DomApi {
   insertPrompt(text: string, mode?: boolean | 'append', failure?: (reason: string) => void): boolean;
   clearResumeResidue(): boolean;
   enterProject(entry: { id: string; sourceConversationId: string }, current?: () => boolean,
-    failure?: (reason: string) => void, corePath?: string | null, directHome?: boolean): Promise<boolean>;
+    failure?: (reason: string) => void, corePath?: string | null, directHome?: boolean, earlyDirectHome?: boolean): Promise<boolean>;
   projectHomeFromSource(entry: { id: string; sourceConversationId: string }, pathname?: string): string | null;
   setConnectorApps(value: { core?: Array<{ appId: string; linkId: string | null; name: string | null }> } | null): boolean;
   composer(): HTMLElement | null;
@@ -359,7 +359,7 @@ describe('native Project entry readiness', () => {
       const passive = action === 'focus' || action === 'caret';
       expect(await entered).toBe(passive);
       if (passive) expect(failure).not.toHaveBeenCalled();
-      else expect(failure).toHaveBeenCalledExactlyOnceWith('user-interrupted');
+      else expect(failure).toHaveBeenCalledExactlyOnceWith('user-interrupted:event=' + type);
     } finally { listeners.mockRestore(); }
   });
 
@@ -435,6 +435,93 @@ describe('native Project entry readiness', () => {
     await vi.advanceTimersByTimeAsync(3_000);
     expect(await entered).toBe(true);
     expect(clicked).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['exact', 'generic', 'draft', 'ambiguous', 'late-link'] as const)('only expedites a stable, ready and exact Project source without a link (%s)', async variant => {
+    vi.spyOn(dom.window.Date, 'now').mockImplementation(() => Date.now());
+    const path = variant === 'generic' ? `/c/${entry.sourceConversationId}` : `/g/${entry.id}-example/c/${entry.sourceConversationId}`;
+    dom.reconfigure({ url: `https://chatgpt.com${path}` });
+    box.textContent = variant === 'draft' ? 'Personal draft' : '';
+    const addLink = () => {
+      const link = document.createElement('a'); link.href = projectUrl;
+      link.addEventListener('click', event => { event.preventDefault(); dom.reconfigure({ url: projectUrl }); });
+      document.body.prepend(link);
+    };
+    if (variant === 'ambiguous') { addLink(); addLink(); }
+    const failure = vi.fn();
+    const entered = api.enterProject(entry, undefined, failure, null, false, true);
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(failure).not.toHaveBeenCalled();
+    if (variant === 'late-link') addLink();
+    await vi.advanceTimersByTimeAsync(2_000);
+    if (variant === 'exact') {
+      expect(await entered).toBe(false);
+      expect(failure).toHaveBeenCalledExactlyOnceWith('source-ready-timeout:last=candidate-count-0');
+    } else if (variant === 'late-link') {
+      expect(await entered).toBe(true);
+    } else {
+      expect(failure).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(await entered).toBe(false);
+      if (variant === 'draft') expect(box.textContent).toBe('Personal draft');
+    }
+  });
+
+  it.each(['source', 'home'] as const)('does not cancel Project entry for trusted input from its own synchronous residue clear (%s)', async where => {
+    const brief = '[[CLF-RESUME:1234567890abcdef]]Continuing a Chat On Steroids session that was compacted. Original brief.';
+    document.execCommand = (command, _ui, value) => {
+      const selection = document.getSelection();
+      if (!selection?.rangeCount) return false;
+      const range = selection.getRangeAt(0);
+      if (command === 'delete') { range.deleteContents(); return true; }
+      if (command !== 'insertHTML') return false;
+      range.deleteContents();
+      const template = document.createElement('template'); template.innerHTML = value || '';
+      range.insertNode(template.content); return true;
+    };
+    box.textContent = '';
+    expect(api.insertPrompt(brief, true)).toBe(true);
+    const link = sourceLink();
+    if (where === 'home') box.textContent = '';
+    link.addEventListener('click', event => {
+      event.preventDefault(); dom.reconfigure({ url: projectUrl });
+      if (where === 'home') box.textContent = brief;
+    });
+    const listeners = vi.spyOn(document, 'addEventListener');
+    const originalExec = document.execCommand;
+    document.execCommand = (command, ui, value) => {
+      const result = originalExec(command, ui, value);
+      if (command === 'delete') {
+        const handle = listeners.mock.calls.find(([name]) => name === 'input')?.[1] as EventListener;
+        handle({ isTrusted: true, type: 'input', target: box } as unknown as Event);
+      }
+      return result;
+    };
+    try {
+      const failure = vi.fn();
+      const entered = api.enterProject(entry, undefined, failure);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(await entered).toBe(true);
+      expect(failure).not.toHaveBeenCalled();
+      expect(box.textContent).toBe('');
+    } finally { document.execCommand = originalExec; listeners.mockRestore(); }
+  });
+
+  it('does not expedite a direct fallback while the exact native Project row is navigating', async () => {
+    vi.spyOn(dom.window.Date, 'now').mockImplementation(() => Date.now());
+    dom.reconfigure({ url: `https://chatgpt.com/g/${entry.id}-example/c/${entry.sourceConversationId}` });
+    box.textContent = '';
+    const row = document.createElement('div');
+    row.setAttribute('data-app-action-sidebar-project-id', entry.id);
+    row.setAttribute('data-app-action-sidebar-project-collapsed', 'true');
+    row.setAttribute('role', 'button');
+    row.addEventListener('click', () => dom.window.setTimeout(() => dom.reconfigure({ url: projectUrl }), 7_000));
+    document.body.prepend(row);
+    const failure = vi.fn();
+    const entered = api.enterProject(entry, undefined, failure, null, false, true);
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(await entered).toBe(true);
+    expect(failure).not.toHaveBeenCalled();
   });
 
   it.each(['unique', 'ambiguous', 'hidden', 'foreign-section', 'aria-disabled', 'unrelated-control'] as const)('opens only the provable Projects section (%s)', async variant => {
