@@ -12805,9 +12805,11 @@ function noteRepairHeld(token: string, why: string | null): void {
   // A page that answers "held" is there: its replies never count toward the no-page budget, which
   // otherwise ended recovery with "no page" while that page kept answering (#2074).
   held[1].claimAskedAt = Date.now();
-  // The stale-call clock runs only while the page keeps answering tool-running; any other answer restarts it.
+  // The stale-call clock starts at the first tool-running answer. A page that alternates it with a
+  // passing hold (draft, streaming, busy) still shows the same call, so only a page that moved to
+  // another chat or turn restarts the clock.
   if (reason === 'tool-running') held[1].toolHeldSince ??= Date.now();
-  else delete held[1].toolHeldSince;
+  else if (reason === 'page-changed' || reason === 'changed') delete held[1].toolHeldSince;
   const key = `${token}:${reason}`;
   if (repairHoldsLogged.has(key)) return;
   repairHoldsLogged.add(key);

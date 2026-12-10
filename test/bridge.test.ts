@@ -13336,8 +13336,14 @@ describe('unattributed activity recovery', () => {
       await vi.advanceTimersByTimeAsync(STALE_TOOL_HOLD_MS - 60_000);
       const early = (await maintenanceBatch()).find(row => row.conversationId === chat);
       expect(early).not.toHaveProperty('staleNativeCall');
-      // Another answer in between restarts the clock: a later tool-running is a new call, not the old one.
+      // A passing hold in between keeps the clock: the page still shows the same call.
       await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=draft`);
+      await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=tool-running`);
+      await vi.advanceTimersByTimeAsync(120_000);
+      const alternating = (await maintenanceBatch()).find(row => row.conversationId === chat);
+      expect(alternating).toMatchObject({ conversationId: chat, staleNativeCall: true });
+      // A page that moved to another chat restarts it: a later tool-running is a new call.
+      await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=page-changed`);
       await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=tool-running`);
       await vi.advanceTimersByTimeAsync(120_000);
       const restarted = (await maintenanceBatch()).find(row => row.conversationId === chat);

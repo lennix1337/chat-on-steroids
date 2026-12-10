@@ -26590,6 +26590,9 @@ describe('ordinary Continue native recovery', () => {
     if (kind === 'tool') {
       expect(await live.runtimeMessage(noStream)).toMatchObject({ safe: false, why: 'tool-running' });
       expect(await live.runtimeMessage({ ...noStream, staleNativeCall: true })).not.toMatchObject({ why: 'tool-running' });
+    } else {
+      // With no unanswered call the stale mark has nothing to drop: the answer stays the same.
+      expect(await live.runtimeMessage({ ...noStream, staleNativeCall: true })).toEqual(await live.runtimeMessage(noStream));
     }
     await live.runtimeMessage({ type: 'clf-desktop-input', id, conversationId: chat,
       silenceTurnId: 'source-turn', recovery: { questionId: 'm-source', stop: true } });
