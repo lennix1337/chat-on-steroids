@@ -9716,6 +9716,8 @@ interface Repair {
    * budget, whichever browser polls in between (CodeRabbit on #1953).
    */
   claimAskedAt?: number;
+  /** When the page first held this repair because ChatGPT still shows a tool call running. */
+  toolHeldSince?: number;
   /** Stable local owner; the browser action is valid only while this session is still here. */
   sessionId: string;
   endedTurns: number;
@@ -12620,6 +12622,7 @@ async function takePendingRepairs(
         ready.push({ conversationId, token: repair.token, reason: repair.reason, focus: repair.reason === 'compaction',
           ...(ownSent.length ? { ownSent } : {}),
           ...(repairNeedsClaim(repair) ? { requiresClaim: true } : {}),
+          ...(staleNativeCall(conversationId, repair) ? { staleNativeCall: true } : {}),
           ...(repair.reason === 'silence' && recoveryInputAllowed(repair.sessionId, conversationId) ? { continueFollows: true } : {}) });
       }
   }
@@ -12751,6 +12754,27 @@ async function confirmRepair(token: string, action: 'reloaded' | 'reopened' | 'r
   }
 }
 
+/**
+ * How long a page may hold a live-turn repair because ChatGPT still draws a tool call as running
+ * while this app runs no call for that chat. On 2026-12-10 a Goal chat stayed silent from 05:39 to
+ * 12:02: its page answered "tool-running" to 770 silence repairs, for a call nothing was running.
+ */
+export const STALE_TOOL_HOLD_MS = 10 * 60_000;
+const staleToolHoldsLogged = new WeakSet<Repair>();
+
+/** Whether the page's "tool call running" is stale: held past the limit, no local call, no approval card. */
+function staleNativeCall(conversationId: string, repair: Repair, now = Date.now()): boolean {
+  if (repair.reason !== 'silence' && repair.reason !== 'goal' && repair.reason !== 'assistant-error') return false;
+  if (repair.toolHeldSince === undefined || now - repair.toolHeldSince < STALE_TOOL_HOLD_MS) return false;
+  if (runningToolProgress(conversationId) !== null || approvalCardWaiting(conversationId, now)) return false;
+  if (!staleToolHoldsLogged.has(repair)) {
+    staleToolHoldsLogged.add(repair);
+    logWarn(`bridge: ${conversationId}'s page has shown a tool call running for ${Math.round((now - repair.toolHeldSince) / 60_000)} minutes ` +
+      `while this app runs none for it; the ${repair.reason} repair no longer waits for it`);
+  }
+  return true;
+}
+
 /** An exact browser action failed; keep the episode queued and replace its one debug row. */
 /** Why a page said a handed repair is not safe yet, in the words the log uses. */
 const REPAIR_HOLD_REASONS: Record<string, string> = {
@@ -12781,6 +12805,7 @@ function noteRepairHeld(token: string, why: string | null): void {
   // A page that answers "held" is there: its replies never count toward the no-page budget, which
   // otherwise ended recovery with "no page" while that page kept answering (#2074).
   held[1].claimAskedAt = Date.now();
+  if (reason === 'tool-running') held[1].toolHeldSince ??= Date.now();
   const key = `${token}:${reason}`;
   if (repairHoldsLogged.has(key)) return;
   repairHoldsLogged.add(key);
