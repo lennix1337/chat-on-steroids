@@ -14111,7 +14111,7 @@
     const native = latest?.role === 'assistant' ? fiberTurnFor(latest) : null;
     if (!native || native.conversationId !== conversationId || native.conversationConflict ||
       native.endMessageId || native.terminalWithoutFinal) return null;
-    return native.calls?.findLast(call => call.answered !== true) ?? native.codeModeCalls?.findLast(call => call.answered !== true) ?? null;
+    return native.calls?.find(call => call.answered !== true) ?? native.codeModeCalls?.find(call => call.answered !== true) ?? null;
   }
 
   function nativeCallOutstanding() {

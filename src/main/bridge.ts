@@ -12816,14 +12816,24 @@ function noteRepairHeld(token: string, why: string | null, call: string | null =
     // A different unanswered call than the one the clock started on is a new call: its own clock.
     const now = Date.now();
     const lastAt = held[1].toolHeldLastAt;
-    if (lastAt !== undefined && now - lastAt > STALE_TOOL_HOLD_MS) delete held[1].toolHeldSince;
-    // A missing id is its own value (''), so id -> none and none -> id both count as another call.
-    const callKey = call ?? '';
-    if (held[1].toolHeldSince !== undefined && callKey !== held[1].toolHeldCall) delete held[1].toolHeldSince;
-    held[1].toolHeldCall = callKey;
+    if (lastAt !== undefined && now - lastAt > STALE_TOOL_HOLD_MS) {
+      delete held[1].toolHeldSince;
+      delete held[1].toolHeldCall;
+    }
+    // Only two different known ids are two calls. A frame without an id says nothing about which call
+    // runs, so it keeps the clock: a page that flickers between id and none cannot keep a stuck call fresh.
+    if (call) {
+      if (held[1].toolHeldSince !== undefined && held[1].toolHeldCall !== undefined && call !== held[1].toolHeldCall) {
+        delete held[1].toolHeldSince;
+      }
+      held[1].toolHeldCall = call;
+    }
     held[1].toolHeldSince ??= now;
     held[1].toolHeldLastAt = now;
-  } else if (reason === 'page-changed' || reason === 'changed') delete held[1].toolHeldSince;
+  } else if (reason === 'page-changed' || reason === 'changed') {
+    delete held[1].toolHeldSince;
+    delete held[1].toolHeldCall;
+  }
   const key = `${token}:${reason}`;
   if (repairHoldsLogged.has(key)) return;
   repairHoldsLogged.add(key);

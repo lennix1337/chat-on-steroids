@@ -13369,23 +13369,18 @@ describe('unattributed activity recovery', () => {
       await vi.advanceTimersByTimeAsync(120_000);
       const nextCall = (await maintenanceBatch()).find(row => row.conversationId === chat);
       expect(nextCall).not.toHaveProperty('staleNativeCall');
-      // A call with an id followed by one with none (an old page, an empty id) is another call too,
-      // and a first answer with no id followed by one with an id does not carry its elapsed time over.
-      // call-b has been shown for 2 minutes; keep showing it for 11 more, in steps under the gap limit.
-      await vi.advanceTimersByTimeAsync(6 * 60_000);
-      await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=tool-running&call=call-b`);
-      await vi.advanceTimersByTimeAsync(5 * 60_000);
-      await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=tool-running&call=call-b`);
+      // A frame with no id says nothing about which call runs: a page flickering between call-b and
+      // no id still holds call-b, and its clock runs on to the limit.
+      for (let step = 0; step < 6; step++) {
+        await vi.advanceTimersByTimeAsync(2 * 60_000);
+        const id = step % 2 === 0 ? '' : '&call=call-b';
+        await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=tool-running${id}`);
+      }
       expect((await maintenanceBatch()).find(row => row.conversationId === chat)).toMatchObject({ staleNativeCall: true });
-      // The page now shows a call with no id: another call, its own clock.
-      await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=tool-running`);
+      // Another known id is another call: its own clock, still flickering with id-less frames.
+      await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=tool-running&call=call-c`);
       await vi.advanceTimersByTimeAsync(120_000);
-      expect((await maintenanceBatch()).find(row => row.conversationId === chat)).not.toHaveProperty('staleNativeCall');
-      // Then a call with an id appears: the time already spent on the id-less one is not its own.
-      await vi.advanceTimersByTimeAsync(6 * 60_000);
-      await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=tool-running&call=call-c`);
-      await vi.advanceTimersByTimeAsync(5 * 60_000);
-      await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=tool-running&call=call-c`);
+      await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=tool-running`);
       expect((await maintenanceBatch()).find(row => row.conversationId === chat)).not.toHaveProperty('staleNativeCall');
     } finally { vi.useRealTimers(); await saveConfig(previous); }
   });
