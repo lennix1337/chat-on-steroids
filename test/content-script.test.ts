@@ -26561,7 +26561,8 @@ describe('ordinary Continue native recovery', () => {
     startGenerating(live.document, { send: false });
     live.hook.observe(); await settle();
     const native = { conversationId: chat, turnId: 'native-answer', endMessageId: null,
-      calls: kind === 'tool' ? [{ messageId: 'outstanding-call', tool: 'exec_command', answered: false, requestId: 'wfr_pending' }] : [],
+      calls: kind === 'tool' ? [{ messageId: 'outstanding-call', tool: 'exec_command', answered: false, requestId: 'wfr_pending' },
+        { messageId: 'newer-call', tool: 'exec_command', answered: false, requestId: 'wfr_newer' }] : [],
       messages: [{ role: 'assistant', messageId: 'working', rawMessageId: 'working', stable: true, rawText: 'Working.' }] };
     await bindFiberTurns([{ section, turn: native }]);
     const win = live.window as any;
@@ -26588,7 +26589,8 @@ describe('ordinary Continue native recovery', () => {
     // Without the live-stream guard, only the unanswered call was holding, and the stale mark drops it.
     const noStream = { type: 'clf-repair-check', conversationId: chat, preserveLive: false };
     if (kind === 'tool') {
-      // The page names the unanswered call, so the app can tell this call from the next one.
+      // The page names the oldest unanswered call: it is the one holding the turn, so a newer call
+      // starting beside it must not restart the stale clock.
       expect(await live.runtimeMessage(noStream)).toMatchObject({ safe: false, why: 'tool-running', nativeCall: 'wfr_pending' });
       expect(await live.runtimeMessage({ ...noStream, staleNativeCall: true })).not.toMatchObject({ why: 'tool-running' });
     } else {

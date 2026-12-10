@@ -14105,7 +14105,7 @@
   // The provider may be waiting for a connector result before the Desktop has
   // attributed the request or even received it. A zero /activity count is not
   // evidence that this exact native turn has no outstanding call.
-  /** ChatGPT's unanswered call in the latest native turn, or null. */
+  /** ChatGPT's oldest unanswered call in the latest native turn (the one holding it), or null. */
   function outstandingNativeCall() {
     const latest = CLF_DOM.turns().at(-1);
     const native = latest?.role === 'assistant' ? fiberTurnFor(latest) : null;
