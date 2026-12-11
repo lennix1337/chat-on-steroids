@@ -14122,11 +14122,18 @@
   /** A short id per unanswered native call, comma-joined, so the app keeps one stale clock per call. */
   function outstandingNativeCallId() {
     const ids = outstandingNativeCalls().map(id => {
-      let hash = 5381;
-      for (const char of id) hash = ((hash * 33) ^ char.charCodeAt(0)) >>> 0;
-      return hash.toString(36);
+      // cyrb53 reduces collisions between distinct call ids compared with the old 32-bit hash.
+      let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
+      for (let i = 0; i < id.length; i++) {
+        const code = id.charCodeAt(i);
+        h1 = Math.imul(h1 ^ code, 2654435761);
+        h2 = Math.imul(h2 ^ code, 1597334677);
+      }
+      h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+      h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+      return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
     });
-    return ids.length === 0 ? null : [...new Set(ids)].sort().join(',');
+    return ids.length === 0 ? null : [...new Set(ids)].sort().slice(0, 50).join(',');
   }
 
   // Continue may arrive before the browser journal's final reaches the app. Check the

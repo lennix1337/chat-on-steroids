@@ -13400,6 +13400,46 @@ describe('unattributed activity recovery', () => {
     } finally { vi.useRealTimers(); await saveConfig(previous); }
   });
 
+  it('keeps only whole native call ids when a hold list exceeds 700 characters', async () => {
+    vi.useFakeTimers();
+    try {
+      await pair();
+      const chat = randomUUID(), turnId = 'long-native-call-list';
+      await events(chat, [
+        { kind: 'user_message', messageId: 'question', text: 'Keep going', time: Date.now(), authoredNow: true },
+        { kind: 'model_selection', model: 'GPT-5.6 Sol', reasoningEffort: 'high', time: Date.now() },
+        openTurn(turnId)
+      ]);
+      await attributed(chat, false, Date.now());
+      await events(chat, [endTurn(turnId, 'failed')]);
+      let repair = null;
+      for (let pass = 0; pass < 4 && !repair; pass++) {
+        await vi.advanceTimersByTimeAsync(CHAT_SILENCE_MS);
+        await sweepStaleSwarm(Date.now());
+        repair = await maintenance();
+      }
+      expect(repair).toMatchObject({ conversationId: chat, reason: 'silence' });
+      const hold = (ids: string) => request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=tool-running&call=${encodeURIComponent(ids)}`);
+      const pending = async () => (await maintenanceBatch()).find(row => row.conversationId === chat);
+      const others = (prefix: string) => Array.from({ length: 49 }, (_, i) => `${prefix}${i}`.padEnd(13, 'x')).join(',');
+      const stuck = 's'.repeat(14);
+      const atLimit = `${others('old')},${stuck}`;
+      expect(atLimit).toHaveLength(700);
+      await hold(atLimit);
+      await vi.advanceTimersByTimeAsync(STALE_TOOL_HOLD_MS - 60_000);
+      await hold(`${others('new')},${stuck},overflow`);
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(await pending(), 'the whole id ending at 700 keeps its clock').toMatchObject({ staleNativeCall: true });
+      await hold(`${others('next')},${stuck}x`);
+      expect(await pending(), 'a partial id must not inherit the old clock').not.toHaveProperty('staleNativeCall');
+      await hold(stuck);
+      await vi.advanceTimersByTimeAsync(STALE_TOOL_HOLD_MS - 60_000);
+      await hold('x'.repeat(701));
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(await pending(), 'an oversized single id gives no usable id').toMatchObject({ staleNativeCall: true });
+    } finally { vi.useRealTimers(); }
+  });
+
   it('lets calls of no known chat hold a silent chat only for a while, then recovers it anyway (#1086)', async () => {
     const input = await import('../src/main/session/input.js');
     const { recoveryHeldByCalls, recoveryInputAllowed, sessionInputActivity } = await import('../src/main/bridge.js');

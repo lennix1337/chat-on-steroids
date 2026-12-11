@@ -3915,7 +3915,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       await failRepairAttempt(repairFailed.slice(0, 64), action, url.searchParams.get('why'), url.searchParams.get('detail')?.slice(0, 80) ?? null, url.searchParams.get('approval') === '1');
     }
     const repairHeld = url.searchParams.get('repairHeld');
-    if (repairHeld) noteRepairHeld(repairHeld.slice(0, 64), url.searchParams.get('why'), url.searchParams.get('call')?.slice(0, 400) || null);
+    if (repairHeld) noteRepairHeld(repairHeld.slice(0, 64), url.searchParams.get('why'), boundedCallList(url.searchParams.get('call')));
     const repairCleared = url.searchParams.get('repairCleared');
     if (repairCleared) noteRepairCleared(repairCleared.slice(0, 64));
     const revivals = pendingBrowserRevivals();
@@ -12793,6 +12793,14 @@ const REPAIR_HOLD_REASONS: Record<string, string> = {
   changed: 'the chat changed while the repair was being checked'
 };
 const repairHoldsLogged = new Set<string>();
+
+/** The page sends at most 50 base-36 hashes. For longer lists, keep only complete ids. */
+function boundedCallList(raw: string | null): string | null {
+  const limit = 700;
+  if (!raw || raw.length <= limit) return raw || null;
+  const end = raw.lastIndexOf(',', limit);
+  return end > 0 ? raw.slice(0, end) : null;
+}
 
 /**
  * Logs, once per repair and reason, that the page refused a handed repair.

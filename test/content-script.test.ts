@@ -26605,6 +26605,18 @@ describe('ordinary Continue native recovery', () => {
       expect(await live.runtimeMessage(noStream)).toMatchObject({ why: 'tool-running', nativeCall: stuck.nativeCall });
       native.calls.pop();
       native.calls[1]!.answered = false;
+      // These distinct request ids produced the same 32-bit hash and lost one call's clock.
+      native.calls[0]!.requestId = 'wfr_bC';
+      native.calls[1]!.requestId = 'wfr_cb';
+      const collisionPair = (await live.runtimeMessage(noStream)) as { nativeCall?: string };
+      expect(collisionPair.nativeCall, 'distinct native calls must have distinct hold ids').toMatch(/^[0-9a-z]+,[0-9a-z]+$/);
+      native.calls.push(...Array.from({ length: 51 }, (_, i) => ({
+        messageId: `extra-call-${i}`, tool: 'exec_command', answered: false, requestId: `wfr_extra_${i}`
+      })));
+      const capped = (await live.runtimeMessage(noStream)) as { nativeCall: string };
+      expect(capped.nativeCall).toMatch(/^[0-9a-z]{1,11}(,[0-9a-z]{1,11}){49}$/);
+      native.calls.reverse();
+      expect(await live.runtimeMessage(noStream)).toMatchObject({ nativeCall: capped.nativeCall });
     } else {
       // With no unanswered call the stale mark has nothing to drop: the answer stays the same.
       expect(await live.runtimeMessage({ ...noStream, staleNativeCall: true })).toEqual(await live.runtimeMessage(noStream));
