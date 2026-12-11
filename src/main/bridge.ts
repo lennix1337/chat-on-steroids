@@ -12821,15 +12821,15 @@ function noteRepairHeld(token: string, why: string | null, call: string | null =
       delete held[1].toolHeldCalls;
     }
     // The page names every unanswered native call. Each keeps the time it was first seen, and the clock
-    // runs from the youngest: a call running beside a stuck one keeps the turn fresh, and once it ends
-    // the stuck call is timed from its own start. An id-less frame keeps the clock, so a page that
-    // flickers between ids and none cannot keep a stuck call fresh.
+    // runs from the oldest: this app runs no call for the chat, so a call that stays unanswered past the
+    // limit is stale however many fresh ones appear beside it. An id-less frame keeps the clock, so a page
+    // that flickers between ids and none cannot keep a stuck call fresh.
     if (call) {
       const seen = held[1].toolHeldCalls ?? {};
       const calls: Record<string, number> = {};
       for (const id of call.split(',').filter(Boolean)) calls[id] = seen[id] ?? (held[1].toolHeldCalls ? now : held[1].toolHeldSince ?? now);
       held[1].toolHeldCalls = calls;
-      held[1].toolHeldSince = Math.max(...Object.values(calls));
+      held[1].toolHeldSince = Math.min(...Object.values(calls));
     }
     held[1].toolHeldSince ??= now;
     held[1].toolHeldLastAt = now;
