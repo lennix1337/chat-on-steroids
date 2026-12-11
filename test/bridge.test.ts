@@ -13394,6 +13394,9 @@ describe('unattributed activity recovery', () => {
       expect((await maintenanceBatch()).find(row => row.conversationId === chat)).toMatchObject({ staleNativeCall: true });
       await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=tool-running&call=call-c,short-new`);
       expect((await maintenanceBatch()).find(row => row.conversationId === chat)).toMatchObject({ staleNativeCall: true });
+      // A call list with no usable id (only commas) cannot corrupt the clock.
+      await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=tool-running&call=,,`);
+      expect((await maintenanceBatch()).find(row => row.conversationId === chat)).toMatchObject({ staleNativeCall: true });
     } finally { vi.useRealTimers(); await saveConfig(previous); }
   });
 

@@ -3915,7 +3915,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       await failRepairAttempt(repairFailed.slice(0, 64), action, url.searchParams.get('why'), url.searchParams.get('detail')?.slice(0, 80) ?? null, url.searchParams.get('approval') === '1');
     }
     const repairHeld = url.searchParams.get('repairHeld');
-    if (repairHeld) noteRepairHeld(repairHeld.slice(0, 64), url.searchParams.get('why'), url.searchParams.get('call')?.slice(0, 100) || null);
+    if (repairHeld) noteRepairHeld(repairHeld.slice(0, 64), url.searchParams.get('why'), url.searchParams.get('call')?.slice(0, 400) || null);
     const repairCleared = url.searchParams.get('repairCleared');
     if (repairCleared) noteRepairCleared(repairCleared.slice(0, 64));
     const revivals = pendingBrowserRevivals();
@@ -12827,9 +12827,12 @@ function noteRepairHeld(token: string, why: string | null, call: string | null =
     if (call) {
       const seen = held[1].toolHeldCalls ?? {};
       const calls: Record<string, number> = {};
-      for (const id of call.split(',').filter(Boolean)) calls[id] = seen[id] ?? (held[1].toolHeldCalls ? now : held[1].toolHeldSince ?? now);
-      held[1].toolHeldCalls = calls;
-      held[1].toolHeldSince = Math.min(...Object.values(calls));
+      for (const id of call.split(',').filter(Boolean).slice(0, 50)) calls[id] = seen[id] ?? now;
+      const since = Object.values(calls);
+      if (since.length > 0) {
+        held[1].toolHeldCalls = calls;
+        held[1].toolHeldSince = Math.min(...since);
+      }
     }
     held[1].toolHeldSince ??= now;
     held[1].toolHeldLastAt = now;
