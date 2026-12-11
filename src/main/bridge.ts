@@ -12820,8 +12820,10 @@ function noteRepairHeld(token: string, why: string | null, call: string | null =
       delete held[1].toolHeldSince;
       delete held[1].toolHeldCall;
     }
-    // Only two different known ids are two calls. A frame without an id says nothing about which call
-    // runs, so it keeps the clock: a page that flickers between id and none cannot keep a stuck call fresh.
+    // Only two different known ids are two calls. The page names every set of unanswered native calls
+    // (every one carries a messageId), so an id-less frame is an older extension or a hold by a Desktop
+    // tool or approval, which the stale mark never drops. It keeps the clock: a page that
+    // flickers between id and none cannot keep a stuck call fresh.
     if (call) {
       if (held[1].toolHeldSince !== undefined && held[1].toolHeldCall !== undefined && call !== held[1].toolHeldCall) {
         delete held[1].toolHeldSince;

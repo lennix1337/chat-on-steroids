@@ -14105,23 +14105,30 @@
   // The provider may be waiting for a connector result before the Desktop has
   // attributed the request or even received it. A zero /activity count is not
   // evidence that this exact native turn has no outstanding call.
-  /** ChatGPT's oldest unanswered call in the latest native turn (the one holding it), or null. */
-  function outstandingNativeCall() {
+  /** Ids of ChatGPT's unanswered calls in the latest native turn; the fiber reader keeps only calls with a messageId. */
+  function outstandingNativeCalls() {
     const latest = CLF_DOM.turns().at(-1);
     const native = latest?.role === 'assistant' ? fiberTurnFor(latest) : null;
     if (!native || native.conversationId !== conversationId || native.conversationConflict ||
-      native.endMessageId || native.terminalWithoutFinal) return null;
-    return native.calls?.find(call => call.answered !== true) ?? native.codeModeCalls?.find(call => call.answered !== true) ?? null;
+      native.endMessageId || native.terminalWithoutFinal) return [];
+    return [...(native.calls ?? []), ...(native.codeModeCalls ?? [])]
+      .filter(call => call.answered !== true).map(call => String(call.requestId || call.messageId));
   }
 
   function nativeCallOutstanding() {
-    return outstandingNativeCall() !== null;
+    return outstandingNativeCalls().length > 0;
   }
 
-  /** A stable id of the unanswered native call, so the app can tell one long call from the next. */
+  /**
+   * One id for the whole set of unanswered native calls, so the app restarts its stale clock whenever
+   * a call starts or ends beside a stuck one, and only a set that stays the same can grow stale.
+   */
   function outstandingNativeCallId() {
-    const call = outstandingNativeCall();
-    return call ? String(call.requestId || call.messageId || '').slice(0, 100) || null : null;
+    const calls = outstandingNativeCalls();
+    if (calls.length === 0) return null;
+    let hash = 5381;
+    for (const char of [...calls].sort().join('\n')) hash = ((hash * 33) ^ char.charCodeAt(0)) >>> 0;
+    return `${calls.length}:${hash.toString(36)}`;
   }
 
   // Continue may arrive before the browser journal's final reaches the app. Check the
