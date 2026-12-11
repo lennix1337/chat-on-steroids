@@ -3915,7 +3915,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       await failRepairAttempt(repairFailed.slice(0, 64), action, url.searchParams.get('why'), url.searchParams.get('detail')?.slice(0, 80) ?? null, url.searchParams.get('approval') === '1');
     }
     const repairHeld = url.searchParams.get('repairHeld');
-    if (repairHeld) noteRepairHeld(repairHeld.slice(0, 64), url.searchParams.get('why'));
+    if (repairHeld) noteRepairHeld(repairHeld.slice(0, 64), url.searchParams.get('why'), boundedCallList(url.searchParams.get('call')));
     const repairCleared = url.searchParams.get('repairCleared');
     if (repairCleared) noteRepairCleared(repairCleared.slice(0, 64));
     const revivals = pendingBrowserRevivals();
@@ -9719,6 +9719,8 @@ interface Repair {
   /** When the page first held this repair because ChatGPT still shows a tool call running. */
   toolHeldSince?: number;
   toolHeldLastAt?: number;
+  /** When the app first saw each unanswered native call the page names; the clock is the youngest one's. */
+  toolHeldCalls?: Record<string, number>;
   /** Stable local owner; the browser action is valid only while this session is still here. */
   sessionId: string;
   endedTurns: number;
@@ -12792,6 +12794,14 @@ const REPAIR_HOLD_REASONS: Record<string, string> = {
 };
 const repairHoldsLogged = new Set<string>();
 
+/** The page sends at most 50 base-36 hashes. For longer lists, keep only complete ids. */
+function boundedCallList(raw: string | null): string | null {
+  const limit = 700;
+  if (!raw || raw.length <= limit) return raw || null;
+  const end = raw.lastIndexOf(',', limit);
+  return end > 0 ? raw.slice(0, end) : null;
+}
+
 /**
  * Logs, once per repair and reason, that the page refused a handed repair.
  *
@@ -12799,7 +12809,7 @@ const repairHoldsLogged = new Set<string>();
  * pass. That is correct, but it used to be silent: a chat could show "Reload pending…" for as long
  * as the page stayed busy, and the log only proved that repairs were handed out (#820).
  */
-function noteRepairHeld(token: string, why: string | null): void {
+function noteRepairHeld(token: string, why: string | null, call: string | null = null): void {
   const reason = why && Object.hasOwn(REPAIR_HOLD_REASONS, why) ? why : 'unknown';
   const held = [...repairsInFlight].find(([, repair]) => repair.token === token);
   if (!held) return;
@@ -12811,12 +12821,33 @@ function noteRepairHeld(token: string, why: string | null): void {
   // another chat or turn restarts the clock.
   if (reason === 'tool-running') {
     // A gap longer than the limit without a tool-running answer means that call ended: a new one starts a new clock.
+    // A different unanswered call than the one the clock started on is a new call: its own clock.
     const now = Date.now();
     const lastAt = held[1].toolHeldLastAt;
-    if (lastAt !== undefined && now - lastAt > STALE_TOOL_HOLD_MS) delete held[1].toolHeldSince;
+    if (lastAt !== undefined && now - lastAt > STALE_TOOL_HOLD_MS) {
+      delete held[1].toolHeldSince;
+      delete held[1].toolHeldCalls;
+    }
+    // The page names every unanswered native call. Each keeps the time it was first seen, and the clock
+    // runs from the oldest: this app runs no call for the chat, so a call that stays unanswered past the
+    // limit is stale however many fresh ones appear beside it. An id-less frame keeps the clock, so a page
+    // that flickers between ids and none cannot keep a stuck call fresh.
+    if (call) {
+      const seen = held[1].toolHeldCalls ?? {};
+      const calls: Record<string, number> = {};
+      for (const id of call.split(',').filter(Boolean).slice(0, 50)) calls[id] = seen[id] ?? now;
+      const since = Object.values(calls);
+      if (since.length > 0) {
+        held[1].toolHeldCalls = calls;
+        held[1].toolHeldSince = Math.min(...since);
+      }
+    }
     held[1].toolHeldSince ??= now;
     held[1].toolHeldLastAt = now;
-  } else if (reason === 'page-changed' || reason === 'changed') delete held[1].toolHeldSince;
+  } else if (reason === 'page-changed' || reason === 'changed') {
+    delete held[1].toolHeldSince;
+    delete held[1].toolHeldCalls;
+  }
   const key = `${token}:${reason}`;
   if (repairHoldsLogged.has(key)) return;
   repairHoldsLogged.add(key);

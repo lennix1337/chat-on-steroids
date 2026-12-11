@@ -14105,12 +14105,35 @@
   // The provider may be waiting for a connector result before the Desktop has
   // attributed the request or even received it. A zero /activity count is not
   // evidence that this exact native turn has no outstanding call.
-  function nativeCallOutstanding() {
+  /** Ids of ChatGPT's unanswered calls in the latest native turn; the fiber reader keeps only calls with a messageId. */
+  function outstandingNativeCalls() {
     const latest = CLF_DOM.turns().at(-1);
     const native = latest?.role === 'assistant' ? fiberTurnFor(latest) : null;
-    return Boolean(native && native.conversationId === conversationId && !native.conversationConflict &&
-      !native.endMessageId && !native.terminalWithoutFinal &&
-      (native.calls?.some(call => call.answered !== true) || native.codeModeCalls?.some(call => call.answered !== true)));
+    if (!native || native.conversationId !== conversationId || native.conversationConflict ||
+      native.endMessageId || native.terminalWithoutFinal) return [];
+    return [...(native.calls ?? []), ...(native.codeModeCalls ?? [])]
+      .filter(call => call.answered !== true).map(call => call.requestId || call.messageId);
+  }
+
+  function nativeCallOutstanding() {
+    return outstandingNativeCalls().length > 0;
+  }
+
+  /** A short id per unanswered native call, comma-joined, so the app keeps one stale clock per call. */
+  function outstandingNativeCallId() {
+    const ids = outstandingNativeCalls().filter(Boolean).map(String).map(id => {
+      // cyrb53 reduces collisions between distinct call ids compared with the old 32-bit hash.
+      let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
+      for (let i = 0; i < id.length; i++) {
+        const code = id.charCodeAt(i);
+        h1 = Math.imul(h1 ^ code, 2654435761);
+        h2 = Math.imul(h2 ^ code, 1597334677);
+      }
+      h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+      h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+      return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
+    });
+    return ids.length === 0 ? null : [...new Set(ids)].sort().slice(0, 50).join(',');
   }
 
   // Continue may arrive before the browser journal's final reaches the app. Check the
@@ -14224,6 +14247,7 @@
     // repair can say why instead of only "the page changed" (#1086).
     const changed = !expected ? null : expected.turnId !== turnId ? 'turn' : expected.questionId !== questionId ? 'question'
       : expected.revision !== turnProgressRevision ? 'progress' : null;
+    const nativeCall = outstandingNativeCallId();
     return verdict([[!current(), 'page-changed'], [stopRequestedAt, 'stop-requested'],
       // The app may declare ChatGPT's unanswered call stale: it runs none for this chat.
       [pendingTools !== 0 || CLF_DOM.approvalWaiting() || (message.staleNativeCall !== true && nativeCallOutstanding()), 'tool-running'],
@@ -14231,7 +14255,7 @@
       [message.preserveLive === true && !refreshed, 'page-unreadable'],
       [desktopInputBusy, 'sending'], [nativeBusy, 'page-busy'], [job?.busy, 'compaction'], [draft(), 'draft'],
       [changed, 'changed']],
-    { revision: turnProgressRevision, turnId, questionId,
+    { revision: turnProgressRevision, turnId, questionId, ...(nativeCall ? { nativeCall } : {}),
       ...(changed ? { changed, ...(changed === 'progress' && turnProgressSource ? { progressBy: turnProgressSource } : {}) } : {}) });
   }
 
