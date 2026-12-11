@@ -9719,8 +9719,8 @@ interface Repair {
   /** When the page first held this repair because ChatGPT still shows a tool call running. */
   toolHeldSince?: number;
   toolHeldLastAt?: number;
-  /** The page's id of the unanswered native call the stale clock started on. */
-  toolHeldCall?: string;
+  /** When the app first saw each unanswered native call the page names; the clock is the youngest one's. */
+  toolHeldCalls?: Record<string, number>;
   /** Stable local owner; the browser action is valid only while this session is still here. */
   sessionId: string;
   endedTurns: number;
@@ -12818,23 +12818,24 @@ function noteRepairHeld(token: string, why: string | null, call: string | null =
     const lastAt = held[1].toolHeldLastAt;
     if (lastAt !== undefined && now - lastAt > STALE_TOOL_HOLD_MS) {
       delete held[1].toolHeldSince;
-      delete held[1].toolHeldCall;
+      delete held[1].toolHeldCalls;
     }
-    // Only two different known ids are two calls. The page names every set of unanswered native calls
-    // (every one carries a messageId), so an id-less frame is an older extension or a hold by a Desktop
-    // tool or approval, which the stale mark never drops. It keeps the clock: a page that
-    // flickers between id and none cannot keep a stuck call fresh.
+    // The page names every unanswered native call. Each keeps the time it was first seen, and the clock
+    // runs from the youngest: a call running beside a stuck one keeps the turn fresh, and once it ends
+    // the stuck call is timed from its own start. An id-less frame keeps the clock, so a page that
+    // flickers between ids and none cannot keep a stuck call fresh.
     if (call) {
-      if (held[1].toolHeldSince !== undefined && held[1].toolHeldCall !== undefined && call !== held[1].toolHeldCall) {
-        delete held[1].toolHeldSince;
-      }
-      held[1].toolHeldCall = call;
+      const seen = held[1].toolHeldCalls ?? {};
+      const calls: Record<string, number> = {};
+      for (const id of call.split(',').filter(Boolean)) calls[id] = seen[id] ?? (held[1].toolHeldCalls ? now : held[1].toolHeldSince ?? now);
+      held[1].toolHeldCalls = calls;
+      held[1].toolHeldSince = Math.max(...Object.values(calls));
     }
     held[1].toolHeldSince ??= now;
     held[1].toolHeldLastAt = now;
   } else if (reason === 'page-changed' || reason === 'changed') {
     delete held[1].toolHeldSince;
-    delete held[1].toolHeldCall;
+    delete held[1].toolHeldCalls;
   }
   const key = `${token}:${reason}`;
   if (repairHoldsLogged.has(key)) return;

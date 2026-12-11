@@ -26589,15 +26589,14 @@ describe('ordinary Continue native recovery', () => {
     // Without the live-stream guard, only the unanswered call was holding, and the stale mark drops it.
     const noStream = { type: 'clf-repair-check', conversationId: chat, preserveLive: false };
     if (kind === 'tool') {
-      // The page names the set of unanswered calls: a call that starts or ends beside a stuck one
-      // changes the name, so the app restarts its stale clock instead of timing the stuck call alone.
+      // The page names each unanswered call, so the app can time each one from its own start.
       const both = (await live.runtimeMessage(noStream)) as { nativeCall?: string };
-      expect(both).toMatchObject({ safe: false, why: 'tool-running', nativeCall: expect.stringMatching(/^2:/) });
+      expect(both).toMatchObject({ safe: false, why: 'tool-running', nativeCall: expect.stringMatching(/^[0-9a-z]+,[0-9a-z]+$/) });
       expect(await live.runtimeMessage({ ...noStream, staleNativeCall: true })).not.toMatchObject({ why: 'tool-running' });
       native.calls[1]!.answered = true;
       const stuck = (await live.runtimeMessage(noStream)) as { nativeCall?: string };
-      expect(stuck).toMatchObject({ why: 'tool-running', nativeCall: expect.stringMatching(/^1:/) });
-      expect(stuck.nativeCall).not.toBe(both.nativeCall);
+      expect(stuck).toMatchObject({ why: 'tool-running', nativeCall: expect.stringMatching(/^[0-9a-z]+$/) });
+      expect(both.nativeCall!.split(',')).toContain(stuck.nativeCall);
       // The same set keeps the same name, so a stuck call alone can still grow stale.
       expect(await live.runtimeMessage(noStream)).toMatchObject({ nativeCall: stuck.nativeCall });
       // The fiber reader drops a call without a messageId, so a native hold always names its calls:

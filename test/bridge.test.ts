@@ -13382,6 +13382,18 @@ describe('unattributed activity recovery', () => {
       await vi.advanceTimersByTimeAsync(120_000);
       await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=tool-running`);
       expect((await maintenanceBatch()).find(row => row.conversationId === chat)).not.toHaveProperty('staleNativeCall');
+      // Short calls that start and end beside a stuck one keep the turn fresh only while they run:
+      // once they end, the stuck call is timed from its own start and grows stale on schedule.
+      for (let step = 0; step < 5; step++) {
+        await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=tool-running&call=call-c,short-${step}`);
+        await vi.advanceTimersByTimeAsync(60_000);
+        await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=tool-running&call=call-c`);
+        await vi.advanceTimersByTimeAsync(60_000);
+      }
+      await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=tool-running&call=call-c`);
+      expect((await maintenanceBatch()).find(row => row.conversationId === chat)).toMatchObject({ staleNativeCall: true });
+      await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=tool-running&call=call-c,short-new`);
+      expect((await maintenanceBatch()).find(row => row.conversationId === chat)).not.toHaveProperty('staleNativeCall');
     } finally { vi.useRealTimers(); await saveConfig(previous); }
   });
 

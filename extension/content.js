@@ -14119,16 +14119,14 @@
     return outstandingNativeCalls().length > 0;
   }
 
-  /**
-   * One id for the whole set of unanswered native calls, so the app restarts its stale clock whenever
-   * a call starts or ends beside a stuck one, and only a set that stays the same can grow stale.
-   */
+  /** A short id per unanswered native call, comma-joined, so the app keeps one stale clock per call. */
   function outstandingNativeCallId() {
-    const calls = outstandingNativeCalls();
-    if (calls.length === 0) return null;
-    let hash = 5381;
-    for (const char of [...calls].sort().join('\n')) hash = ((hash * 33) ^ char.charCodeAt(0)) >>> 0;
-    return `${calls.length}:${hash.toString(36)}`;
+    const ids = outstandingNativeCalls().map(id => {
+      let hash = 5381;
+      for (const char of id) hash = ((hash * 33) ^ char.charCodeAt(0)) >>> 0;
+      return hash.toString(36);
+    });
+    return ids.length === 0 ? null : [...new Set(ids)].sort().join(',');
   }
 
   // Continue may arrive before the browser journal's final reaches the app. Check the
