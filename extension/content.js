@@ -14112,7 +14112,7 @@
     if (!native || native.conversationId !== conversationId || native.conversationConflict ||
       native.endMessageId || native.terminalWithoutFinal) return [];
     return [...(native.calls ?? []), ...(native.codeModeCalls ?? [])]
-      .filter(call => call.answered !== true).map(call => String(call.requestId || call.messageId));
+      .filter(call => call.answered !== true).map(call => call.requestId || call.messageId);
   }
 
   function nativeCallOutstanding() {
@@ -14121,7 +14121,7 @@
 
   /** A short id per unanswered native call, comma-joined, so the app keeps one stale clock per call. */
   function outstandingNativeCallId() {
-    const ids = outstandingNativeCalls().map(id => {
+    const ids = outstandingNativeCalls().filter(Boolean).map(String).map(id => {
       // cyrb53 reduces collisions between distinct call ids compared with the old 32-bit hash.
       let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
       for (let i = 0; i < id.length; i++) {
