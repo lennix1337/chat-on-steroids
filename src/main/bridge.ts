@@ -9719,7 +9719,7 @@ interface Repair {
   /** When the page first held this repair because ChatGPT still shows a tool call running. */
   toolHeldSince?: number;
   toolHeldLastAt?: number;
-  /** When the app first saw each unanswered native call the page names; the clock is the youngest one's. */
+  /** First sighting of each named unanswered native call; the oldest one sets the hold clock. */
   toolHeldCalls?: Record<string, number>;
   /** Stable local owner; the browser action is valid only while this session is still here. */
   sessionId: string;
@@ -12816,12 +12816,9 @@ function noteRepairHeld(token: string, why: string | null, call: string | null =
   // A page that answers "held" is there: its replies never count toward the no-page budget, which
   // otherwise ended recovery with "no page" while that page kept answering (#2074).
   held[1].claimAskedAt = Date.now();
-  // The stale-call clock starts at the first tool-running answer. A page that alternates it with a
-  // passing hold (draft, streaming, busy) still shows the same call, so only a page that moved to
-  // another chat or turn restarts the clock.
+  // Passing holds (draft, streaming, busy) leave the call clocks alone; a changed page or turn clears them.
   if (reason === 'tool-running') {
-    // A gap longer than the limit without a tool-running answer means that call ended: a new one starts a new clock.
-    // A different unanswered call than the one the clock started on is a new call: its own clock.
+    // After a gap longer than the stale limit, start with no previous call sightings.
     const now = Date.now();
     const lastAt = held[1].toolHeldLastAt;
     if (lastAt !== undefined && now - lastAt > STALE_TOOL_HOLD_MS) {

@@ -225,7 +225,8 @@ async function harness(
   replies: Record<string, (message: Record<string, any>) => unknown> = {},
   before: (document: Document, dom: JSDOM) => void = () => undefined,
   confirmedNonPro = false,
-  holdSendDeadline = false
+  holdSendDeadline = false,
+  script = contentSource
 ): Promise<Harness> {
   const dom = new JSDOM(PAGE, { url, runScripts: 'outside-only', pretendToBeVisual: true });
   const window = dom.window as unknown as Window & typeof globalThis & Record<string, any>;
@@ -395,7 +396,7 @@ async function harness(
   // Ordinary degraded-lifecycle fixtures explicitly supply current native model proof.
   // The default remains an unknown/closed picker, matching the real page.
   if (confirmedNonPro) window.CLF_DOM.visibleModelSelection = () => ({ model: 'GPT-5.6 Sol', reasoningEffort: 'high' });
-  window.eval(contentSource);
+  window.eval(script);
   if (!hook) throw new Error('content.js did not expose its test hook');
 
   // The script's own start-up. A marked app-opened page delivers its command first; an
@@ -26627,6 +26628,23 @@ describe('ordinary Continue native recovery', () => {
     expect(live.sent.filter(message => message.type === 'page_note')).toContainEqual(expect.objectContaining({
       note: 'input-held', reason: kind === 'tool' ? 'tool-running' : 'still-answering'
     }));
+  });
+  it('does not name or hold an unanswered native call with no id', async () => {
+    // The real Fiber reader drops id-less calls. Inject one at the normalized-turn seam
+    // to exercise the repair report's own guard without weakening the reader.
+    const script = contentSource.replace('function fiberTurnFor(turn) {', `function fiberTurnFor(turn) {
+      if (turn?.role === 'assistant' && turn.id === 'native-answer') {
+        return { conversationId, calls: [{ tool: 'exec_command', answered: false }] };
+      }
+    `);
+    expect(script).not.toBe(contentSource);
+    live = await harness(`https://chatgpt.com/c/${chat}`, {}, undefined, false, false, script);
+    userTurn(live.document, 'source', 'Complete the task');
+    const section = assistantTurn(live.document, 'native-answer', []);
+    prose(live.document, section, 'working', 'Working.');
+    const reply = await live.runtimeMessage({ type: 'clf-repair-check', conversationId: chat, preserveLive: false });
+    expect(reply).not.toHaveProperty('nativeCall');
+    expect(reply).not.toMatchObject({ why: 'tool-running' });
   });
   it('declines overlapping desktop offers while the first recovery preflight is waiting for journal custody', async () => {
     let release!: (value: unknown) => void;

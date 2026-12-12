@@ -13431,7 +13431,9 @@ describe('unattributed activity recovery', () => {
       await vi.advanceTimersByTimeAsync(120_000);
       expect(await pending(), 'the whole id ending at 700 keeps its clock').toMatchObject({ staleNativeCall: true });
       await hold(`${others('next')},${stuck}x`);
-      expect(await pending(), 'a partial id must not inherit the old clock').not.toHaveProperty('staleNativeCall');
+      const bounded = await pending();
+      expect(bounded).toMatchObject({ conversationId: chat });
+      expect(bounded, 'a partial id must not inherit the old clock').not.toHaveProperty('staleNativeCall');
       await hold(stuck);
       await vi.advanceTimersByTimeAsync(STALE_TOOL_HOLD_MS - 60_000);
       await hold('x'.repeat(701));
