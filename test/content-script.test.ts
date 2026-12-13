@@ -225,7 +225,8 @@ async function harness(
   replies: Record<string, (message: Record<string, any>) => unknown> = {},
   before: (document: Document, dom: JSDOM) => void = () => undefined,
   confirmedNonPro = false,
-  holdSendDeadline = false
+  holdSendDeadline = false,
+  script = contentSource
 ): Promise<Harness> {
   const dom = new JSDOM(PAGE, { url, runScripts: 'outside-only', pretendToBeVisual: true });
   const window = dom.window as unknown as Window & typeof globalThis & Record<string, any>;
@@ -395,7 +396,7 @@ async function harness(
   // Ordinary degraded-lifecycle fixtures explicitly supply current native model proof.
   // The default remains an unknown/closed picker, matching the real page.
   if (confirmedNonPro) window.CLF_DOM.visibleModelSelection = () => ({ model: 'GPT-5.6 Sol', reasoningEffort: 'high' });
-  window.eval(contentSource);
+  window.eval(script);
   if (!hook) throw new Error('content.js did not expose its test hook');
 
   // The script's own start-up. A marked app-opened page delivers its command first; an
@@ -26561,7 +26562,9 @@ describe('ordinary Continue native recovery', () => {
     startGenerating(live.document, { send: false });
     live.hook.observe(); await settle();
     const native = { conversationId: chat, turnId: 'native-answer', endMessageId: null,
-      calls: kind === 'tool' ? [{ messageId: 'outstanding-call', tool: 'exec_command', answered: false, requestId: 'wfr_pending' }] : [],
+      calls: kind === 'tool' ? [{ messageId: 'outstanding-call', tool: 'exec_command', answered: false, requestId: 'wfr_pending' },
+        { messageId: 'newer-call', tool: 'exec_command', answered: false, requestId: 'wfr_newer' }] : [],
+      codeModeCalls: [] as Array<{ messageId: string; answered: boolean; requestId: string }>,
       messages: [{ role: 'assistant', messageId: 'working', rawMessageId: 'working', stable: true, rawText: 'Working.' }] };
     await bindFiberTurns([{ section, turn: native }]);
     const win = live.window as any;
@@ -26588,8 +26591,40 @@ describe('ordinary Continue native recovery', () => {
     // Without the live-stream guard, only the unanswered call was holding, and the stale mark drops it.
     const noStream = { type: 'clf-repair-check', conversationId: chat, preserveLive: false };
     if (kind === 'tool') {
-      expect(await live.runtimeMessage(noStream)).toMatchObject({ safe: false, why: 'tool-running' });
+      // The page names each unanswered call, so the app can time each one from its own start.
+      const both = (await live.runtimeMessage(noStream)) as { nativeCall?: string };
+      expect(both).toMatchObject({ safe: false, why: 'tool-running', nativeCall: expect.stringMatching(/^[0-9a-z]+,[0-9a-z]+$/) });
       expect(await live.runtimeMessage({ ...noStream, staleNativeCall: true })).not.toMatchObject({ why: 'tool-running' });
+      native.calls[1]!.answered = true;
+      const stuck = (await live.runtimeMessage(noStream)) as { nativeCall?: string };
+      expect(stuck).toMatchObject({ why: 'tool-running', nativeCall: expect.stringMatching(/^[0-9a-z]+$/) });
+      expect(both.nativeCall!.split(',')).toContain(stuck.nativeCall);
+      // The same set keeps the same name, so a stuck call alone can still grow stale.
+      expect(await live.runtimeMessage(noStream)).toMatchObject({ nativeCall: stuck.nativeCall });
+      // The fiber reader drops a call without a messageId, so a native hold always names its calls:
+      // the app never gets an id-less tool-running frame for a native call.
+      native.calls.push({ tool: 'exec_command', answered: false } as any);
+      expect(await live.runtimeMessage(noStream)).toMatchObject({ why: 'tool-running', nativeCall: stuck.nativeCall });
+      native.calls.pop();
+      native.calls[1]!.answered = false;
+      // These distinct request ids produced the same 32-bit hash and lost one call's clock.
+      native.calls[0]!.requestId = 'wfr_bC';
+      native.calls[1]!.requestId = 'wfr_cb';
+      const collisionPair = (await live.runtimeMessage(noStream)) as { nativeCall?: string };
+      expect(collisionPair.nativeCall, 'distinct native calls must have distinct hold ids').toMatch(/^[0-9a-z]+,[0-9a-z]+$/);
+      native.calls.push(...Array.from({ length: 198 }, (_, i) => ({
+        messageId: `extra-call-${i}`, tool: 'exec_command', answered: false, requestId: `wfr_extra_${i}`
+      })));
+      native.codeModeCalls.push(...Array.from({ length: 200 }, (_, i) => ({
+        messageId: `code-call-${i}`, answered: false, requestId: `wfr_code_${i}`
+      })));
+      const full = (await live.runtimeMessage(noStream)) as { nativeCall: string; nativeCallChars: number };
+      expect(full.nativeCall).toMatch(/^[0-9a-z]{1,11}(,[0-9a-z]{1,11}){399}$/);
+      expect(full.nativeCallChars).toBe(full.nativeCall.length);
+      for (const hash of collisionPair.nativeCall!.split(',')) expect(full.nativeCall.split(',')).toContain(hash);
+      native.calls.reverse();
+      native.codeModeCalls.reverse();
+      expect(await live.runtimeMessage(noStream)).toMatchObject(full);
     } else {
       // With no unanswered call the stale mark has nothing to drop: the answer stays the same.
       expect(await live.runtimeMessage({ ...noStream, staleNativeCall: true })).toEqual(await live.runtimeMessage(noStream));
@@ -26600,6 +26635,23 @@ describe('ordinary Continue native recovery', () => {
     expect(live.sent.filter(message => message.type === 'page_note')).toContainEqual(expect.objectContaining({
       note: 'input-held', reason: kind === 'tool' ? 'tool-running' : 'still-answering'
     }));
+  });
+  it('does not name or hold an unanswered native call with no id', async () => {
+    // The real Fiber reader drops id-less calls. Inject one at the normalized-turn seam
+    // to exercise the repair report's own guard without weakening the reader.
+    const script = contentSource.replace('function fiberTurnFor(turn) {', `function fiberTurnFor(turn) {
+      if (turn?.role === 'assistant' && turn.id === 'native-answer') {
+        return { conversationId, calls: [{ tool: 'exec_command', answered: false }] };
+      }
+    `);
+    expect(script).not.toBe(contentSource);
+    live = await harness(`https://chatgpt.com/c/${chat}`, {}, undefined, false, false, script);
+    userTurn(live.document, 'source', 'Complete the task');
+    const section = assistantTurn(live.document, 'native-answer', []);
+    prose(live.document, section, 'working', 'Working.');
+    const reply = await live.runtimeMessage({ type: 'clf-repair-check', conversationId: chat, preserveLive: false });
+    expect(reply).not.toHaveProperty('nativeCall');
+    expect(reply).not.toMatchObject({ why: 'tool-running' });
   });
   it('declines overlapping desktop offers while the first recovery preflight is waiting for journal custody', async () => {
     let release!: (value: unknown) => void;

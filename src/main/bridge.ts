@@ -3915,7 +3915,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       await failRepairAttempt(repairFailed.slice(0, 64), action, url.searchParams.get('why'), url.searchParams.get('detail')?.slice(0, 80) ?? null, url.searchParams.get('approval') === '1');
     }
     const repairHeld = url.searchParams.get('repairHeld');
-    if (repairHeld) noteRepairHeld(repairHeld.slice(0, 64), url.searchParams.get('why'));
+    if (repairHeld) noteRepairHeld(repairHeld.slice(0, 64), url.searchParams);
     const repairCleared = url.searchParams.get('repairCleared');
     if (repairCleared) noteRepairCleared(repairCleared.slice(0, 64));
     const revivals = pendingBrowserRevivals();
@@ -9719,6 +9719,8 @@ interface Repair {
   /** When the page first held this repair because ChatGPT still shows a tool call running. */
   toolHeldSince?: number;
   toolHeldLastAt?: number;
+  /** First sighting of each named unanswered native call; the oldest one sets the hold clock. */
+  toolHeldCalls?: Map<string, number>;
   /** Stable local owner; the browser action is valid only while this session is still here. */
   sessionId: string;
   endedTurns: number;
@@ -12792,6 +12794,28 @@ const REPAIR_HOLD_REASONS: Record<string, string> = {
 };
 const repairHoldsLogged = new Set<string>();
 
+// Fiber supplies up to 200 connector calls and 200 code-mode calls, with 11 characters per hash.
+const MAX_HELD_NATIVE_CALLS = 400;
+const LEGACY_HELD_NATIVE_CALLS = 50;
+
+/** Check the whole snapshot before letting absent call IDs lose their clocks. */
+function heldNativeCallIds(params: URLSearchParams): { ids: string[]; complete: boolean } | null {
+  const raw = params.get('call');
+  const declared = params.get('callChars');
+  if (!raw) return null;
+  if (declared === null) {
+    if (raw.length > 700) return null;
+    const ids = raw.split(',');
+    if (ids.length > LEGACY_HELD_NATIVE_CALLS || ids.some(id => !id)) return null;
+    // A legacy report at its cap still names calls, but cannot prove that other calls ended.
+    return { ids, complete: ids.length < LEGACY_HELD_NATIVE_CALLS };
+  }
+  if (raw.length > MAX_HELD_NATIVE_CALLS * 12 - 1 || declared !== String(raw.length)) return null;
+  const ids = raw.split(',');
+  return ids.length <= MAX_HELD_NATIVE_CALLS && ids.every(id => /^[0-9a-z]{1,11}$/.test(id))
+    ? { ids, complete: true } : null;
+}
+
 /**
  * Logs, once per repair and reason, that the page refused a handed repair.
  *
@@ -12799,24 +12823,41 @@ const repairHoldsLogged = new Set<string>();
  * pass. That is correct, but it used to be silent: a chat could show "Reload pending…" for as long
  * as the page stayed busy, and the log only proved that repairs were handed out (#820).
  */
-function noteRepairHeld(token: string, why: string | null): void {
+function noteRepairHeld(token: string, params: URLSearchParams): void {
+  const why = params.get('why');
   const reason = why && Object.hasOwn(REPAIR_HOLD_REASONS, why) ? why : 'unknown';
   const held = [...repairsInFlight].find(([, repair]) => repair.token === token);
   if (!held) return;
   // A page that answers "held" is there: its replies never count toward the no-page budget, which
   // otherwise ended recovery with "no page" while that page kept answering (#2074).
   held[1].claimAskedAt = Date.now();
-  // The stale-call clock starts at the first tool-running answer. A page that alternates it with a
-  // passing hold (draft, streaming, busy) still shows the same call, so only a page that moved to
-  // another chat or turn restarts the clock.
+  // Passing holds (draft, streaming, busy) leave the call clocks alone; a changed page or turn clears them.
   if (reason === 'tool-running') {
-    // A gap longer than the limit without a tool-running answer means that call ended: a new one starts a new clock.
+    // After a gap longer than the stale limit, start with no previous call sightings.
     const now = Date.now();
     const lastAt = held[1].toolHeldLastAt;
-    if (lastAt !== undefined && now - lastAt > STALE_TOOL_HOLD_MS) delete held[1].toolHeldSince;
+    if (lastAt !== undefined && now - lastAt > STALE_TOOL_HOLD_MS) {
+      delete held[1].toolHeldSince;
+      delete held[1].toolHeldCalls;
+    }
+    // Only a complete snapshot can retire absent IDs. ID-less and malformed reports keep the clock.
+    const snapshot = heldNativeCallIds(params);
+    if (snapshot) {
+      const seen = held[1].toolHeldCalls;
+      const calls = snapshot.complete ? new Map<string, number>() : new Map(seen);
+      for (const id of snapshot.ids) {
+        if (calls.size >= MAX_HELD_NATIVE_CALLS) break;
+        calls.set(id, seen?.get(id) ?? now);
+      }
+      held[1].toolHeldCalls = calls;
+      held[1].toolHeldSince = Math.min(...calls.values());
+    }
     held[1].toolHeldSince ??= now;
     held[1].toolHeldLastAt = now;
-  } else if (reason === 'page-changed' || reason === 'changed') delete held[1].toolHeldSince;
+  } else if (reason === 'page-changed' || reason === 'changed') {
+    delete held[1].toolHeldSince;
+    delete held[1].toolHeldCalls;
+  }
   const key = `${token}:${reason}`;
   if (repairHoldsLogged.has(key)) return;
   repairHoldsLogged.add(key);

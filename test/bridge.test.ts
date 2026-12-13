@@ -13359,7 +13359,104 @@ describe('unattributed activity recovery', () => {
       await vi.advanceTimersByTimeAsync(120_000);
       const newCall = (await maintenanceBatch()).find(row => row.conversationId === chat);
       expect(newCall).not.toHaveProperty('staleNativeCall');
+      // Back to back, with no gap: the page names a different unanswered call, which gets its own clock.
+      await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=tool-running&call=call-a`);
+      await vi.advanceTimersByTimeAsync(STALE_TOOL_HOLD_MS - 60_000);
+      await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=tool-running&call=call-a`);
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect((await maintenanceBatch()).find(row => row.conversationId === chat)).toMatchObject({ staleNativeCall: true });
+      await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=tool-running&call=call-b`);
+      await vi.advanceTimersByTimeAsync(120_000);
+      const nextCall = (await maintenanceBatch()).find(row => row.conversationId === chat);
+      expect(nextCall).not.toHaveProperty('staleNativeCall');
+      // A frame with no id says nothing about which call runs: a page flickering between call-b and
+      // no id still holds call-b, and its clock runs on to the limit.
+      for (let step = 0; step < 6; step++) {
+        await vi.advanceTimersByTimeAsync(2 * 60_000);
+        const id = step % 2 === 0 ? '' : '&call=call-b';
+        await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=tool-running${id}`);
+      }
+      expect((await maintenanceBatch()).find(row => row.conversationId === chat)).toMatchObject({ staleNativeCall: true });
+      // Another known id is another call: its own clock, still flickering with id-less frames.
+      await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=tool-running&call=call-c`);
+      await vi.advanceTimersByTimeAsync(120_000);
+      await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=tool-running`);
+      expect((await maintenanceBatch()).find(row => row.conversationId === chat)).not.toHaveProperty('staleNativeCall');
+      // Short calls that start and end beside a stuck one never refresh it: the oldest unanswered
+      // call sets the clock, so the stuck call grows stale on schedule.
+      for (let step = 0; step < 5; step++) {
+        await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=tool-running&call=call-c,short-${step}`);
+        await vi.advanceTimersByTimeAsync(60_000);
+        await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=tool-running&call=call-c`);
+        await vi.advanceTimersByTimeAsync(60_000);
+      }
+      await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=tool-running&call=call-c`);
+      expect((await maintenanceBatch()).find(row => row.conversationId === chat)).toMatchObject({ staleNativeCall: true });
+      await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=tool-running&call=call-c,short-new`);
+      expect((await maintenanceBatch()).find(row => row.conversationId === chat)).toMatchObject({ staleNativeCall: true });
+      // A call list with no usable id (only commas) cannot corrupt the clock.
+      await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=tool-running&call=,,`);
+      expect((await maintenanceBatch()).find(row => row.conversationId === chat)).toMatchObject({ staleNativeCall: true });
     } finally { vi.useRealTimers(); await saveConfig(previous); }
+  });
+
+  it.each(['full snapshot', 'partial snapshot', 'prototype name', 'legacy cap', 'legacy only'] as const)('preserves native call clock identity: %s', async scenario => {
+    vi.useFakeTimers();
+    try {
+      await pair();
+      const chat = randomUUID(), turnId = 'long-native-call-list';
+      await events(chat, [
+        { kind: 'user_message', messageId: 'question', text: 'Keep going', time: Date.now(), authoredNow: true },
+        { kind: 'model_selection', model: 'GPT-5.6 Sol', reasoningEffort: 'high', time: Date.now() },
+        openTurn(turnId)
+      ]);
+      await attributed(chat, false, Date.now());
+      await events(chat, [endTurn(turnId, 'failed')]);
+      let repair = null;
+      for (let pass = 0; pass < 4 && !repair; pass++) {
+        await vi.advanceTimersByTimeAsync(CHAT_SILENCE_MS);
+        await sweepStaleSwarm(Date.now());
+        repair = await maintenance();
+      }
+      expect(repair).toMatchObject({ conversationId: chat, reason: 'silence' });
+      const hold = async (ids: string, chars = String(ids.length)) => {
+        const reply = await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=tool-running&call=${encodeURIComponent(ids)}${chars ? `&callChars=${chars}` : ''}`);
+        expect(reply.status).toBe(200);
+      };
+      const pending = async () => (await maintenanceBatch()).find(row => row.conversationId === chat);
+      const stuck = scenario === 'prototype name' ? 'constructor' : 'zzzzzzzzzzz';
+      const snapshot = (prefix: string) => Array.from({ length: 399 }, (_, i) => `${prefix}${i.toString(36).padStart(10, '0')}`)
+        .concat(stuck).join(',');
+      const full = scenario === 'full snapshot';
+      const legacy = scenario === 'legacy only';
+      const legacySnapshot = (prefix: string) => Array.from({ length: 49 }, (_, i) => `${prefix}${i.toString(36)}`)
+        .concat(stuck).join(',');
+      const first = full ? snapshot('a') : legacy ? legacySnapshot('a') : stuck;
+      if (full) expect(first).toHaveLength(4799);
+      if (legacy) {
+        // A legacy list must name the call even after an older anonymous hold has gone stale.
+        await hold('', '');
+        await vi.advanceTimersByTimeAsync(STALE_TOOL_HOLD_MS);
+      }
+      await hold(first, legacy ? '' : undefined);
+      if (scenario === 'prototype name' || legacy) {
+        const fresh = await pending();
+        expect(fresh).toMatchObject({ conversationId: chat });
+        expect(fresh, 'a new call must not inherit a clock').not.toHaveProperty('staleNativeCall');
+      }
+      await vi.advanceTimersByTimeAsync(STALE_TOOL_HOLD_MS - 60_000);
+      // Only complete reports can remove a clock. A truncated final ID is not a whole ID.
+      if (scenario === 'partial snapshot') await hold(`${stuck.slice(0, -1)},other`, String(stuck.length + ',other'.length));
+      if (scenario === 'legacy cap') await hold(Array.from({ length: 50 }, (_, i) => `other${i}`).join(','), '');
+      await hold(full ? snapshot('b') : legacy ? legacySnapshot('b') : stuck, legacy ? '' : undefined);
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(await pending(), 'the oldest unanswered call keeps its clock').toMatchObject({ conversationId: chat, staleNativeCall: true });
+      // When the complete report names only a different call, that call must start fresh.
+      await hold('replacement');
+      const replaced = await pending();
+      expect(replaced).toMatchObject({ conversationId: chat });
+      expect(replaced).not.toHaveProperty('staleNativeCall');
+    } finally { vi.useRealTimers(); }
   });
 
   it('lets calls of no known chat hold a silent chat only for a while, then recovers it anyway (#1086)', async () => {
