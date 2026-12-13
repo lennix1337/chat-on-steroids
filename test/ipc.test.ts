@@ -397,10 +397,16 @@ it('does not expose a local filesystem path to the Scheduled page when Run now p
     await call('schedules:save', { sessionId: session.id, text: 'Check the queue', repeat: { kind: 'hours', every: 1 }, until: null });
     const privatePath = path.join(dir, 'state', 'scheduled-runs.json');
     const failure = Object.assign(new Error(`rename '${privatePath}.tmp' -> '${privatePath}'`), { code: 'EIO' });
-    const rename = vi.spyOn(fs, 'rename').mockRejectedValueOnce(failure);
+    const realRename = fs.rename.bind(fs);
+    let failed = false;
+    const rename = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      if (!failed && String(to) === privatePath) { failed = true; throw failure; }
+      return realRename(from, to);
+    });
     const result = await call('schedules:runNow', { sessionId: session.id });
     rename.mockRestore();
 
+    expect(failed).toBe(true);
     expect(result).toEqual({ ok: false, error: 'The schedule operation failed. Check the local app logs for details.' });
     expect(JSON.stringify(result)).not.toContain(dir);
     expect((await input.listInputs()).filter(row => row.sessionId === session.id)).toHaveLength(0);
