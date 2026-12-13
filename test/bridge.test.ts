@@ -13400,7 +13400,7 @@ describe('unattributed activity recovery', () => {
     } finally { vi.useRealTimers(); await saveConfig(previous); }
   });
 
-  it('keeps only whole native call ids when a hold list exceeds 700 characters', async () => {
+  it.each(['full snapshot', 'partial snapshot', 'prototype name', 'legacy cap', 'legacy only'] as const)('preserves native call clock identity: %s', async scenario => {
     vi.useFakeTimers();
     try {
       await pair();
@@ -13419,26 +13419,43 @@ describe('unattributed activity recovery', () => {
         repair = await maintenance();
       }
       expect(repair).toMatchObject({ conversationId: chat, reason: 'silence' });
-      const hold = (ids: string) => request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=tool-running&call=${encodeURIComponent(ids)}`);
+      const hold = async (ids: string, chars = String(ids.length)) => {
+        const reply = await request('GET', `/status?repairHeld=${encodeURIComponent(repair!.token)}&why=tool-running&call=${encodeURIComponent(ids)}${chars ? `&callChars=${chars}` : ''}`);
+        expect(reply.status).toBe(200);
+      };
       const pending = async () => (await maintenanceBatch()).find(row => row.conversationId === chat);
-      const others = (prefix: string) => Array.from({ length: 49 }, (_, i) => `${prefix}${i}`.padEnd(13, 'x')).join(',');
-      const stuck = 's'.repeat(14);
-      const atLimit = `${others('old')},${stuck}`;
-      expect(atLimit).toHaveLength(700);
-      await hold(atLimit);
+      const stuck = scenario === 'prototype name' ? 'constructor' : 'zzzzzzzzzzz';
+      const snapshot = (prefix: string) => Array.from({ length: 399 }, (_, i) => `${prefix}${i.toString(36).padStart(10, '0')}`)
+        .concat(stuck).join(',');
+      const full = scenario === 'full snapshot';
+      const legacy = scenario === 'legacy only';
+      const legacySnapshot = (prefix: string) => Array.from({ length: 49 }, (_, i) => `${prefix}${i.toString(36)}`)
+        .concat(stuck).join(',');
+      const first = full ? snapshot('a') : legacy ? legacySnapshot('a') : stuck;
+      if (full) expect(first).toHaveLength(4799);
+      if (legacy) {
+        // A legacy list must name the call even after an older anonymous hold has gone stale.
+        await hold('', '');
+        await vi.advanceTimersByTimeAsync(STALE_TOOL_HOLD_MS);
+      }
+      await hold(first, legacy ? '' : undefined);
+      if (scenario === 'prototype name' || legacy) {
+        const fresh = await pending();
+        expect(fresh).toMatchObject({ conversationId: chat });
+        expect(fresh, 'a new call must not inherit a clock').not.toHaveProperty('staleNativeCall');
+      }
       await vi.advanceTimersByTimeAsync(STALE_TOOL_HOLD_MS - 60_000);
-      await hold(`${others('new')},${stuck},overflow`);
+      // Only complete reports can remove a clock. A truncated final ID is not a whole ID.
+      if (scenario === 'partial snapshot') await hold(`${stuck.slice(0, -1)},other`, String(stuck.length + ',other'.length));
+      if (scenario === 'legacy cap') await hold(Array.from({ length: 50 }, (_, i) => `other${i}`).join(','), '');
+      await hold(full ? snapshot('b') : legacy ? legacySnapshot('b') : stuck, legacy ? '' : undefined);
       await vi.advanceTimersByTimeAsync(120_000);
-      expect(await pending(), 'the whole id ending at 700 keeps its clock').toMatchObject({ staleNativeCall: true });
-      await hold(`${others('next')},${stuck}x`);
-      const bounded = await pending();
-      expect(bounded).toMatchObject({ conversationId: chat });
-      expect(bounded, 'a partial id must not inherit the old clock').not.toHaveProperty('staleNativeCall');
-      await hold(stuck);
-      await vi.advanceTimersByTimeAsync(STALE_TOOL_HOLD_MS - 60_000);
-      await hold('x'.repeat(701));
-      await vi.advanceTimersByTimeAsync(120_000);
-      expect(await pending(), 'an oversized single id gives no usable id').toMatchObject({ staleNativeCall: true });
+      expect(await pending(), 'the oldest unanswered call keeps its clock').toMatchObject({ conversationId: chat, staleNativeCall: true });
+      // When the complete report names only a different call, that call must start fresh.
+      await hold('replacement');
+      const replaced = await pending();
+      expect(replaced).toMatchObject({ conversationId: chat });
+      expect(replaced).not.toHaveProperty('staleNativeCall');
     } finally { vi.useRealTimers(); }
   });
 

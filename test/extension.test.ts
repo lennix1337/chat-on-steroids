@@ -1854,15 +1854,21 @@ describe('exact chat recovery from a fresh Chrome tab scan', () => {
     expect(actions).toEqual([reload ? 'reloaded' : 'present']);
   });
 
-  it('tells the app why the page held a repair, and neither claims nor reloads it', async () => {
+  it.each(['sending', 'tool-running', 'truncated tool-running', 'legacy tool-running'] as const)(
+    'reports a %s repair hold without claiming or reloading', async scenario => {
     let handed = false;
-    const reports: string[] = [];
+    const why = scenario === 'sending' ? 'sending' : 'tool-running';
+    const legacy = scenario === 'legacy tool-running';
+    const truncated = scenario === 'truncated tool-running';
+    const calls = why === 'tool-running'
+      ? Array.from({ length: legacy ? 50 : 400 }, (_, i) => `a${i.toString(36).padStart(10, '0')}`).join(',') : undefined;
+    const reports: URLSearchParams[] = [];
     const fetch = vi.fn(async (input: string) => {
       const url = new URL(input);
       if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
       if (url.pathname === '/repairs/claim') throw new Error('a held repair must not be claimed');
       if (url.pathname === '/status') {
-        if (url.searchParams.has('repairHeld')) reports.push(`${url.searchParams.get('repairHeld')}:${url.searchParams.get('why')}`);
+        if (url.searchParams.has('repairHeld')) reports.push(url.searchParams);
         if (handed) return response(200, { repairs: [] });
         handed = true;
         return response(200, { repairs: [{ conversationId: CHAT, token: 'held-attempt', reason: 'silence', requiresClaim: true }] });
@@ -1871,12 +1877,17 @@ describe('exact chat recovery from a fresh Chrome tab scan', () => {
     });
     const worker = loadWorker({ local: new FakeStorageArea(paired), session: new FakeStorageArea(), fetch,
       tabsGet: async () => ({ id: 21, url: `https://chatgpt.com/c/${CHAT}` }),
-      tabsSendMessage: async (_id, message) => message.type === 'clf-repair-check' ? { safe: false, why: 'sending' } : { ok: true },
+      tabsSendMessage: async (_id, message) => message.type === 'clf-repair-check'
+        ? { safe: false, why, nativeCall: calls,
+          ...(!legacy && calls ? { nativeCallChars: calls.length + Number(truncated) } : {}) } : { ok: true },
       tabsQuery: async () => [{ id: 21, url: `https://chatgpt.com/c/${CHAT}` }] });
     await worker.registerTab(21);
     await worker.send({ type: 'bind', conversationId: CHAT }, 21);
     await worker.fireAlarm();
-    expect(reports).toEqual(['held-attempt:sending']);
+    expect(reports.map(params => Object.fromEntries(params))).toEqual([{
+      repairHeld: 'held-attempt', why, ...(calls && !legacy && !truncated ? { call: calls } : {}),
+      ...(calls && !legacy && !truncated ? { callChars: String(calls.length) } : {})
+    }]);
     expect(worker.tabsReload).not.toHaveBeenCalled();
   });
 

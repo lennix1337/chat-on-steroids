@@ -3915,7 +3915,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       await failRepairAttempt(repairFailed.slice(0, 64), action, url.searchParams.get('why'), url.searchParams.get('detail')?.slice(0, 80) ?? null, url.searchParams.get('approval') === '1');
     }
     const repairHeld = url.searchParams.get('repairHeld');
-    if (repairHeld) noteRepairHeld(repairHeld.slice(0, 64), url.searchParams.get('why'), boundedCallList(url.searchParams.get('call')));
+    if (repairHeld) noteRepairHeld(repairHeld.slice(0, 64), url.searchParams);
     const repairCleared = url.searchParams.get('repairCleared');
     if (repairCleared) noteRepairCleared(repairCleared.slice(0, 64));
     const revivals = pendingBrowserRevivals();
@@ -9720,7 +9720,7 @@ interface Repair {
   toolHeldSince?: number;
   toolHeldLastAt?: number;
   /** First sighting of each named unanswered native call; the oldest one sets the hold clock. */
-  toolHeldCalls?: Record<string, number>;
+  toolHeldCalls?: Map<string, number>;
   /** Stable local owner; the browser action is valid only while this session is still here. */
   sessionId: string;
   endedTurns: number;
@@ -12794,12 +12794,26 @@ const REPAIR_HOLD_REASONS: Record<string, string> = {
 };
 const repairHoldsLogged = new Set<string>();
 
-/** The page sends at most 50 base-36 hashes. For longer lists, keep only complete ids. */
-function boundedCallList(raw: string | null): string | null {
-  const limit = 700;
-  if (!raw || raw.length <= limit) return raw || null;
-  const end = raw.lastIndexOf(',', limit);
-  return end > 0 ? raw.slice(0, end) : null;
+// Fiber supplies up to 200 connector calls and 200 code-mode calls, with 11 characters per hash.
+const MAX_HELD_NATIVE_CALLS = 400;
+const LEGACY_HELD_NATIVE_CALLS = 50;
+
+/** Check the whole snapshot before letting absent call IDs lose their clocks. */
+function heldNativeCallIds(params: URLSearchParams): { ids: string[]; complete: boolean } | null {
+  const raw = params.get('call');
+  const declared = params.get('callChars');
+  if (!raw) return null;
+  if (declared === null) {
+    if (raw.length > 700) return null;
+    const ids = raw.split(',');
+    if (ids.length > LEGACY_HELD_NATIVE_CALLS || ids.some(id => !id)) return null;
+    // A legacy report at its cap still names calls, but cannot prove that other calls ended.
+    return { ids, complete: ids.length < LEGACY_HELD_NATIVE_CALLS };
+  }
+  if (raw.length > MAX_HELD_NATIVE_CALLS * 12 - 1 || declared !== String(raw.length)) return null;
+  const ids = raw.split(',');
+  return ids.length <= MAX_HELD_NATIVE_CALLS && ids.every(id => /^[0-9a-z]{1,11}$/.test(id))
+    ? { ids, complete: true } : null;
 }
 
 /**
@@ -12809,7 +12823,8 @@ function boundedCallList(raw: string | null): string | null {
  * pass. That is correct, but it used to be silent: a chat could show "Reload pending…" for as long
  * as the page stayed busy, and the log only proved that repairs were handed out (#820).
  */
-function noteRepairHeld(token: string, why: string | null, call: string | null = null): void {
+function noteRepairHeld(token: string, params: URLSearchParams): void {
+  const why = params.get('why');
   const reason = why && Object.hasOwn(REPAIR_HOLD_REASONS, why) ? why : 'unknown';
   const held = [...repairsInFlight].find(([, repair]) => repair.token === token);
   if (!held) return;
@@ -12825,19 +12840,17 @@ function noteRepairHeld(token: string, why: string | null, call: string | null =
       delete held[1].toolHeldSince;
       delete held[1].toolHeldCalls;
     }
-    // The page names every unanswered native call. Each keeps the time it was first seen, and the clock
-    // runs from the oldest: this app runs no call for the chat, so a call that stays unanswered past the
-    // limit is stale however many fresh ones appear beside it. An id-less frame keeps the clock, so a page
-    // that flickers between ids and none cannot keep a stuck call fresh.
-    if (call) {
-      const seen = held[1].toolHeldCalls ?? {};
-      const calls: Record<string, number> = {};
-      for (const id of call.split(',').filter(Boolean).slice(0, 50)) calls[id] = seen[id] ?? now;
-      const since = Object.values(calls);
-      if (since.length > 0) {
-        held[1].toolHeldCalls = calls;
-        held[1].toolHeldSince = Math.min(...since);
+    // Only a complete snapshot can retire absent IDs. ID-less and malformed reports keep the clock.
+    const snapshot = heldNativeCallIds(params);
+    if (snapshot) {
+      const seen = held[1].toolHeldCalls;
+      const calls = snapshot.complete ? new Map<string, number>() : new Map(seen);
+      for (const id of snapshot.ids) {
+        if (calls.size >= MAX_HELD_NATIVE_CALLS) break;
+        calls.set(id, seen?.get(id) ?? now);
       }
+      held[1].toolHeldCalls = calls;
+      held[1].toolHeldSince = Math.min(...calls.values());
     }
     held[1].toolHeldSince ??= now;
     held[1].toolHeldLastAt = now;

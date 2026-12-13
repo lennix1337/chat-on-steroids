@@ -4642,6 +4642,18 @@ function repairChangeDetail(latest) {
   return `changed-${part}${by}`;
 }
 
+function repairHoldPath(token, why, check) {
+  const params = new URLSearchParams({ repairHeld: token, why });
+  const calls = check?.nativeCall;
+  // Forward both fields or neither. A legacy page reply cannot prove it sent a whole snapshot.
+  if (why === 'tool-running' && typeof calls === 'string' && calls.length > 0 && calls.length <= 400 * 12 - 1 &&
+      check.nativeCallChars === calls.length) {
+    params.set('call', calls);
+    params.set('callChars', String(check.nativeCallChars));
+  }
+  return `/status?${params}`;
+}
+
 async function performBrowserRepairs(repairs, policy, current = () => true) {
   for (const { conversationId, token, reason, focus, requiresClaim, continueFollows, suspended, ownSent, staleNativeCall } of repairs) {
     if (!current()) return;
@@ -4704,7 +4716,7 @@ async function performBrowserRepairs(repairs, policy, current = () => true) {
         if (check?.cleared === 'own-sent') await call(`/status?repairCleared=${encodeURIComponent(token)}`);
         if (check?.safe === false || (inspectTurn && preserveLive && check?.safe !== true)) {
           // The repair stays handed for the next pass; the app logs once why the page held it.
-          await call(`/status?repairHeld=${encodeURIComponent(token)}&why=${encodeURIComponent(check?.why || (preserveLive ? 'page-unreadable' : 'unknown'))}${typeof check?.nativeCall === 'string' ? `&call=${encodeURIComponent(check.nativeCall)}` : ''}`);
+          await call(repairHoldPath(token, check?.why || (preserveLive ? 'page-unreadable' : 'unknown'), check));
           continue;
         }
         if (!current()) return;

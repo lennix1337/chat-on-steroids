@@ -26564,6 +26564,7 @@ describe('ordinary Continue native recovery', () => {
     const native = { conversationId: chat, turnId: 'native-answer', endMessageId: null,
       calls: kind === 'tool' ? [{ messageId: 'outstanding-call', tool: 'exec_command', answered: false, requestId: 'wfr_pending' },
         { messageId: 'newer-call', tool: 'exec_command', answered: false, requestId: 'wfr_newer' }] : [],
+      codeModeCalls: [] as Array<{ messageId: string; answered: boolean; requestId: string }>,
       messages: [{ role: 'assistant', messageId: 'working', rawMessageId: 'working', stable: true, rawText: 'Working.' }] };
     await bindFiberTurns([{ section, turn: native }]);
     const win = live.window as any;
@@ -26611,13 +26612,19 @@ describe('ordinary Continue native recovery', () => {
       native.calls[1]!.requestId = 'wfr_cb';
       const collisionPair = (await live.runtimeMessage(noStream)) as { nativeCall?: string };
       expect(collisionPair.nativeCall, 'distinct native calls must have distinct hold ids').toMatch(/^[0-9a-z]+,[0-9a-z]+$/);
-      native.calls.push(...Array.from({ length: 51 }, (_, i) => ({
+      native.calls.push(...Array.from({ length: 198 }, (_, i) => ({
         messageId: `extra-call-${i}`, tool: 'exec_command', answered: false, requestId: `wfr_extra_${i}`
       })));
-      const capped = (await live.runtimeMessage(noStream)) as { nativeCall: string };
-      expect(capped.nativeCall).toMatch(/^[0-9a-z]{1,11}(,[0-9a-z]{1,11}){49}$/);
+      native.codeModeCalls.push(...Array.from({ length: 200 }, (_, i) => ({
+        messageId: `code-call-${i}`, answered: false, requestId: `wfr_code_${i}`
+      })));
+      const full = (await live.runtimeMessage(noStream)) as { nativeCall: string; nativeCallChars: number };
+      expect(full.nativeCall).toMatch(/^[0-9a-z]{1,11}(,[0-9a-z]{1,11}){399}$/);
+      expect(full.nativeCallChars).toBe(full.nativeCall.length);
+      for (const hash of collisionPair.nativeCall!.split(',')) expect(full.nativeCall.split(',')).toContain(hash);
       native.calls.reverse();
-      expect(await live.runtimeMessage(noStream)).toMatchObject({ nativeCall: capped.nativeCall });
+      native.codeModeCalls.reverse();
+      expect(await live.runtimeMessage(noStream)).toMatchObject(full);
     } else {
       // With no unanswered call the stale mark has nothing to drop: the answer stays the same.
       expect(await live.runtimeMessage({ ...noStream, staleNativeCall: true })).toEqual(await live.runtimeMessage(noStream));

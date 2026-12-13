@@ -14135,7 +14135,8 @@
       h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
       return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
     });
-    return ids.length === 0 ? null : [...new Set(ids)].sort().slice(0, 50).join(',');
+    // The two bounded Fiber lists supply at most 400 IDs. Send them all in one snapshot.
+    return ids.length === 0 ? null : [...new Set(ids)].sort().join(',');
   }
 
   // Continue may arrive before the browser journal's final reaches the app. Check the
@@ -14249,7 +14250,8 @@
     // repair can say why instead of only "the page changed" (#1086).
     const changed = !expected ? null : expected.turnId !== turnId ? 'turn' : expected.questionId !== questionId ? 'question'
       : expected.revision !== turnProgressRevision ? 'progress' : null;
-    const nativeCall = outstandingNativeCallId();
+    // A failed refresh can leave cached calls. They can still hold, but cannot replace the app's clocks.
+    const nativeCall = refreshed && current() ? outstandingNativeCallId() : null;
     return verdict([[!current(), 'page-changed'], [stopRequestedAt, 'stop-requested'],
       // The app may declare ChatGPT's unanswered call stale: it runs none for this chat.
       [pendingTools !== 0 || CLF_DOM.approvalWaiting() || (message.staleNativeCall !== true && nativeCallOutstanding()), 'tool-running'],
@@ -14257,7 +14259,8 @@
       [message.preserveLive === true && !refreshed, 'page-unreadable'],
       [desktopInputBusy, 'sending'], [nativeBusy, 'page-busy'], [job?.busy, 'compaction'], [draft(), 'draft'],
       [changed, 'changed']],
-    { revision: turnProgressRevision, turnId, questionId, ...(nativeCall ? { nativeCall } : {}),
+    { revision: turnProgressRevision, turnId, questionId,
+      ...(nativeCall ? { nativeCall, nativeCallChars: nativeCall.length } : {}),
       ...(changed ? { changed, ...(changed === 'progress' && turnProgressSource ? { progressBy: turnProgressSource } : {}) } : {}) });
   }
 
