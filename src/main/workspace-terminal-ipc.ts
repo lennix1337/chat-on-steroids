@@ -1,10 +1,15 @@
 import { app, ipcMain, type BrowserWindow, type WebContents } from 'electron';
 import { z } from 'zod';
 import { WorkspaceTerminals } from './workspace-terminal.js';
+import { localReinstallAdmissionClosed } from './local-reinstall-fence.js';
+
+let activeTerminals: () => number = () => 0;
+export function workspaceTerminalBusy(): boolean { return activeTerminals() > 0; }
 
 export function registerWorkspaceTerminalIpc(getWindow: () => BrowserWindow | null): void {
   let owner: WebContents | null = null;
   let terminals: WorkspaceTerminals | null = null;
+  activeTerminals = () => terminals?.activeCount() ?? 0;
   const dispose = (): void => { terminals?.dispose(); terminals = null; owner = null; };
   app.on('before-quit', dispose);
   const request = z.discriminatedUnion('action', [
@@ -19,6 +24,7 @@ export function registerWorkspaceTerminalIpc(getWindow: () => BrowserWindow | nu
       const target = getWindow();
       if (!target || target.isDestroyed() || event.sender !== target.webContents || event.senderFrame !== target.webContents.mainFrame) throw new Error('Terminal window is unavailable');
       const args = request.parse(payload);
+      if (args.action === 'create' && localReinstallAdmissionClosed()) throw new Error('Local reinstall is preparing a checkpoint');
       if (owner !== event.sender) {
         dispose(); owner = event.sender;
         const current = owner;

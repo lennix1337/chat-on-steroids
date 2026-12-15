@@ -2,6 +2,8 @@ import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { normalizeArch, normalizePlatform, PLATFORM_INFO } from './packaging-targets.mjs';
+import { localRevisionArgument, reserveLocalBuild, localBuilderArgs, writeCandidateManifest } from './local-version.mjs';
+import { existsSync } from 'node:fs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
@@ -16,6 +18,8 @@ function value(name, fallback) {
 const platform = normalizePlatform(value('platform', process.platform));
 const arches = value('arch', process.arch).split(',').map((item) => normalizeArch(item.trim()));
 const dirOnly = args.includes('--dir');
+const revision = localRevisionArgument(args);
+const local = revision === null ? null : reserveLocalBuild(root, revision, platform, arches, dirOnly);
 
 function run(command, commandArgs, env = process.env) {
   const result = spawnSync(command, commandArgs, { cwd: root, stdio: 'inherit', env });
@@ -40,6 +44,7 @@ for (const arch of arches) {
   const targetArgs = ['--platform', platform, '--arch', arch];
   run(node, ['scripts/fetch-tunnel-client.mjs', ...targetArgs]);
   run(node, ['scripts/fetch-ripgrep.mjs', ...targetArgs]);
+  run(node, ['scripts/fetch-axish.mjs', ...targetArgs]);
   run(node, ['scripts/prepare-packaging-native.mjs', ...targetArgs]);
   run(node, ['scripts/prepare-macos-desktop-helper.mjs', ...targetArgs]);
 
@@ -51,10 +56,18 @@ for (const arch of arches) {
     'never'
   ];
   if (dirOnly) builderArgs.push('--dir');
+  builderArgs.push(...localBuilderArgs(local));
   run(node, builderArgs, { ...process.env, COS_PACKAGE_ARCH: arch });
   // A successful electron-builder exit only proves that an artifact was assembled. Exercise the
   // unpacked artifact immediately so missing transitive runtime modules (for example when the
   // checkout's node_modules was linked to another tree) fail this same packaging command instead
   // of producing an installer that crashes before the first BrowserWindow exists.
-  run(node, ['scripts/smoke-packaged-runtime.mjs', ...targetArgs]);
+  if (local) {
+    const packageRoot = (arch === 'x64' ? ['win-unpacked', 'win-x64-unpacked'] : ['win-arm64-unpacked'])
+      .map(name => path.join(local.output, name)).find(existsSync);
+    if (!packageRoot) throw new Error('Missing unpacked local candidate');
+    run(node, ['scripts/smoke-packaged-runtime.mjs', ...targetArgs, '--root', packageRoot]);
+    const candidate = await writeCandidateManifest(local, packageRoot);
+    console.log(`Local candidate ${candidate.baseVersion} v${candidate.revision}: ${path.join(local.output, 'candidate.json')}`);
+  } else run(node, ['scripts/smoke-packaged-runtime.mjs', ...targetArgs]);
 }

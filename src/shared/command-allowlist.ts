@@ -210,3 +210,9 @@ export function commandHasSameArguments(expected: readonly string[], command: st
     return false;
   }
 }
+
+/** A single literal invocation, without expansions or shell operators. */
+export function literalCommandArguments(command: string, shell: CommandAllowlistShell): string[] | null {
+  try { return parseInvocation(command, shell, 'command').args; }
+  catch { return null; }
+}

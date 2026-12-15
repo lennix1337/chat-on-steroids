@@ -64,6 +64,18 @@ const table = (rows: string[][]) => '<div data-d-component="table"><table>' +
   row(['項目', '数量'], true) + rows.map(values => row(values)).join('') + '</table></div>';
 const header = '| 項目 | 数量 |\n|---|---|';
 
+it('fills missing native rows without overwriting existing authored values or formatting', () => {
+  const markup = '<table data-d-component="table">' + row(['項目', '数量'], true) + row(['米', '1 kg']) + row(['パン', '3 個']) + '</table>';
+  const capture = { text: markup, truncated: false, chars: markup.length };
+  const partial = `${header}\n| **米** | 1 kg |`;
+  expect(completedDilText(partial, capture)).toBe(`${partial}\n| パン | 3 個 |`);
+  const revised = `${header}\n| 米 | 2 kg |`;
+  expect(completedDilText(revised, capture)).toBe(revised);
+  const drawn = renderedMarkdown(partial, capture);
+  expect(drawn.querySelectorAll('tbody tr')).toHaveLength(2);
+  expect(drawn.querySelector('tbody strong')?.textContent).toBe('米');
+});
+
 it.each([
   ['missing', '', [['米', '1 kg']]],
   ['complete', '\n| 米 | 1 kg |', [['米', '1 kg']]],

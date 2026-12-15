@@ -428,7 +428,7 @@ function runForConversation(conversationId: string | null | undefined): Run | nu
   if (!conversationId) return null;
   let found: Run | null = null;
   for (const owner of runs.values()) {
-    if (owner.primeConversationId !== conversationId && ![...owner.agents.values()].some(a => a.info.conversationId === conversationId)) continue;
+    if (owner.primeConversationId !== conversationId && !agentInRun(owner, conversationId)) continue;
     if (found) return null;
     found = owner;
   }
@@ -4359,7 +4359,7 @@ export function rollbackWorkerRevivalClaim(id: string, conversationId: string, r
 export function workerRevivalClaimed(conversationId: string | null | undefined): boolean {
   const run = runForConversation(conversationId);
   if (!run || !conversationId) return false;
-  const agent = boundAgent(conversationId);
+  const agent = agentInRun(run, conversationId);
   return Boolean(agent?.info.role === 'worker' && agent.info.state === 'waking' &&
     !agent.info.revivable && !agent.info.lastRevivalCommandId);
 }
@@ -4984,7 +4984,7 @@ export function noteAgentAlive(
   }
   const run = runForConversation(conversationId);
   if (!run || !conversationId) return null;
-  const agent = boundAgent(conversationId);
+  const agent = agentInRun(run, conversationId);
   if (!agent) return null;
   // Reachability clears a failed browser wake, but does not renew the work deadline.
   consecutiveWakeFailures.delete(conversationId);
@@ -5051,12 +5051,10 @@ export function noteAgentAlive(
   // call, and when that call's page evidence is late the worker used to sit in `waking` while
   // its calls piled into Unattributed activity, until the deadline slept it as "could not be
   // woken" under a turn that was visibly running.
-  const hasDeliveredRevival =
-    Boolean(agent.info.lastRevivalCommandId) ||
-    agent.queue.some((message) => message.ackedAt === null && message.offeredViaRevival && message.offeredAt !== null);
   const provedDeliveredWake =
     agent.info.state === 'waking' &&
-    (agent.info.revivable || hasDeliveredRevival);
+    (agent.info.revivable || Boolean(agent.info.lastRevivalCommandId) ||
+      agent.queue.some((message) => message.ackedAt === null && message.offeredViaRevival && message.offeredAt !== null));
   if (!ended || (!provedDeliveredWake && agent.info.state !== 'detached' && !agent.info.revivable)) {
     agent.info.lastSeenAt = workAt;
     return { agentId: agent.info.id, revived: false, report: null };
@@ -5106,7 +5104,11 @@ export function noteAgentAlive(
 /** Every agent bound to a conversation, terminal ones included. Revival has to see those. */
 function boundAgent(conversationId: string): Agent | null {
   const run = runForConversation(conversationId);
-  if (!run) return null;
+  return run ? agentInRun(run, conversationId) : null;
+}
+
+/** A caller that already proved the unique run need not scan all runs again. */
+function agentInRun(run: Run, conversationId: string): Agent | null {
   if (conversationId === run.primeConversationId) return run.agents.get(PRIME_ID) ?? null;
   for (const agent of run.agents.values()) {
     if (agent.info.conversationId === conversationId) return agent;
@@ -5513,6 +5515,15 @@ export function agentForConversation(conversationId: string): string | null {
  */
 export function agentForOwnedConversation(conversationId: string): string | null {
   return agentInfoForOwnedConversation(conversationId)?.id ?? null;
+}
+
+/** Exact incarnation fence for a recovery that can move every prime family of a chat.
+ * An unpublished family cannot be moved by a historical repair; never use a display id
+ * or the aggregate prime's optional runId as the identity of several retained fleets. */
+export function primeOwnershipFence(conversationId: string): string | null {
+  const owners = allFamilies().filter(owner => owner.primeConversationId === conversationId);
+  if (owners.some(owner => unpublishedRuns.has(owner as Run))) return null;
+  return JSON.stringify(owners.map(familyKey).sort());
 }
 
 /** Exact prime identity for presentation; does not activate or adopt a parked run. */
@@ -6028,7 +6039,7 @@ export function snapshotSwarm(): SwarmSnapshot | null {
 }
 
 /** What each worker conversation's archive last received, so unchanged workers skip the store. */
-const archivedAssignments = new Map<string, string>();
+const archivedAssignments = new Map<string, { id: string; label: string; task: string }>();
 
 /**
  * Project only a snapshot whose broker write succeeded. Also migrate saved history before TTL
@@ -6044,12 +6055,15 @@ export async function archiveWorkerAssignments(snapshot: SwarmSnapshot | null): 
     const info = agent?.info;
     if (info?.role !== 'worker' || typeof info.conversationId !== 'string' || typeof info.id !== 'string' ||
         typeof info.label !== 'string' || typeof info.task !== 'string') continue;
-    const key = JSON.stringify([info.id, info.label, info.task]);
-    if (archivedAssignments.get(info.conversationId) === key) continue;
+    const previous = archivedAssignments.get(info.conversationId);
+    // Strings are immutable. Compare the exact fields without encoding another
+    // copy of every historical task on every accepted broker mutation.
+    if (previous?.id === info.id && previous.label === info.label && previous.task === info.task) continue;
+    const assignment = { id: info.id, label: info.label, task: info.task };
     try {
-      await recordWorkerAssignment({ conversationId: info.conversationId, agentId: info.id,
-        label: info.label, task: info.task, recordedAt: snapshot.savedAt });
-      archivedAssignments.set(info.conversationId, key);
+      await recordWorkerAssignment({ conversationId: info.conversationId, agentId: assignment.id,
+        label: assignment.label, task: assignment.task, recordedAt: snapshot.savedAt });
+      archivedAssignments.set(info.conversationId, assignment);
     } catch (err) {
       logWarn(`could not archive worker presentation: ${err instanceof Error ? err.message : String(err)}`);
     }

@@ -1,4 +1,7 @@
 import { appBrand } from './app-brand.js';
+import { latestProjection } from './latest-projection.js';
+import { authorizeLocalReinstall, localReinstallStatus, onLocalReinstallChanged } from './local-reinstall.js';
+import { conversationIdFromChatUrl } from '../shared/chat-url.js';
 import { registerAgentOutputIpc } from './agent-output-ipc.js';
 import { onChatsAtOnceChange, resumeAutomaticSends } from './chats-at-once.js';
 import { MAX_CHAT_STYLE_CHARS } from '../shared/chat-style.js';
@@ -12,6 +15,7 @@ import { setStopNoticeTranslations } from './stuck-notice.js';
 import { dialogLabel, mainText, setMainTextTranslations } from './main-texts.js';
 import { MAIN_TEXTS } from '../shared/main-texts.js';
 import { MAX_TASK_REQUEST_CHARS } from '../shared/task-progress.js';
+import { MAX_COMPACT_FOCUS_CHARS } from '../shared/handoff.js';
 import { restoreCheckpoint, restoreTurnCheckpoint, turnCheckpointRef } from './checkpoints/index.js';
 import { applyLoginStartup, supportsLoginStartup } from './window-lifecycle.js';
 import { startControlApi, stopControlApi } from './control-api.js';
@@ -144,7 +148,7 @@ import {
   notifyBrowserActivity
 } from './bridge.js';
 import { extensionDir } from './extension-path.js';
-import { APP_VERSION, extensionDownloadUrl } from './version.js';
+import { APP_VERSION, extensionDownloadUrl, getDisplayVersion } from './version.js';
 import {
   deleteSession,
   clearImageStorage,
@@ -300,6 +304,7 @@ const settingsPatch = z.object({
     autoSelectSkills: z.boolean().optional(),
     tabsToKeepOpen: z.number().int().min(1).max(50).optional(),
     minimizeToTray: z.boolean(),
+    showTrayIcon: z.boolean().optional(),
     autoConnect: z.boolean(),
     startAtLogin: z.boolean().optional(),
     turnNotifications: z.boolean().optional(),
@@ -359,7 +364,8 @@ const settingsPatch = z.object({
   mcp: z.object({
     instructions: z.string().trim().max(MAX_MCP_INSTRUCTIONS_CHARS),
     persistentUrls: z.boolean().optional(),
-    suppressUnattributedNotices: z.boolean().optional()
+    suppressUnattributedNotices: z.boolean().optional(),
+    browserToolsEnabled: z.boolean().optional()
   }).strict().optional(),
   controlApi: z.object({ enabled: z.boolean(), allowActions: z.boolean().optional() }).strict().optional(),
   projects: z.object({ codeCheckpoints: z.boolean() }).strict().optional(),
@@ -473,7 +479,10 @@ function mergeSettings(current: Config, base: SettingsSnapshot, wanted: Settings
       persistentUrls: pick(current.mcp.persistentUrls === true, base.mcp?.persistentUrls === true, wanted.mcp.persistentUrls ?? current.mcp.persistentUrls === true),
       suppressUnattributedNotices: wanted.mcp.suppressUnattributedNotices === undefined
         ? current.mcp.suppressUnattributedNotices === true
-        : pick(current.mcp.suppressUnattributedNotices === true, base.mcp?.suppressUnattributedNotices === true, wanted.mcp.suppressUnattributedNotices)
+        : pick(current.mcp.suppressUnattributedNotices === true, base.mcp?.suppressUnattributedNotices === true, wanted.mcp.suppressUnattributedNotices),
+      browserToolsEnabled: wanted.mcp.browserToolsEnabled === undefined
+        ? current.mcp.browserToolsEnabled !== false
+        : pick(current.mcp.browserToolsEnabled !== false, base.mcp?.browserToolsEnabled !== false, wanted.mcp.browserToolsEnabled)
     } : current.mcp,
     controlApi,
     projects,
@@ -555,6 +564,7 @@ function mergeSettings(current: Config, base: SettingsSnapshot, wanted: Settings
       autoSelectSkills: pick(current.ui.autoSelectSkills, base.ui.autoSelectSkills, wanted.ui.autoSelectSkills),
       tabsToKeepOpen: pick(current.ui.tabsToKeepOpen, base.ui.tabsToKeepOpen, wanted.ui.tabsToKeepOpen),
       minimizeToTray: pick(current.ui.minimizeToTray, base.ui.minimizeToTray, wanted.ui.minimizeToTray),
+      showTrayIcon: pick(current.ui.showTrayIcon !== false, (base.ui as { showTrayIcon?: boolean }).showTrayIcon !== false, wanted.ui.showTrayIcon ?? current.ui.showTrayIcon !== false),
       autoConnect: pick(current.ui.autoConnect, base.ui.autoConnect, wanted.ui.autoConnect),
       startAtLogin: pick(current.ui.startAtLogin, base.ui.startAtLogin, wanted.ui.startAtLogin),
       turnNotifications: pick(current.ui.turnNotifications, base.ui.turnNotifications, wanted.ui.turnNotifications),
@@ -722,6 +732,8 @@ async function buildState(): Promise<AppState> {
   const config = getConfig();
   return {
     displayName: appBrand.displayName,
+    displayVersion: getDisplayVersion(),
+    localReinstall: await localReinstallStatus(),
     config,
     status: getStatus(),
     connectorSchemas: Object.fromEntries(
@@ -835,7 +847,11 @@ export function personsMessage(entry: InputEntry): boolean {
     (entry.authoredSource ?? 'text') !== 'none';
 }
 
-export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall: () => void): void {
+export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall: () => void, syncTrayVisibility?: () => void): void {
+  // Presentation-only notifications share one generation; direct IPC reads and
+  // acceptance receipts still await their own exact state independently.
+  const pushState = latestProjection(buildState, state => push('state:changed', state),
+    () => logWarn('ipc: could not refresh app state'));
   registerWorkspaceTerminalIpc(getWindow);
   registerAgentOutputIpc(getWindow);
   registerDictationIpc(getWindow);
@@ -932,7 +948,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   handle('telegram:disconnect', async () => { await disconnectTelegram(); return buildState(); });
   handle('telegram:test', async () => { await testTelegram(); });
   dropTelegramListener?.();
-  dropTelegramListener = onTelegramChange(() => { void buildState().then(state => push('state:changed', state)).catch(() => undefined); });
+  dropTelegramListener = onTelegramChange(pushState);
   handle('phonePush:token', async payload => {
     const { token } = z.object({ token: z.string().max(512) }).strict().parse(payload);
     const trimmed = token.trim();
@@ -984,16 +1000,20 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
       else if (!config.goal.impulseMinutes && (proposed.goal.impulseMinutes ?? 0) > 0) await cancelFinishInputs(true);
       return proposed;
     }, async (published, previous) => {
-      if (published.sessions.checkWebChatTitles !== previous.sessions.checkWebChatTitles ||
-          published.sessions.renameWebChatTitles !== previous.sessions.renameWebChatTitles ||
-          published.ui.chatBrowser !== previous.ui.chatBrowser) cancelWebChatTitleCheck();
-      if (published.sessions.renameWebChatTitles !== previous.sessions.renameWebChatTitles ||
-          published.ui.chatBrowser !== previous.ui.chatBrowser) {
-        webRenameEdit = null;
-        webRenameSettingsRevision++;
+      try {
+        if (published.sessions.checkWebChatTitles !== previous.sessions.checkWebChatTitles ||
+            published.sessions.renameWebChatTitles !== previous.sessions.renameWebChatTitles ||
+            published.ui.chatBrowser !== previous.ui.chatBrowser) cancelWebChatTitleCheck();
+        if (published.sessions.renameWebChatTitles !== previous.sessions.renameWebChatTitles ||
+            published.ui.chatBrowser !== previous.ui.chatBrowser) {
+          webRenameEdit = null;
+          webRenameSettingsRevision++;
+        }
+        if (previous.ui.finishTool && !published.ui.finishTool) await cancelFinishInputs(false);
+        else if ((previous.goal.impulseMinutes ?? 0) > 0 && !published.goal.impulseMinutes) await cancelFinishInputs(true);
+      } finally {
+        if ((previous.ui.showTrayIcon !== false) !== (published.ui.showTrayIcon !== false)) syncTrayVisibility?.();
       }
-      if (previous.ui.finishTool && !published.ui.finishTool) await cancelFinishInputs(false);
-      else if ((previous.goal.impulseMinutes ?? 0) > 0 && !published.goal.impulseMinutes) await cancelFinishInputs(true);
     }, publishBridgePortChange);
     // Renderer palette changes are immediate, so keep OS/Electron-owned chrome in lock-step too.
     // Without this, selecting Dark on macOS left the title bar, menus and file picker in the
@@ -1042,6 +1062,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     // reaches automatic plugin refresh. Cosmetic saves must not invalidate discovery.
     if (before.multiAgent.enabled !== next.multiAgent.enabled || before.sessions.record !== next.sessions.record ||
         before.ui.finishTool !== next.ui.finishTool ||
+        (before.mcp.browserToolsEnabled !== false) !== (next.mcp.browserToolsEnabled !== false) ||
         (before.ui.linuxDesktopEnabled === true) !== (next.ui.linuxDesktopEnabled === true) ||
         JSON.stringify(effectiveCapabilities(before)) !== JSON.stringify(effectiveCapabilities(next))) forgetExposedSurface();
     // Order matters, and it used to be wrong. Pausing the run and withdrawing worker browser
@@ -1071,7 +1092,8 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     // Startup and settings saves use one eligibility rule.
     await step(() => browserExtensionRequired(next) ? startBridge() : stopBridge());
     if (before.ui.chatBrowser !== next.ui.chatBrowser) await step(syncCosBrowser);
-    if (before.capabilities.screen !== next.capabilities.screen || before.capabilities.control !== next.capabilities.control || before.readOnly !== next.readOnly) wakeBrowserWork('browser-control');
+    if (before.capabilities.screen !== next.capabilities.screen || before.capabilities.control !== next.capabilities.control || before.readOnly !== next.readOnly ||
+        (before.mcp.browserToolsEnabled !== false) !== (next.mcp.browserToolsEnabled !== false)) wakeBrowserWork('browser-control');
     // Permissions and the second tunnel id both decide whether the optional Desktop
     // connector should be published. Without this, enabling desktop access or pasting its
     // tunnel id left the connector unpublished until the user happened to reconnect, with
@@ -2123,6 +2145,8 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     quitToInstall();
     return true;
   });
+  handle('localReinstall:status', async () => localReinstallStatus());
+  handle('localReinstall:authorize', async payload => authorizeLocalReinstall(z.string().uuid().parse(payload)));
 
   // "Get update" for an installation that cannot update itself: the exact published file for
   // this machine and the announced version, opened in the user's browser. The renderer names
@@ -2333,7 +2357,10 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     const { id, text, mode } = sessionIdArg.extend({ text: z.string().max(MAX_TASK_REQUEST_CHARS), mode: z.enum(['goal', 'loop']) }).parse(payload);
     return setSessionObjective(id, text, mode);
   });
-  handle('sessions:compact', async (payload) => compactSession(sessionIdArg.parse(payload).id));
+  handle('sessions:compact', async (payload) => {
+    const args = sessionIdArg.extend({ focus: z.string().max(MAX_COMPACT_FOCUS_CHARS).optional() }).parse(payload);
+    return compactSession(args.id, args.focus);
+  });
   handle('sessions:resumeFromHandoff', async (payload) => {
     const input = sessionIdArg.extend({ handoffId: z.string().min(8).max(64).regex(/^[0-9a-z-]+$/i) }).strict().parse(payload);
     return resumeFromSavedSummary(input.id, input.handoffId);
@@ -2555,8 +2582,13 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
 
   // Search chats by title and by what was said in them (#1107).
   handle('sessions:search', async (payload) => {
-    const { query } = z.object({ query: z.string().max(200) }).parse(payload);
-    return searchSessions(query);
+    // A word search stays at 200 characters; a pasted chat address may carry a longer query string, up to the
+    // parser's own bound (400), and only a text that is exactly one chat address gets that room.
+    const { query, primeOnly } = z.object({
+      query: z.string().max(400).refine(text => text.length <= 200 || conversationIdFromChatUrl(text) !== null),
+      primeOnly: z.boolean().optional()
+    }).strict().parse(payload);
+    return searchSessions(query, undefined, { primeOnly: primeOnly === true });
   });
   // Where a text match is in its chat, so opening the result shows that message.
   handle('sessions:find', async (payload) => {
@@ -2951,6 +2983,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     if (!target || target.isDestroyed()) return;
     target.webContents.send(channel, ...args);
   };
+  onLocalReinstallChanged(value => push('localReinstall:changed', value));
   configureInputDelivery({
     pickupContext: () => browserPickupContext(),
     recoveryAllowed: recoveryInputAllowed,
@@ -3020,14 +3053,6 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     }
   });
 
-  let statePushGeneration = 0;
-  const pushState = (): void => {
-    const generation = ++statePushGeneration;
-    void buildState().then((state) => {
-      if (generation !== statePushGeneration) return;
-      push('state:changed', state);
-    });
-  };
   onStatusChange(pushState);
   onChatsAtOnceChange(pushState);
   onRecordingStorageFullChange(pushState);

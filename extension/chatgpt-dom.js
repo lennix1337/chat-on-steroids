@@ -2026,6 +2026,12 @@ var CLF_DOM = (() => {
       if (!/^start new chat$/i.test((button.textContent || '').replace(/\s+/g, ' ').trim())) return null;
       if (!displayed(button) || onKeptPage(button) || button.getClientRects().length === 0 ||
           button.closest(`${OWN_SURFACES}, .markdown, [data-message-author-role], [hidden], [inert], [aria-hidden="true"]`)) return null;
+      // A box size does not show that CSS hides the card: visibility is inherited, and display:none
+      // on an ancestor leaves no box in a browser but keeps one in a test page. Read every ancestor.
+      for (let parent = button; parent; parent = parent.parentElement) {
+        const style = getComputedStyle(parent);
+        if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') return null;
+      }
       const label = (button.innerText || button.textContent || '').replace(/\s+/g, ' ').trim();
       let node = button.parentElement;
       for (let up = 0; node && up < 6 && node !== document.body; up++, node = node.parentElement) {
@@ -2096,7 +2102,7 @@ var CLF_DOM = (() => {
         const full = maximumLengthNotice(button);
         if (!full || noticeCards.has(full.node)) continue;
         noticeCards.add(full.node);
-        out.push({ ...full, turnId: null, recoverable: false });
+        out.push({ ...full, turnId: null, recoverable: false, fullConversation: true });
       }
       for (const turn of turns()) {
         if (turn.role !== 'assistant') continue;
@@ -3367,7 +3373,9 @@ var CLF_DOM = (() => {
   }
 
   /** Observed ChatGPT Plugins settings surface. Missing/ambiguous structure is not proof. */
-  async function pluginRefreshView(connectorName, expectedTools = [], expectedAppId = null, expectedSurface = null) {
+  async function pluginRefreshView(connectorName, expectedTools = [], expectedAppId = null, expectedSurface = null, onDiagnostic = () => {}) {
+    // Keep the last completed diagnostic until a new observation settles.
+    // A wait deadline may arrive while this page-world request is still pending.
     // A durable exact-ID request already identifies its connector even when names collide.
     // Use that ID's proven surface for limits too, rather than borrowing another surface's name.
     const identified = expectedAppId ? ownApps.filter(app => app.appId === expectedAppId) : [];
@@ -3376,13 +3384,16 @@ var CLF_DOM = (() => {
     const nativeRoute = !location.hash && /^\/settings\/plugins-settings\/plugin_(asdk_app_[a-zA-Z0-9_-]+)$/.exec(location.pathname);
     const nativeInspection = surfaceAt >= 0 && !!nativeRoute &&
       (expectedAppId !== null || connectorNames()[surfaceAt] === connectorName);
-    if (proven === null && !expectedAppId && !nativeInspection) return null;
+    if (proven === null && !expectedAppId && !nativeInspection) { onDiagnostic(null); return null; }
     const snapshot = await new Promise(resolve => {
       const nonce = crypto.randomUUID();
       const finish = value => { clearTimeout(timer); window.removeEventListener('message', receive); resolve(value); };
       const receive = event => {
         const data = event.data;
-        if (event.source === window && event.origin === location.origin && data?.source === 'clf-plugin-reply' && data.nonce === nonce && data.v === 1) finish(data.plugin);
+        if (event.source === window && event.origin === location.origin && data?.source === 'clf-plugin-reply' && data.nonce === nonce && data.v === 1) {
+          onDiagnostic(!data.plugin && ['schema_bound', 'schema_shape', 'schema_accessor'].includes(data.diagnostic) ? data.diagnostic : null);
+          finish(data.plugin);
+        }
       };
       const timer = setTimeout(() => finish(null), 1500);
       window.addEventListener('message', receive); window.postMessage({ source: 'clf-plugin-ask', nonce, apps: connectorNames(), appIds: connectorApps(),
@@ -3420,7 +3431,7 @@ var CLF_DOM = (() => {
     return target !== null && (target ? snapshot.appId === target : proven.length
       ? proven.some(app => app.appId === snapshot.appId) : snapshot.connectorName === connectorName);
   }
-  function pluginInstalledButtons(connectorName, expectedAppId = null, expectedSurface = null, inspectTunnel = false) {
+  function pluginInstalledButtons(connectorName, expectedAppId = null, expectedSurface = null, inspectTunnel = false, manualRecreation = false) {
     // Native links name their exact App Id, even when a fresh provider rename has not reached
     // the learned name yet. Legacy buttons still need names; the destination proves identity.
     // A scoped enrolled observation keeps its App Id; other proven aliases cannot replace it.
@@ -3472,11 +3483,12 @@ var CLF_DOM = (() => {
         if (nativeInspection) {
           const ids = expectedAppId !== null ? [expectedAppId] : namedTargetId !== undefined ? [namedTargetId] : proven.map(app => app.appId);
           const exact = visible.filter(button => ids.includes(installedId(button)));
-          if (exact.length || expectedAppId !== null) return exact.length ? exact : null;
+          if (exact.length || (expectedAppId !== null && !manualRecreation)) return exact.length ? exact : null;
           if (installed.some(button => ids.includes(installedId(button)))) return [];
-          // A recreated connector has a new ID: only an unbound native inspection may
-          // try its configured-name row when none of the proven IDs is still installed.
-          const configured = installed.filter(button => (button.tagName !== 'A' || installedId(button)) &&
+          // A recreated connector has a new ID. In a manual recovery round,
+          // require a native link and the absence of the previous installed ID.
+          // Ordinary bound observations cannot borrow this path.
+          const configured = installed.filter(button => (manualRecreation ? !!installedId(button) : button.tagName !== 'A' || installedId(button)) &&
             [...button.querySelectorAll('*')].some(node => !node.children.length && text(node) === connectorName));
           const visibleConfigured = configured.filter(button => visible.includes(button));
           return !configured.length ? null : configured.length === visibleConfigured.length ? visibleConfigured : [];
@@ -3509,18 +3521,21 @@ var CLF_DOM = (() => {
   function pluginManagementIdle() {
     return safe(() => ![...document.querySelectorAll('textarea,input:not([type="hidden"]),[contenteditable="true"]')].some(node => node.getClientRects().length > 0 && String(node.value || node.textContent || '').trim()), false);
   }
-  function renamedPngPreview(host, button, file) {
+  // The one preview of a lone new tile named `<stem>(YYYYMMDD-HHMMSS)<extension>`, or null.
+  function timestampedTilePreview(host, button, stem, extension) {
     const name = composerFileName(button);
-    const stem = file.name.slice(0, -4);
-    const extension = file.name.slice(-4);
     if (!name?.startsWith(stem) || !name.endsWith(extension) ||
-        !/^\(\d{8}-\d{6}\)$/.test(name.slice(stem.length, -4))) return null;
+        !/^\(\d{8}-\d{6}\)$/.test(name.slice(stem.length, name.length - extension.length))) return null;
     const tile = button.closest('[data-composer-attachments] [role="button"][aria-label]');
     const areas = host.querySelectorAll('[data-composer-attachments]');
     if (!tile || areas.length !== 1 || areas[0].querySelectorAll('button').length !== 1) return null;
     const previews = areas[0].querySelectorAll('img');
     if (previews.length !== 1 || !tile.contains(previews[0]) || previews[0].getAttribute('alt') !== name) return null;
-    const source = previews[0].getAttribute('src') || '';
+    return previews[0];
+  }
+  function renamedPngPreview(host, button, file) {
+    const preview = timestampedTilePreview(host, button, file.name.slice(0, -4), file.name.slice(-4));
+    const source = preview?.getAttribute('src') || '';
     const header = 'data:image/png;base64,';
     if (source.startsWith(header)) {
       return source.length === header.length + Math.ceil(file.size / 3) * 4 ? { kind: 'data', source } : null;
@@ -3528,6 +3543,21 @@ var CLF_DOM = (() => {
     if (/^blob:https?:\/\//i.test(source)) return { kind: 'blob', source };
     if (/^https:\/\//i.test(source)) return { kind: 'https', source };
     return null;
+  }
+  // ChatGPT can re-encode a pasted PNG to WebP and name the tile `<stem>(YYYYMMDD-HHMMSS).webp` (#2474).
+  // The bytes are no longer the original's, so the proof is the one tile, the original's stem and
+  // exactly the original's pixel size, on a draft the person has not touched.
+  function reencodedPngPreview(host, button, file) {
+    const preview = timestampedTilePreview(host, button, file.name.slice(0, -4), '.webp');
+    return preview && /^data:image\/(?:webp|png);base64,/.test(preview.getAttribute('src') || '') ? preview : null;
+  }
+  // Width and height from a PNG's IHDR chunk (the first 24 bytes), or null if the bytes are not a PNG.
+  function pngSizeOf(buffer) {
+    if (Object.prototype.toString.call(buffer) !== '[object ArrayBuffer]' || buffer.byteLength < 24) return null;
+    const view = new DataView(buffer);
+    if (view.getUint32(0) !== 0x89504e47 || view.getUint32(4) !== 0x0d0a1a0a || view.getUint32(12) !== 0x49484452) return null;
+    const width = view.getUint32(16), height = view.getUint32(20);
+    return width > 0 && height > 0 ? { width, height } : null;
   }
 
   async function uploadImages(images, stillCurrent = () => true, draft = null, files = [], onFailure = () => {}, beforeText = false) {
@@ -3566,9 +3596,11 @@ var CLF_DOM = (() => {
       return chosen.length === 1 ? chosen[0] : null;
     };
     return new Promise((resolve) => {
-      let observer, timer, reader;
+      let observer, timer, reader, sizeReader;
       let dispatched = false, priorTiles;
       let blobSource = null, blobMatch = null;
+      let pngSize; // undefined until read; null when the original is not a readable PNG
+      let watchedPreview = null;
       let ownedTiles = null;
       let finished = false;
       let waitingFor = 'attachment-input-unavailable';
@@ -3578,6 +3610,7 @@ var CLF_DOM = (() => {
         observer?.disconnect();
         clearTimeout(timer);
         if (reader?.readyState === FileReader.LOADING) reader.abort();
+        if (sizeReader?.readyState === FileReader.LOADING) sizeReader.abort();
         resolve(ok ? true : refuse(reason));
       };
       const check = () => {
@@ -3674,6 +3707,23 @@ var CLF_DOM = (() => {
               });
             }
             if (blobMatch === preview.source) ownedTiles = tiles;
+          }
+        }
+        if (!ownedTiles && ready && draft?.untouched?.()) {
+          // A re-encoded copy has other bytes: accept it only at the original's exact pixel size.
+          const image = reencodedPngPreview(host, tiles[0], png);
+          if (image) {
+            if (pngSize === undefined && !sizeReader) {
+              sizeReader = new FileReader();
+              sizeReader.addEventListener('load', () => { pngSize = pngSizeOf(sizeReader.result); check(); }, { once: true });
+              sizeReader.addEventListener('error', () => { pngSize = null; }, { once: true });
+              sizeReader.readAsArrayBuffer(png.slice(0, 24));
+            }
+            // A data URL decodes after it is set, with no DOM change to wake this check.
+            if (!image.complete) {
+              if (watchedPreview !== image) { watchedPreview = image; image.addEventListener('load', check, { once: true }); }
+            }
+            else if (pngSize && image.naturalWidth === pngSize.width && image.naturalHeight === pngSize.height) ownedTiles = tiles;
           }
         }
         if (!ownedTiles) return;
@@ -3822,16 +3872,76 @@ var CLF_DOM = (() => {
     };
   }
 
+  /**
+   * The model-picker drift canary (read-only). A picker read that comes back empty has a reason, a closed word
+   * from the MAIN-world reader. Only a structural reason seen on two reads at least five seconds apart, with no
+   * success between them, counts as drift: a page still loading, a Free account, the Work surface and a read
+   * that merely timed out look the same as a changed ChatGPT shape in one read, and are not drift.
+   */
+  const PICKER_READ_REASONS = ['no-trigger', 'no-owner', 'no-models-data', 'over-bounds', 'no-version', 'no-choice', 'no-current', 'selection-mismatch'];
+  const PICKER_STRUCTURAL_REASONS = ['no-owner', 'no-models-data', 'over-bounds', 'no-version', 'no-choice', 'selection-mismatch', 'invalid-reply'];
+  const PICKER_DRIFT_CONFIRM_MS = 5000;
+  let pickerLastRead = null, pickerWatch = null;
+  /** One drift episode is one watch: the page's own id and a count. The app logs an episode once; a tab that recovers and drifts again starts the next. */
+  let pickerPage = null, pickerEpisodes = 0;
+  /** Made when the first episode starts, not when the script loads: a bare sandbox that only loads the script has no `crypto`. */
+  const pickerPageId = () => pickerPage ??= crypto.randomUUID().slice(0, 8);
+  /** Counts page lifetimes: a read or a watch belongs to the one it started in (an SPA move to another chat is a new one). */
+  let pickerOwner = 0;
+  /** The page moved to another chat: what an earlier lifetime saw is not evidence about this one, and its late answers are dropped. */
+  function resetPickerWatch() { pickerOwner++; pickerWatch = null; pickerLastRead = null; }
+  /** The Work surface has its own picker; a read taken while it is selected says nothing about the Chat picker. */
+  const workSurfaceSelected = () => [...document.querySelectorAll('[role="radio"][data-tpp-toggle-value="work"]')]
+    .some(node => node.getAttribute('aria-checked') === 'true' && !node.closest(OWN_SURFACES));
+  function notePickerRead(reason, now = Date.now()) {
+    if (!reason) return;
+    if (workSurfaceSelected()) reason = 'no-trigger';
+    pickerLastRead = reason;
+    if (reason === 'ok' || reason === 'no-trigger') { pickerWatch = null; return; }
+    if (!PICKER_STRUCTURAL_REASONS.includes(reason)) return;
+    if (pickerWatch?.reason === reason) { if (now - pickerWatch.firstAt >= PICKER_DRIFT_CONFIRM_MS) pickerWatch.confirmed = true; }
+    else pickerWatch = { reason, firstAt: now, confirmed: false, id: `${pickerPageId()}.${++pickerEpisodes}` };
+  }
+  /** The id of the drift episode the last reads confirmed, or null. */
+  const pickerEpisode = () => pickerWatch?.confirmed ? pickerWatch.id : null;
+  /** `ok`, `not-shown`, `hydrating`, `unknown` or `drift:<reason>`: the picker as the last reads saw it. */
+  function pickerShapeNow() {
+    if (pickerWatch?.confirmed) return `drift:${pickerWatch.reason}`;
+    if (pickerLastRead === 'ok') return 'ok';
+    if (pickerLastRead === 'no-trigger') return 'not-shown';
+    return pickerLastRead ? 'hydrating' : 'unknown';
+  }
+  /** Reads the picker now; one structural miss is read again after five seconds before it is called drift. */
+  async function pickerShape(options = {}) {
+    const wait = options.wait || (ms => new Promise(resolve => setTimeout(resolve, ms)));
+    const owner = pickerOwner;
+    if (workSurfaceSelected()) return 'not-shown';
+    await readPickerState();
+    if (owner !== pickerOwner) return 'unknown';
+    if (pickerWatch && !pickerWatch.confirmed && pickerLastRead === pickerWatch.reason) {
+      await wait(PICKER_DRIFT_CONFIRM_MS + 100);
+      // The person may have gone to another chat, or to the Work surface, while this waited.
+      if (owner !== pickerOwner) return 'unknown';
+      if (workSurfaceSelected()) { resetPickerWatch(); notePickerRead('no-trigger'); return 'not-shown'; }
+      await readPickerState();
+      if (owner !== pickerOwner) return 'unknown';
+    }
+    return pickerShapeNow();
+  }
   const normalizeModelLabel = value => String(value || '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}.]/gu, '');
   /** One bounded read through the existing MAIN-world helper; no provider API or setters. */
   function readPickerState() {
     return new Promise(resolve => {
       const nonce = crypto.randomUUID();
+      const owner = pickerOwner;
+      // A read that finishes after the page moved to another chat is not noted: it describes the old page.
+      const noteIfCurrent = reason => { if (owner === pickerOwner) notePickerRead(reason); };
       const finish = value => { clearTimeout(timer); window.removeEventListener('message', receive); resolve(value); };
       const receive = event => {
         const data = event.data;
         if (event.source !== window || event.origin !== location.origin || data?.source !== 'clf-picker-reply' || data.nonce !== nonce || data.v !== 1) return;
         const state = data.picker;
+        const reasonWord = typeof data.reason === 'string' && PICKER_READ_REASONS.includes(data.reason) ? data.reason : null;
         const groupId = value => typeof value === 'string' && value.length <= 80 && /^[\p{L}\p{N}._: -]+$/u.test(value) && value.trim() === value && value.trim();
         const valid = state && typeof state.version === 'string' && Number.isInteger(state.currentBucket) &&
           Array.isArray(state.versions) && state.versions.length > 0 && state.versions.length <= 48 &&
@@ -3845,9 +3955,11 @@ var CLF_DOM = (() => {
         // The slider's order is only a navigation aid: one that does not hold every readable lane is dropped, not trusted.
         if (valid && state.lanes !== undefined && !(Array.isArray(state.lanes) && state.lanes.length <= 48 && state.lanes.every(Number.isInteger) &&
           new Set(state.lanes).size === state.lanes.length && state.choices.every(c => state.lanes.includes(c.bucket)))) delete state.lanes;
+        // The drift canary: why the read came back empty, as one word of a closed set (never page text).
+        noteIfCurrent(valid ? 'ok' : state ? 'invalid-reply' : reasonWord);
         finish(valid ? state : null);
       };
-      const timer = setTimeout(() => finish(null), 1500);
+      const timer = setTimeout(() => { noteIfCurrent('timeout'); finish(null); }, 1500);
       window.addEventListener('message', receive);
       window.postMessage({ source: 'clf-picker-ask', nonce, apps: connectorNames(), appIds: connectorApps() }, location.origin);
     });
@@ -4890,6 +5002,9 @@ var CLF_DOM = (() => {
     composerText: (box = composer()) => editorText(box),
     composerLines: (box = composer()) => editorLines(box),
     pageChecks,
+    pickerShape,
+    pickerEpisode,
+    resetPickerWatch,
     userPromptText,
     userMessageReaction,
     presentUserPrompts,

@@ -655,6 +655,10 @@ export function truncatedOutput(output: ExecCommandToolOutput, maxTokens: number
 
 /** `ExecCommandToolOutput::response_text` — exactly what the model is handed. */
 export function execCommandResponseText(output: ExecCommandToolOutput): string {
+  return responseTextWithOutput(output, truncatedOutput(output, modelOutputMaxTokens(output)));
+}
+
+function responseTextWithOutput(output: ExecCommandToolOutput, formatted: string): string {
   const sections: string[] = [];
   if (output.chunkId !== '') sections.push(`Chunk ID: ${output.chunkId}`);
   sections.push(`Wall time: ${(output.wallTimeMs / 1000).toFixed(4)} seconds`);
@@ -665,12 +669,16 @@ export function execCommandResponseText(output: ExecCommandToolOutput): string {
   if (output.benignExit) sections.push('This non-zero exit is an expected command result, not a failure.');
   if (output.originalTokenCount !== null) sections.push(`Original token count: ${output.originalTokenCount}`);
   sections.push('Output:');
-  sections.push(truncatedOutput(output, modelOutputMaxTokens(output)));
+  sections.push(formatted);
   return sections.join('\n');
 }
 
 /** `ExecCommandToolOutput::code_mode_result`, which is also the tool's declared output schema. */
 export function execCommandStructuredOutput(output: ExecCommandToolOutput): Record<string, unknown> {
+  return structuredWithOutput(output, truncatedOutput(output, modelOutputMaxTokens(output)));
+}
+
+function structuredWithOutput(output: ExecCommandToolOutput, formatted: string): Record<string, unknown> {
   return {
     ...(output.chunkId === '' ? {} : { chunk_id: output.chunkId }),
     wall_time_seconds: output.wallTimeMs / 1000,
@@ -684,8 +692,14 @@ export function execCommandStructuredOutput(output: ExecCommandToolOutput): Reco
     // This adapter emits structuredContent beside the text result, so both representations
     // must obey the same policy/default budget. Returning the retained raw buffer here made
     // the schema path bypass the model-visible truncation entirely.
-    output: truncatedOutput(output, modelOutputMaxTokens(output))
+    output: formatted
   };
+}
+
+/** One bounded output serves both MCP representations. No cache or mutable shared result. */
+export function formatExecCommandResult(output: ExecCommandToolOutput): { text: string; structuredContent: Record<string, unknown> } {
+  const formatted = truncatedOutput(output, modelOutputMaxTokens(output));
+  return { text: responseTextWithOutput(output, formatted), structuredContent: structuredWithOutput(output, formatted) };
 }
 
 // --------------------------------------------------------------------------- manager

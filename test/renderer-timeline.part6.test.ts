@@ -606,11 +606,10 @@ describe('charts, diagrams and illustrated Markdown from recorded DIL', () => {
   });
 
   it.each([
-    { label: 'negative', data: [{ group: 'A', value: -1 }] },
     { label: 'non-numeric', data: [{ group: 'A', value: 'many' }] },
     { label: 'non-finite', data: [{ group: 'A', value: Number.POSITIVE_INFINITY }] },
     { label: 'oversized', data: [{ group: 'A', value: 1e13 }] },
-    { label: 'invalid minimum', data: [{ group: 'A', value: 1 }], yAxisMin: -2 },
+    { label: 'invalid minimum', data: [{ group: 'A', value: -3 }], yAxisMin: -2 },
     { label: 'invalid maximum', data: [{ group: 'A', value: 5 }], yAxisMax: 4 },
     { label: 'non-numeric maximum', data: [{ group: 'A', value: 5 }], yAxisMax: '100' }
   ])('rejects $label chart values without changing the canonical surrounding text', async content => {
@@ -622,6 +621,22 @@ describe('charts, diagrams and illustrated Markdown from recorded DIL', () => {
     expect(root.querySelector('.markdown-dil-chart')).toBeNull();
     expect(root.textContent).toContain('Before.');
     expect(root.textContent).toContain('After.');
+  });
+
+  it('draws signed bars with the explicit valid negative axis bound and preserves surrounding text', async () => {
+    const widget = `\uE200genui\uE202${JSON.stringify({ charts_widget_v2: { content: {
+      chartType: 'bar', xKey: 'group', series: [{ dataKey: 'value' }],
+      data: [{ group: 'A', value: -1 }, { group: 'B', value: 1 }], yAxisMin: -2, yAxisMax: 2
+    } } })}\uE201`;
+    const { w } = await boot([observation(`Before.\n\n${widget}\n\nAfter.`)]);
+    const root = message(w);
+    const chart = root.querySelector('.markdown-native-chart')!;
+    const bars = [...chart.querySelectorAll('rect')];
+    expect(bars).toHaveLength(2);
+    expect(Number(bars[0]!.getAttribute('y'))).toBe(Number(bars[1]!.getAttribute('y')) + Number(bars[1]!.getAttribute('height')));
+    expect(bars[0]!.querySelector('title')?.textContent).toBe('A — value: -1');
+    expect(root.firstElementChild?.textContent).toBe('Before.');
+    expect(root.lastElementChild?.textContent).toBe('After.');
   });
 
   it('ignores malformed chart payloads without crashing the timeline', async () => {

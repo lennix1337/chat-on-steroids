@@ -1,4 +1,5 @@
 import { offerToolInput, acknowledgeToolInput, TOOL_INPUT_HEADER } from '../session/input.js';
+import { localReinstallAdmissionClosed, LOCAL_REINSTALL_REFUSAL } from '../local-reinstall-fence.js';
 import { STRICT_REFUSAL_PROGRESS_PREFIX, UNPROVEN_WORKER_NOTICE, UNTRUSTED_NOTICE, UNTRUSTED_WORKER_NOTICE } from '../../shared/trust-notices.js';
 import { noteConnectorUse } from '../connector-proof.js';
 import { beginPluginToolCall } from '../plugin-refresh.js';
@@ -687,6 +688,7 @@ export async function dispatch(
   parent?: CallContext,
   setupProfileId: string | null = null
 ): Promise<ToolResult> {
+  if (!parent && localReinstallAdmissionClosed()) return fail(LOCAL_REINSTALL_REFUSAL);
   // The context is built here, one layer out from where the work happens, because the
   // compaction barrier asks about the whole request and not just the handler. A call is
   // still unsettled while it waits for its request-id evidence, while its outcome is being

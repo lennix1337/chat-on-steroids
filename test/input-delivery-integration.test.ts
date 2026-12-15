@@ -73,6 +73,45 @@ beforeEach(async () => {
   await saveConfig({ ...defaultConfig(), ui: { ...defaultConfig().ui, autoContinue: false }, goal: { ...defaultConfig().goal, enabled: false } });
 });
 
+it.each(['commit', 'abort'] as const)('pauses unclaimed authored input during a real continuation (%s)', async outcome => {
+  const continuation = await import('../src/main/session/continuation.js');
+  const { SAMPLE_BRIEF } = await import('./helpers.js');
+  let now = Date.now();
+  const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+  let ticket: Awaited<ReturnType<typeof continuation.openContinuationNow>> | undefined;
+  try {
+    const source = randomUUID(), destination = randomUUID();
+    const session = await createSession({ title: 'Authored input during handoff', conversationId: source });
+    const row = await input.enqueueInput({ ...message(session.id, 'off'), mode: 'auto' });
+    expect((await input.pendingBrowserInputs()).find(item => item.id === row.id)?.conversationId).toBe(source);
+    ticket = await continuation.openContinuationNow(session.id, source);
+    // The page could still hold a stale offer made before the ticket opened.
+    expect(await input.claimBrowserInput(row.id, 'old-page', source, true)).toBeNull();
+    expect((await input.pendingBrowserInputs()).some(item => item.id === row.id)).toBe(false);
+    now += 90_000;
+    expect((await input.listInputs()).find(item => item.id === row.id)).toMatchObject({ state: 'queued', owner: null, compactionPickupHeld: true });
+    await flushDurable();
+    input.resetInputForTests();
+    expect((await input.listInputs()).find(item => item.id === row.id)).toMatchObject({ state: 'queued', owner: null, compactionPickupHeld: true });
+    if (outcome === 'commit') {
+      expect(await continuation.attachSummary(ticket.token, SAMPLE_BRIEF)).not.toBeNull();
+      expect(await continuation.claimContinuationNow(ticket.token, 'destination-page')).not.toBeNull();
+      expect(await continuation.commitContinuation(ticket.token, destination)).toBe(true);
+      expect(await input.claimBrowserInput(row.id, 'old-page', source, true)).toBeNull();
+    } else expect(await continuation.abortContinuationNow(ticket.token, 'test abort')).toBe(true);
+    const target = outcome === 'commit' ? destination : source;
+    // The held budget is still paused until the browser is actually offered the row.
+    now += 90_000;
+    expect((await input.listInputs()).find(item => item.id === row.id)?.state).toBe('queued');
+    expect((await input.pendingBrowserInputs()).find(item => item.id === row.id)?.conversationId).toBe(target);
+    expect((await input.listInputs()).find(item => item.id === row.id)).toMatchObject({ state: 'queued', browserEligibleAt: now });
+    expect(await input.claimBrowserInput(row.id, 'exact-page', target, true)).toMatchObject({ id: row.id, conversationId: target, owner: 'exact-page' });
+  } finally {
+    if (ticket) await continuation.abortContinuationNow(ticket.token, 'test cleanup');
+    clock.mockRestore();
+  }
+});
+
 it.each([false, true])('pauses completed queued input at manual close through the final Send fence (claimed: %s)', async claimed => {
   let now = Date.now(); const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
   try {
@@ -197,6 +236,12 @@ it('keeps the reason a recovery claim was released, and says it once', async () 
     expect(await input.claimBrowserInput(row.id, 'a-document', conversationId, true)).not.toBeNull();
     expect(await input.failBrowserInput(row.id, 'a-document', 'The tab moved to another chat.')).toBe(true);
     expect(getLog().filter(entry => entry.message.includes('could not send this recovery message'))).toHaveLength(2);
+    // The page's draft code (#2391, #2409) makes the same words a different reason: said again, with the code.
+    expect(await input.claimBrowserInput(row.id, 'a-document', conversationId, true)).not.toBeNull();
+    expect(await input.failBrowserInput(row.id, 'a-document', 'The tab moved to another chat.', 'draft-text')).toBe(true);
+    const told = getLog().filter(entry => entry.message.includes('could not send this recovery message'));
+    expect(told).toHaveLength(3);
+    expect(told[2]!.message).toContain('(draft-text)');
   } finally { clock.mockRestore(); }
 });
 
@@ -232,6 +277,23 @@ it('keeps a bounded attachment refusal code in the delivery log without changing
   const lines = getLog().filter(entry => entry.message.includes(row.id) && entry.message.includes('could not send'));
   expect(lines).toHaveLength(1);
   expect(lines[0]!.message).toContain('attachment-tile-unconfirmed');
+  expect(lines[0]!.message).not.toContain('Synthetic prompt');
+});
+
+// #2391, #2409: "ChatGPT already contains an unsent draft" is one sentence for several situations. The page's
+// closed code says which one, in the log only; the visible error and the draft text stay as they were.
+it.each(['draft-text', 'draft-text-no-leftovers', 'draft-attachments'])('logs the unsent-draft refusal with its page code (%s) and never the draft', async detail => {
+  const { getLog } = await import('../src/main/logger.js');
+  const conversationId = randomUUID();
+  const session = await createSession({ title: 'Unsent draft refusal', conversationId });
+  const row = await input.enqueueInput({ ...message(session.id, 'off'), mode: 'auto', text: 'Synthetic prompt' });
+  expect((await post('/input/claim', { id: row.id, owner: 'draft-document', conversationId, requiresAuthorization: true })).body.input).toMatchObject({ id: row.id });
+  const error = 'ChatGPT already contains an unsent draft. Send or clear that draft in this browser before trying again.';
+  expect((await post('/input/fail', { id: row.id, owner: 'draft-document', error, detail })).body.ok).toBe(true);
+  expect((await input.listInputs()).find(item => item.id === row.id)).toMatchObject({ state: 'failed', error });
+  const lines = getLog().filter(entry => entry.message.includes(row.id) && entry.message.includes('could not send'));
+  expect(lines).toHaveLength(1);
+  expect(lines[0]!.message).toContain(`(${detail})`);
   expect(lines[0]!.message).not.toContain('Synthetic prompt');
 });
 

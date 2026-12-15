@@ -1773,6 +1773,9 @@ it.each([true, false])('lets an automatic Compact & Resume start in a chat\'s fi
   // It compacted only after the turn had ended.
   const f = fixture();
   runningFirstExchange(f);
+  // JSDOM does not implement the native editor. Let the real insertion path
+  // finish, then stop at the app's explicit pre-Send permission boundary.
+  editing(f);
   const job = { sessionId: 's-first', stage: 'handoff-pending', busy: true, automatic: true, handoffId: null, error: null,
     sourceSend: { state: 'not-attempted', messageId: null } };
   const r = await recorder(f, {
@@ -1780,6 +1783,7 @@ it.each([true, false])('lets an automatic Compact & Resume start in a chat\'s fi
       ...(first ? { recordedQuestionFirst: true } : {}) } }),
     compact: m => m.ticket ? { ok: true, data: { started: true, token: 'tok-first', sourceSend: job.sourceSend, prompt: null, job } }
       : m.resume ? { ok: true, data: { token: 'tok-first', prompt: 'Write the brief.', job } }
+      : m.sourceAttempt ? { ok: true, data: { allowed: false } }
       : { ok: true, data: { deferred: true, job } }
   });
   // The turn's one call has its result; Stop completes the turn, as on the live page.
@@ -1793,16 +1797,18 @@ it.each([true, false])('lets an automatic Compact & Resume start in a chat\'s fi
     await f.ask();
     const done = r.hook.startCompact(true);
     const compacts = () => r.sent.filter(m => m.type === 'compact');
+    await done;
     if (first) {
-      await vi.waitFor(() => expect(compacts().some(m => m.resume === true)).toBe(true), { timeout: 20000 });
-      expect(compacts().some(m => m.sourceDeferred === true)).toBe(false);
+      expect(compacts()).toContainEqual(expect.objectContaining({ resume: true }));
+      expect(compacts()).toContainEqual(expect.objectContaining({ sourceAttempt: true, token: 'tok-first' }));
+      expect(compacts().filter(m => m.sourceDeferred === true)).toEqual([]);
       expect(f.doc.contains(stop)).toBe(false);
     } else {
-      await done;
       expect(compacts().some(m => m.resume === true)).toBe(false);
       expect(compacts()).toContainEqual(expect.objectContaining({ sourceDeferred: true, sourceError: expect.stringContaining('original question has not loaded') }));
       expect(f.doc.contains(stop)).toBe(true);
     }
+    expect(compacts().some(m => m.sourceDispatch === true)).toBe(false);
   } finally { (f.win as any).__CLF_CONTENT_RECORDER__?.stop(); }
 }, 30000);
 
@@ -2278,6 +2284,21 @@ it('reports app sightings for shell turns from the native mapping', async () => 
   const turn = (await f.ask()).turns[0];
   expect(turn.sightings).toEqual([{ requestId: OTHER, appId: 'asdk_app_x1', linkId: 'link_x', appName: 'Chat On Steroids Core' }]);
   expect(JSON.stringify(turn)).not.toContain('PRIVATE_TOOL_RESULT');
+});
+
+it('does not publish partial app sightings when a later selected message conflicts with history', async () => {
+  const f = fixture(), { mapping } = liveShellMapping(f, true);
+  const message = mapping[CALL].message;
+  message.author = { role: 'tool', name: 'api_tool.call_tool' };
+  message.metadata.invoked_resource = { app_name: 'Chat On Steroids Core', resource_uri: '/asdk_app_x1/link_x/read' };
+  mapping[ANSWER].message.metadata = { request_id: OTHER };
+  expect((await f.ask()).turns[0].sightings).toContainEqual(expect.objectContaining({ requestId: OTHER, appId: 'asdk_app_x1' }));
+  f.queries.push({ queryKey: ['chatgpt-conversation', THREAD], state: { data: { conversation_id: THREAD, mapping: {
+    [ANSWER]: { id: ANSWER, message: { id: ANSWER, metadata: { request_id: 'wfr_conflicting_history' } } }
+  } } } });
+  const disputed = (await f.ask()).turns[0];
+  expect(disputed.requests).toEqual([]);
+  expect(disputed.sightings).toEqual([]);
 });
 
 // Measured live 2026-10-11: in a new chat the result row is in ChatGPT's mapping but not among the

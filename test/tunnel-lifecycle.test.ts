@@ -320,9 +320,12 @@ describe('OpenAI tunnel process ownership', () => {
     child.stderr.emit('data', Buffer.from(JSON.stringify({ level: 'WARN', msg: 'MCP probe failed', error: 'dial tcp: i/o timeout' }) + '\n'));
     await vi.advanceTimersByTimeAsync(45_000);
     expect(reports.some(r => r.state === 'offline')).toBe(false);
-    child.stderr.emit('data', Buffer.from(JSON.stringify({ level: 'WARN', msg: 'poll failed; backing off', error: 'dial tcp: i/o timeout' }) + '\n'));
+    child.stderr.emit('data', Buffer.from(JSON.stringify({ level: 'WARN', msg: 'poll failed; backing off', error: 'controlplane client: poll transport failed (network_error)' }) + '\n'));
+    child.stderr.emit('data', Buffer.from(JSON.stringify({ level: 'WARN', msg: 'control-plane DNS resolution failed' }) + '\n'));
+    child.stderr.emit('data', Buffer.from(JSON.stringify({ level: 'WARN', msg: 'poll failed; backing off', error: 'controlplane client: poll transport failed (network_error)' }) + '\n'));
     await vi.advanceTimersByTimeAsync(45_000);
     expect(reports.at(-1).state).toBe('offline');
+    expect(reports.at(-1).detail).toContain('DNS resolution failed');
     const { updateReadiness } = await import('../src/renderer/update-readiness-state.js');
     const core = updateReadiness({
       update: { current: '2.1.36', latest: null, stage: 'idle', checkedAt: 1 },

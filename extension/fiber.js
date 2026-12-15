@@ -985,6 +985,258 @@
     return typeof value === 'string' ? value.replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim() : '';
   }
 
+  // Serialize presentation, not the provider's executable DOM. The local renderer still
+  // independently sanitizes this untrusted capture before using any of these hints.
+  const PRESENTATION_TAGS = new Set(('a blockquote br code del div em h1 h2 h3 h4 h5 h6 hr kbd li mark ol p pre s span strong sub sup table caption colgroup col tbody td tfoot th thead tr ul figure figcaption details summary form fieldset legend label input textarea select option button img svg g path line rect circle ellipse polyline polygon').split(' '));
+  const PRESENTATION_VOID = new Set(['br', 'hr', 'col', 'input', 'img']);
+  const PRESENTATION_DROP = new Set(['script', 'style', 'iframe', 'object', 'embed', 'template', 'meta', 'link', 'canvas', 'video', 'audio', 'foreignobject']);
+  const DIL_ATTRIBUTES = new Set(['data-d-component', 'data-d-size', 'data-d-default-strong', 'data-d-weight', 'data-d-align', 'data-d-text-align', 'data-d-justify', 'data-d-has-border', 'data-d-gap', 'data-d-color', 'data-d-background', 'data-color']);
+  const SVG_ATTRIBUTES = new Set(['viewBox', 'width', 'height', 'x', 'y', 'x1', 'x2', 'y1', 'y2', 'cx', 'cy', 'r', 'rx', 'ry', 'd', 'points', 'fill', 'stroke', 'stroke-width', 'stroke-linecap', 'stroke-linejoin', 'fill-rule', 'clip-rule', 'opacity', 'stroke-opacity', 'fill-opacity', 'stroke-dasharray', 'transform']);
+  const TONES = new Map([['success', 'success'], ['warning', 'warning'], ['danger', 'danger'], ['error', 'danger'],
+    ['info', 'info'], ['muted', 'muted'], ['secondary', 'muted'], ['tertiary', 'muted'], ['accent', 'accent']]);
+  const semanticTone = (value) => TONES.get(value) || '';
+  const escapedMarkup = (value, attribute = false) => value.replace(/[&<>"']/g, char =>
+    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': attribute ? '&quot;' : '"', "'": attribute ? '&#39;' : "'" })[char]);
+
+  // The native-icon renderer rebuilds this same small geometry vocabulary, never
+  // adopts recorded DOM. A partial icon could depict a different status, so one
+  // unsupported shape/paint invalidates the drawing rather than just that child.
+  const ICON_SHAPES = new Set(['g', 'path', 'line', 'rect', 'circle', 'ellipse', 'polyline', 'polygon']);
+  const ICON_NUMBERS = new Set(['x', 'y', 'x1', 'x2', 'y1', 'y2', 'cx', 'cy', 'r', 'rx', 'ry', 'width', 'height', 'stroke-width', 'opacity', 'stroke-opacity', 'fill-opacity']);
+  const ICON_NONNEGATIVE = new Set(['r', 'rx', 'ry', 'width', 'height']);
+  const ICON_OPACITY = new Set(['opacity', 'stroke-opacity', 'fill-opacity']);
+  const ICON_SIZES = new Map([[.75, 'xs'], [.875, 'sm'], [1, 'md'], [1.25, 'lg'], [1.5, 'xl'], [2, '2xl'], [2.5, '3xl']]);
+  const iconNumber = value => /^-?(?:\d{1,4}(?:\.\d{1,6})?|\.\d{1,6})$/.test(value) && Math.abs(Number(value)) <= 1024;
+  const iconValue = (tag, name, value) => {
+    if (ICON_NUMBERS.has(name)) {
+      if (!iconNumber(value)) return false;
+      const number = Number(value);
+      if (ICON_NONNEGATIVE.has(name)) return number >= 0;
+      if (ICON_OPACITY.has(name)) return number >= 0 && number <= 1;
+      if (name === 'stroke-width') return number >= 0 && number <= 32;
+      return true;
+    }
+    if (name === 'fill' || name === 'stroke') return /^(?:none|currentColor|#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8}))$/i.test(value);
+    if (name === 'd' && tag === 'path') {
+      if (value.length > 3000 || !/^[Mm][MmZzLlHhVvCcSsQqTtAaEe0-9+.,\s-]*$/.test(value)) return false;
+      const numbers = value.match(/[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/g) || [];
+      return numbers.length > 0 && numbers.length <= 512 && numbers.every(raw => Number.isFinite(Number(raw)) && Math.abs(Number(raw)) <= 1024);
+    }
+    if (name === 'points' && ['polyline', 'polygon'].includes(tag)) {
+      const points = value.trim().split(/[\s,]+/);
+      return points.length >= 4 && points.length <= 256 && points.length % 2 === 0 && points.every(iconNumber);
+    }
+    if (name === 'stroke-linecap') return /^(butt|round|square)$/.test(value);
+    if (name === 'stroke-linejoin') return /^(miter|round|bevel)$/.test(value);
+    if (name === 'fill-rule' || name === 'clip-rule') return /^(nonzero|evenodd)$/.test(value);
+    return false;
+  };
+  const toneOf = (value, prefix) => value ? semanticTone(value.match(new RegExp(`^var\\(--color-${prefix}-([a-z]+)\\)$`, 'i'))?.[1]?.toLowerCase()) : '';
+  const CLASS_TONES = {
+    text: /^text-(?:token-)?(?:text-|surface-)?(success|warning|danger|error|info|secondary|tertiary|muted|accent)$/,
+    bg: /^bg-(?:token-)?(?:text-|surface-)?(success|warning|danger|error|info|secondary|tertiary|muted|accent)$/
+  };
+  function declaredTone(node, prefix) {
+    const value = node.getAttribute('class');
+    if (!value) return '';
+    const classes = value.slice(0, 4096).split(/\s+/);
+    for (const token of classes) {
+      const match = token.match(CLASS_TONES[prefix]);
+      if (match) return semanticTone(match[1]);
+    }
+    return '';
+  }
+  const textTone = node => toneOf(node.style?.color, 'text') || semanticTone(node.getAttribute('data-d-color') || node.getAttribute('data-color')) || declaredTone(node, 'text');
+
+  function compactNativeIcon(root, inheritedTone) {
+    if (root.namespaceURI !== 'http://www.w3.org/2000/svg' || root.hasAttribute('hidden')) return '';
+    const view = (root.getAttribute('viewBox') || '').trim().split(/[\s,]+/);
+    if (view.length !== 4 || !view.every(iconNumber)) return '';
+    const viewWidth = Number(view[2]), viewHeight = Number(view[3]);
+    if (viewWidth < 1 || viewHeight < 1 || viewWidth / viewHeight > 16 || viewHeight / viewWidth > 16) return '';
+    const color = root.style?.color || root.getAttribute('color') || '';
+    const tone = color ? toneOf(color, 'text') || (/^(?:currentColor|inherit)$/i.test(color) ? inheritedTone : null)
+      : textTone(root) || inheritedTone;
+    if (tone === null) return '';
+    const declaredSize = root.getAttribute('data-d-size');
+    let size = /^(xs|sm|md|lg|xl|2xl|3xl)$/.test(declaredSize || '') ? declaredSize : '';
+    const width = root.style?.width || root.getAttribute('width') || '';
+    const height = root.style?.height || root.getAttribute('height') || '';
+    if (!size && width === height && /^(?:\d+(?:\.\d+)?|\.\d+)em$/.test(width)) size = ICON_SIZES.get(parseFloat(width)) || '';
+    // Only explicit semantic color or currentColor is theme-portable. A color
+    // supplied by arbitrary inline CSS is not an authority to invent a tone.
+    let count = 0, chars = 0, shapes = 0;
+    const copy = (node, depth = 0) => {
+      const isRoot = node === root, tag = node.localName;
+      if (++count > 48 || depth > 8 || node.namespaceURI !== root.namespaceURI || (!isRoot && !ICON_SHAPES.has(tag))) return null;
+      if (node.matches(OWN_SURFACES)) return null;
+      if (!isRoot && tag !== 'g') shapes++;
+      const attrs = new Map();
+      for (const { name, value } of node.attributes) {
+        if (/^on/i.test(name) || /(?:^|:)href$/i.test(name) || /url\s*\(|javascript:|https?:|data:/i.test(value) && name !== 'xmlns') return null;
+        if (name === 'style' || (isRoot && ['viewBox', 'width', 'height', 'color'].includes(name))) continue;
+        // Unknown SVG attributes may change the geometry (pathLength,
+        // stroke-dashoffset, markers, etc.). Only nonvisual metadata is ignored.
+        if (/^(?:xmlns|class|id|role|focusable|tabindex|aria-[a-z-]+|data-[a-z0-9-]+)$/.test(name)) continue;
+        if (!SVG_ATTRIBUTES.has(name)) return null;
+        if (!iconValue(tag, name, value)) return null;
+        attrs.set(name, value);
+      }
+      // SVG paint is commonly declared through inline style rather than attributes.
+      // Copy only the same supported presentation properties, never the CSS itself.
+      const style = node.style;
+      for (let i = 0; style && i < style.length; i++) {
+        const name = style.item(i);
+        if (isRoot && ['color', 'width', 'height'].includes(name)) continue;
+        const value = style.getPropertyValue(name).trim();
+        if (!iconValue(tag, name, value)) return null;
+        attrs.set(name, value);
+      }
+      const parts = [];
+      for (const child of node.childNodes) {
+        if (child.nodeType === 3 && !child.nodeValue?.trim()) continue;
+        if (child.nodeType !== 1) return null;
+        const part = copy(child, depth + 1);
+        if (part === null) return null;
+        parts.push(part);
+      }
+      for (const value of attrs.values()) if ((chars += value.length) > 4096) return null;
+      if (isRoot) {
+        attrs.set('data-d-component', 'icon');
+        attrs.set('viewBox', view.join(' '));
+        if (size) attrs.set('data-d-size', size);
+        if (tone) attrs.set('data-cos-tone', tone);
+        if (root.getAttribute('aria-hidden') === 'true') attrs.set('aria-hidden', 'true');
+      }
+      return '<' + tag + [...attrs].map(([name, value]) => ` ${name}="${escapedMarkup(value, true)}"`).join('') + '>' + parts.join('') + '</' + tag + '>';
+    };
+    const markup = copy(root);
+    return markup && shapes ? markup : '';
+  }
+
+  function compactPresentation(block, limit) {
+    if (limit <= 0) return '';
+    const chunks = [];
+    let size = 0, nodes = 0;
+    const append = (value) => {
+      if (size + value.length > limit) return false;
+      size += value.length;
+      chunks.push(value);
+      return true;
+    };
+    const walk = (node, depth = 0, root = false, inheritedTone = '') => {
+      if (++nodes > 24_000 || depth > 80) return false;
+      if (node.nodeType === 3) {
+        const value = node.nodeValue || '';
+        return value.length <= limit - size && append(escapedMarkup(value));
+      }
+      if (node.nodeType !== 1) return true;
+      let tag = node.localName.toLowerCase();
+      if (PRESENTATION_DROP.has(tag) || node.matches(OWN_SURFACES)) return true;
+      if (tag === 'svg' && node.getAttribute('data-d-component') === 'icon') {
+        const markup = compactNativeIcon(node, inheritedTone);
+        return !markup || append(markup);
+      }
+      const ownTone = textTone(node);
+      // A literal override breaks inheritance; do not revive an ancestor's tone
+      // where the actual declared child color no longer follows it.
+      const color = node.style?.color;
+      const childTone = color ? toneOf(color, 'text') || (/^(?:inherit|currentColor)$/i.test(color) ? inheritedTone : null)
+        : ownTone || inheritedTone;
+      if (tag === 'b') tag = 'strong';
+      if (tag === 'i') tag = 'em';
+      let keep = PRESENTATION_TAGS.has(tag);
+      if (keep) {
+        const attrs = [];
+        const add = (name, value, max = 250) => {
+          if (typeof value === 'string' && value.length <= max) attrs.push(` ${name}="${escapedMarkup(value, true)}"`);
+        };
+        const attr = (name) => node.getAttribute(name);
+        for (const name of DIL_ATTRIBUTES) {
+          const value = attr(name);
+          if (value !== null && /^[a-z0-9_. -]{0,32}$/i.test(value)) add(name, value);
+        }
+        // Read declared values only. No layout/style resolution, no theme-dependent computed
+        // colors, and no arbitrary CSS or provider classes on the recording.
+        const classes = (attr('class') || '').slice(0, 4096).split(/\s+/);
+        const style = node.style;
+        const tone = ownTone;
+        const bgTone = toneOf(style?.backgroundColor, '(?:surface|background|bg)') || semanticTone(attr('data-d-background')) || declaredTone(node, 'bg');
+        if (tone) add('data-cos-tone', tone);
+        if (bgTone) add('data-cos-bg-tone', bgTone);
+        const align = [attr('data-d-text-align'), style?.textAlign, attr('align'), classes.find(token => /^text-(left|center|right)$/.test(token))?.slice(5)].find(value => /^(left|center|right)$/.test(value || ''));
+        if (align) add('data-cos-align', align);
+        const weights = { '500': 'medium', '600': 'semibold', '700': 'bold', medium: 'medium', semibold: 'semibold', bold: 'bold' };
+        const weight = weights[style?.fontWeight] || weights[attr('data-d-weight')] || weights[classes.find(token => /^font-(medium|semibold|bold)$/.test(token))?.slice(5)];
+        if (weight) add('data-cos-weight', weight);
+        const textSize = [attr('data-d-size'), classes.find(token => /^text-(xs|sm|lg|xl)$/.test(token))?.slice(5)].find(value => /^(xs|sm|lg|xl)$/.test(value || ''));
+        if (textSize) add('data-cos-size', textSize);
+        // These are the exact two typed structural hints the native renderer
+        // already understands. No inferred flex/grid layout on arbitrary prose.
+        if (attr('data-d-component') === 'row' && !node.hasAttribute('data-d-justify') && style?.justifyContent === 'space-between') add('data-d-justify', 'between');
+        if (attr('data-d-component') === 'box' && !node.hasAttribute('data-d-align') && style?.alignItems === 'center') add('data-d-align', 'center');
+        if (attr('data-d-component') === 'grid') {
+          const layout = [];
+          const columns = style?.gridTemplateColumns;
+          if (/^repeat\(\s*[1-6]\s*,\s*(?:minmax\(\s*0(?:px)?\s*,\s*1fr\s*\)|1fr)\s*\)$/i.test(columns || '')) layout.push(`grid-template-columns: ${columns}`);
+          if (/^(?:[0-9]|[12][0-9]|3[0-2])px$/.test(style?.gap || '')) layout.push(`gap: ${style.gap}`);
+          if (layout.length) add('data-cos-style', layout.join('; '));
+        }
+        // Native read-only prompt and citation extraction use these structural attributes.
+        const dir = attr('dir');
+        if (/^(ltr|rtl|auto)$/.test(dir || '')) add('dir', dir);
+        for (const name of ['aria-label', 'title', 'placeholder']) add(name, attr(name), 500);
+        if (node.hasAttribute('hidden')) add('hidden', '');
+        if (attr('aria-hidden') === 'true') add('aria-hidden', 'true');
+        const role = attr('role');
+        if (/^(group|radiogroup|listbox|heading|radio|checkbox|option)$/.test(role || '')) add('role', role);
+        if (tag === 'input') { add('type', attr('type'), 32); add('id', attr('id')); }
+        if (tag === 'label') add('for', attr('for'));
+        if (tag === 'a') {
+          const href = attr('href');
+          if (/^(?:https?:\/\/|mailto:|#)/i.test(href || '')) add('href', href, 2048);
+          if (attr('data-testid') === 'chatgpt-citation') add('data-testid', 'chatgpt-citation');
+        }
+        for (const name of ['data-content-reference-start', 'data-content-reference-end']) {
+          if (/^\d{1,7}$/.test(attr(name) || '')) add(name, attr(name));
+        }
+        if (node.hasAttribute('data-file-citation-primary-file-id')) add('data-file-citation-primary-file-id', '');
+        if (tag === 'code') {
+          const language = classes.find(token => /^language-[\w+#.-]{1,32}$/.test(token));
+          if (language) add('class', language);
+        }
+        if (tag === 'ol' && /^\d{1,6}$/.test(attr('start') || '')) add('start', attr('start'));
+        if (tag === 'td' || tag === 'th') {
+          for (const name of ['colspan', 'rowspan']) if (/^\d{1,3}$/.test(attr(name) || '')) add(name, attr(name));
+          if (/^(row|col|rowgroup|colgroup)$/.test(attr('scope') || '')) add('scope', attr('scope'));
+        }
+        if (tag === 'img') {
+          const src = attr('src') || '';
+          if (attr('data-d-component') === 'svg' && src.startsWith('data:image/svg+xml;charset=utf-8,')) add('src', src, 70000);
+          else if (/^https:\/\/images\.openai\.com\/static-rsc-[a-z0-9-]+\/[\w-]+(?:\?purpose=inline)?$/.test(src)) add('src', src, 2048);
+          add('alt', attr('alt'), 500);
+        }
+        if (node.namespaceURI === 'http://www.w3.org/2000/svg') {
+          for (const name of SVG_ATTRIBUTES) {
+            const value = attr(name);
+            if (value !== null && /^[a-z0-9#.,+()\s%-]*$/i.test(value) && !/url\s*\(/i.test(value)) add(name, value, 3000);
+          }
+        }
+        // The matched Markdown root is normally only provider layout chrome. Include it
+        // solely when it carries a retained semantic hint, so root-only styling is visible.
+        if (root && attrs.length === 0) keep = false;
+        if (keep && !append(`<${tag}${attrs.join('')}>`)) return false;
+        if (keep && PRESENTATION_VOID.has(tag)) return true;
+      }
+      // Editable values are not authored output. Labels, placeholders and option text survive.
+      if (tag !== 'textarea') for (let child = node.firstChild; child; child = child.nextSibling) {
+        if (!walk(child, depth + 1, false, childTone)) return false;
+      }
+      return !keep || append(`</${tag}>`);
+    };
+    return walk(block, 0, true) ? chunks.join('') : '';
+  }
+
   /**
    * Public authored prose from ChatGPT's own message model, optionally decorated with the
    * rendered HTML of the matching visible block.
@@ -1214,11 +1466,13 @@
         // a few lines of code — so a cut lands inside one often, and everything after it is
         // lost while the visible remainder ends as an unclosed box. The canonical raw text is
         // always carried beside this, so an absent capture costs presentation, never content.
-        const markup = block.innerHTML;
-        if (markup.length <= Math.min(MAX_RENDERED_HTML, budget.remaining)) {
-          renderedHtml = budgetedText(markup, budget, MAX_RENDERED_HTML);
-        } else if (out[target].role === 'assistant' && id === turnEndMessageId(messages) &&
-                   exactAnchors.get(block) === id) {
+        const exactFinal = out[target].role === 'assistant' && id === turnEndMessageId(messages) && exactAnchors.get(block) === id;
+        const limit = Math.min(exactFinal ? MAX_LARGE_FINAL_HTML : MAX_RENDERED_HTML, budget.remaining);
+        const markup = compactPresentation(block, limit);
+        if (markup) {
+          renderedHtml = budgetedText(markup, budget, limit);
+          if (exactAnchors.get(block) === id) out[target].presentationExact = true;
+        } else if (exactFinal) {
           // The native model text remains the canonical answer (#1205). For a
           // uniquely owned completed answer, save its visible long-form prose too.
           // A positional/ambiguous match cannot authorize this larger capture.
@@ -1415,22 +1669,25 @@
    */
   function requestIdsOf(messages) {
     if (!Array.isArray(messages)) return [];
-    const out = [];
-    const seen = new Set();
+    const sightings = new Map();
     for (let at = 0; at < messages.length; at++) {
       const message = messages[at];
       if (!message || typeof message !== 'object') continue;
       const meta = message.metadata && typeof message.metadata === 'object' ? message.metadata : null;
       const requestId = meta ? str(meta.request_id) : null;
-      if (!requestId || seen.has(requestId)) continue;
-      seen.add(requestId);
-      out.push({
+      if (!requestId) continue;
+      const first = sightings.get(requestId);
+      // Keep the original message witness, but spend the bounded output on IDs
+      // observed most recently in this turn. A repeated live workflow must not
+      // disappear merely because its first message preceded 200 other IDs.
+      if (first) sightings.delete(requestId);
+      sightings.set(requestId, first || {
         requestId,
         messageId: str(message.id),
         createTime: num(message.create_time)
       });
     }
-    return out.slice(-MAX_CALLS);
+    return [...sightings.values()].slice(-MAX_CALLS);
   }
 
   /** "/Chat On Steroids Core/link_…/read" -> "read", or null if that is not a name. */
@@ -1533,15 +1790,14 @@
   /** Exact number of this app's own invocations represented by the whole turn, or null. */
   function localCountOf(messages, resultParents = resultParentsOf(messages)) {
     if (!Array.isArray(messages)) return null;
-    const ids = [];
+    const ids = new Set();
     let anonymous = 0;
     const remember = (id) => {
       if (!id) {
         anonymous += 1;
         return;
       }
-      for (let at = 0; at < ids.length; at++) if (ids[at] === id) return;
-      ids.push(id);
+      ids.add(id);
     };
 
     for (let at = 0; at < messages.length; at++) {
@@ -1556,7 +1812,21 @@
         remember(resultParents.get(message) || completedCallOf(message)?.messageId);
       }
     }
-    return Math.min(999, ids.length + anonymous);
+    return Math.min(999, ids.size + anonymous);
+  }
+
+  /** One synchronous scan can see hundreds of rows sharing the same exact
+   * committed message array. Their row groups stay independent; only the
+   * turn-wide parent graph and cardinality are shared. Never retain these
+   * derived facts for another scan, even if React reuses/mutates the array. */
+  function messageAnalysis(messages, analyses) {
+    if (!Array.isArray(messages)) return { parents: resultParentsOf(messages) };
+    let analysis = analyses.get(messages);
+    if (!analysis) {
+      analysis = { parents: resultParentsOf(messages) };
+      analyses.set(messages, analysis);
+    }
+    return analysis;
   }
 
   /**
@@ -1574,7 +1844,7 @@
    * whatever came back next, and that is the live symptom of a row headed `Search files`
    * sitting over another tool's output.
    */
-  function describe(row, index) {
+  function describe(row, index, analyses) {
     const fiber = fiberOf(row);
     if (!fiber) return null;
 
@@ -1583,8 +1853,10 @@
 
     const turnMessages = turnMessagesOf(fiber);
     const messages = group.messages;
-    const resultParents = resultParentsOf(turnMessages || messages);
-    const localCount = localCountOf(turnMessages, resultParents);
+    const analysis = messageAnalysis(turnMessages || messages, analyses);
+    const resultParents = analysis.parents;
+    if (turnMessages && analysis.localCount === undefined) analysis.localCount = localCountOf(turnMessages, resultParents);
+    const localCount = turnMessages ? analysis.localCount : null;
     const request = requestOf(messages[0]);
     // A rejected result join is not positive evidence for the request's label.
     // Keep an explicit contradictory parent/result visible as an unknown row.
@@ -1733,12 +2005,12 @@
     return receipts;
   }
 
-  function callsOf(messages, codeReceipts) {
+  function callsOf(messages, codeReceipts, analyses) {
     if (!Array.isArray(messages)) return [];
     const out = [];
     const seen = new Set();
     const answered = new Set();
-    const resultParents = resultParentsOf(messages);
+    const resultParents = messageAnalysis(messages, analyses).parents;
     // Results first, so a request can say whether its own answer has arrived. `parent_id`
     // is what pairs them; position does not, and pairing by position is how a row came to
     // sit over another tool's output.
@@ -2067,7 +2339,10 @@
       // The stripped entries below carry no app identity; read it here, ids only (sightingsOf).
       for (const sighting of sightingsOf([message])) if (sightings.length < 50 && !sightings.some(prior => prior.requestId === sighting.requestId && prior.appId === sighting.appId)) sightings.push(sighting);
       const request = str(message.metadata?.request_id), cached = data?.mapping?.[id]?.message;
-      if (live && cached?.id === id && request && cached.metadata?.request_id && cached.metadata.request_id !== request) return [];
+      if (live && cached?.id === id && request && cached.metadata?.request_id && cached.metadata.request_id !== request) {
+        sightings.length = 0;
+        return [];
+      }
       const publicMessage = selected.has(id) && message.author?.role === 'assistant' && !hiddenMessage(message) &&
         message.metadata?.is_visually_hidden_reasoning_group !== true && message.metadata?.summary_type !== 'raw_cot';
       const thought = publicMessage && thoughtMessage(message) && Array.isArray(message.content.thoughts)
@@ -2298,6 +2573,53 @@
     }
     return out;
   }
+
+  /** An empty outline is a replacement, not missing evidence. Only the exact
+   * current shell's fully read public representation may clear an older one.
+   * Do not inspect the content of hidden/transient reasoning to prove absence. */
+  function shellTraceKnownEmpty(shell) {
+    if (!shellQuestion(shell) || !['complete', 'in_progress', 'working'].includes(shell.entry.turn.status)) return false;
+    let remaining = MAX_TURN_ITEMS;
+    const knownStep = (step, topLevel) => {
+      if (--remaining < 0 || !step || typeof step !== 'object') return false;
+      switch (step.type) {
+        case 'user-message':
+          return topLevel && !!(str(step.messageId) || str(step.serverMessageId));
+        case 'assistant-message':
+          // A final or a nonempty grouped public message belongs to the trace.
+          // A missing typed field is not a positive empty snapshot.
+          return !!str(step.messageId) && typeof step.content === 'string' &&
+            !(topLevel && step.phase === 'final_answer') &&
+            (topLevel || !shellItemText(step).trim() || ONLY_CONTENT_REFERENCES.test(shellItemText(step)));
+        case 'reasoning':
+          if (topLevel) return false;
+          if (step.isTransient === true) return true;
+          return ['preamble', 'thought'].includes(step.presentation) &&
+            typeof step.content === 'string' && !step.content.trim();
+        case 'mcp-tool-call':
+          return !!str(step.callId) && !!str(step.invocation?.server) && !!str(step.invocation?.tool) &&
+            !ownServerName(step.invocation.server);
+        case 'dynamic-tool-call':
+          return !!str(step.callId) && !!str(step.tool) && step.tool !== 'exec';
+        case 'generated-image':
+          return !!str(step.chatGptMessageId);
+        default:
+          return false;
+      }
+    };
+    for (const item of shell.entry.turn.items) {
+      if (item?.type !== 'chatgpt-reasoning-group') {
+        if (!knownStep(item, true)) return false;
+        continue;
+      }
+      if (--remaining < 0 || !Array.isArray(item.items)) return false;
+      if (item.reasoningRecap?.type === 'hide_all') continue;
+      if (!item.items.every(step => knownStep(step, false))) return false;
+      if (item.activeReasoning && item.activeReasoning.completed !== true &&
+          !knownStep(item.activeReasoning, false)) return false;
+    }
+    return true;
+  }
   /** Translate only publicly identified items in the mounted exchange. Missing item ids
    * stay missing; a stopped turn does not manufacture replies to its tool calls. */
   /**
@@ -2497,7 +2819,7 @@
     return false;
   }
 
-  function turnsOf(scanToken) {
+  function turnsOf(scanToken, analyses) {
     const out = [];
     let sections;
     try {
@@ -2522,6 +2844,8 @@
     const desiredFirstStamps = new Map();
     const desiredThoughtStamps = new Map();
     const desiredImageStamps = new Map();
+    const desiredRunningStamps = new Map();
+    const desiredTemporaryStamps = new Map();
     const groups = [];
     for (let at = 0; at < sections.length; at++) {
       const section = sections[at];
@@ -2577,7 +2901,7 @@
           message.author.role === 'assistant' && message.recipient === 'functions.exec').slice(0, MAX_CALLS)
           .map(message => ({ messageId: str(message.id), requestId: str(message.metadata && message.metadata.request_id),
             answered: codeReceipts.get(message.id) === true }));
-        const legacyCalls = shell ? shell.calls : callsOf(messages, codeReceipts);
+        const legacyCalls = shell ? shell.calls : callsOf(messages, codeReceipts, analyses);
         const calls = legacyCalls.length ? legacyCalls : group.search ? viewCallsOf(fiber) : legacyCalls;
         const queries = shell ? shellQueries(fiber) : [];
         const conversation = shell ? shellConversation(queries, shell.entry.conversationId, conversationEvidenceOf(fiber)) : conversationEvidenceOf(fiber);
@@ -2616,6 +2940,11 @@
           !shell.entry.turn.items.some(item => item?.type === 'assistant-message' && item.phase === 'final_answer') &&
           shell.images.size === 0;
         const trace = shell ? shellTurnTrace(shell) : [];
+        const emptyTrace = shell && !trace.length && messagesComplete && !turnBudget.truncated &&
+          !conversation.conflict && !!conversation.conversationId &&
+          /(?:^|\/)c\/([^/]+)\/?$/.exec(location.pathname)?.[1] === conversation.conversationId &&
+          renderedMessages.some(message => message.role === 'user' && message.rawMessageId === shellQuestion(shell)) &&
+          shellTraceKnownEmpty(shell);
         // The shell supplies the completed final item's own exact message id,
         // without the classic thought-parent/timestamp tuple. Preserve that
         // identity for handoff capture; streaming and cancelled items stay weak.
@@ -2647,7 +2976,7 @@
           activities,
           thoughtNotifications: nativeActivities.notifications,
           images: generatedImages,
-          ...(trace.length ? { trace } : {}),
+          ...(trace.length || emptyTrace ? { trace } : {}),
           ...(shellQuestion(shell) ? { question: shellQuestion(shell) } : {})
         };
         // The isolated-world renderer needs to know which visible section this exact Fiber
@@ -2683,8 +3012,7 @@
               shell.entry.turn.status === 'in_progress') desiredFirstStamps.set(section, `${scanToken}:${index}`);
           // Busy hint only, never a completion receipt or a Stop action target.
           const running = shell.entry.turn.status === 'in_progress' ? location.pathname : null;
-          if (running && section.getAttribute('data-clf-shell-running') !== running) section.setAttribute('data-clf-shell-running', running);
-          else if (!running) section.removeAttribute('data-clf-shell-running');
+          if (running) desiredRunningStamps.set(section, running);
           /*
            * Whether this is a temporary chat, said by the page's own state rather than read off
            * an icon.
@@ -2701,8 +3029,7 @@
            * stamp at all, so the glyph remains the proof where React says nothing.
            */
           const temporary = shell.entry.isTemporaryChat === true ? location.pathname : null;
-          if (temporary && section.getAttribute('data-clf-temporary-chat') !== temporary) section.setAttribute('data-clf-temporary-chat', temporary);
-          else if (!temporary) section.removeAttribute('data-clf-temporary-chat');
+          if (temporary) desiredTemporaryStamps.set(section, temporary);
         }
         if (!conversation.conflict) for (const [node, id] of exactAnchors) {
           desiredMessageStamps.set(node, `${scanToken}:${index}:${encodeURIComponent(id)}`);
@@ -2725,66 +3052,44 @@
       // content.js will simply leave local turn ownership unset when the page turn id is null.
       if (entry) out.push(entry);
     }
-    const cleanupSections = new Set();
-    try {
-      for (const section of document.querySelectorAll(`${LEGACY_TURN_SECTION}, ${SHELL_TURN}, ${SEARCH_TURN_UNIT}, [data-clf-fiber-turn]`)) cleanupSections.add(section);
-    } catch { for (const section of sections) cleanupSections.add(section); }
-    for (const group of groups) for (const section of group.sections) cleanupSections.add(section);
-    for (const section of cleanupSections) {
+    const desiredImageSources = new Map();
+    for (const node of desiredImageStamps.keys()) {
       try {
-        if (!section || !section.getAttribute) continue;
-        for (const node of section.querySelectorAll(`[data-clf-fiber-message], [data-content-search-unit-key], [data-markdown-text-style="assistant-message"], ${MARKDOWN}`)) {
-          const wantedMessage = desiredMessageStamps.get(node);
-          const currentMessage = node.getAttribute('data-clf-fiber-message');
-          if (wantedMessage === undefined) {
-            if (currentMessage !== null) node.removeAttribute('data-clf-fiber-message');
-          } else if (currentMessage !== wantedMessage) node.setAttribute('data-clf-fiber-message', wantedMessage);
-        }
-        for (const node of section.querySelectorAll(`${TOOL}, [data-clf-fiber-thought]`)) {
-          const wantedThought = desiredThoughtStamps.get(node);
-          const currentThought = node.getAttribute('data-clf-fiber-thought');
-          if (wantedThought === undefined) {
-            if (currentThought !== null) node.removeAttribute('data-clf-fiber-thought');
-          } else if (currentThought !== wantedThought) node.setAttribute('data-clf-fiber-thought', wantedThought);
-        }
-        for (const node of section.querySelectorAll(`${GENERATED_IMAGE}, [data-clf-fiber-image]`)) {
-          const wantedImage = desiredImageStamps.get(node);
-          const currentImage = node.getAttribute('data-clf-fiber-image');
-          if (wantedImage === undefined) {
-            if (currentImage !== null) node.removeAttribute('data-clf-fiber-image');
-          } else if (currentImage !== wantedImage) node.setAttribute('data-clf-fiber-image', wantedImage);
-          const blobSource = wantedImage !== undefined && (node.currentSrc || node.src)?.startsWith('blob:')
-            ? node.currentSrc || node.src : null;
-          if (blobSource === null) node.removeAttribute('data-clf-fiber-image-source');
-          else if (node.getAttribute('data-clf-fiber-image-source') !== blobSource)
-            node.setAttribute('data-clf-fiber-image-source', blobSource);
-        }
-        if (!desiredTurnStamps.has(section)) {
-          section.removeAttribute('data-clf-shell-running');
-          section.removeAttribute('data-clf-temporary-chat');
-        }
-        const wantedUser = desiredUserStamps.get(section);
-        const currentUser = section.getAttribute('data-clf-fiber-user');
-        if (wantedUser === undefined) {
-          if (currentUser !== null) section.removeAttribute('data-clf-fiber-user');
-        } else if (currentUser !== wantedUser) section.setAttribute('data-clf-fiber-user', wantedUser);
-        const wantedFirst = desiredFirstStamps.get(section);
-        const currentFirst = section.getAttribute('data-clf-fiber-first');
-        if (wantedFirst === undefined) {
-          if (currentFirst !== null) section.removeAttribute('data-clf-fiber-first');
-        } else if (currentFirst !== wantedFirst) section.setAttribute('data-clf-fiber-first', wantedFirst);
-        for (const stamped of [section, ...section.querySelectorAll('[data-content-search-unit-key], [data-chatgpt-search-unit-key]')]) {
-          const wanted = desiredTurnStamps.get(stamped);
-          const current = stamped.getAttribute('data-clf-fiber-turn');
-          if (wanted === undefined) {
-            if (current !== null && stamped.removeAttribute) stamped.removeAttribute('data-clf-fiber-turn');
-          } else if (current !== wanted && stamped.setAttribute) {
-            stamped.setAttribute('data-clf-fiber-turn', wanted);
-          }
-        }
-      } catch {
-        // One hostile/stale DOM node must not cost the remaining turns their evidence.
+        const source = node.currentSrc || node.src;
+        if (source?.startsWith('blob:')) desiredImageSources.set(node, source);
+      } catch { /* The image stamp is still valid without a blob source. */ }
+    }
+    // Exact anchors were already discovered while reading the bounded turn set.
+    // Only nodes carrying our old attributes can need cleanup; searching every
+    // historical section for native Markdown, tool rows and images repeats that work.
+    const stamps = [
+      ['data-clf-fiber-message', desiredMessageStamps], ['data-clf-fiber-thought', desiredThoughtStamps],
+      ['data-clf-fiber-image', desiredImageStamps], ['data-clf-fiber-image-source', desiredImageSources],
+      ['data-clf-fiber-user', desiredUserStamps], ['data-clf-fiber-first', desiredFirstStamps],
+      ['data-clf-fiber-turn', desiredTurnStamps], ['data-clf-shell-running', desiredRunningStamps],
+      ['data-clf-temporary-chat', desiredTemporaryStamps]
+    ];
+    const ownedStampSelector = stamps.map(([attribute]) => `[${attribute}]`).join(',');
+    const clearStale = node => {
+      for (const [attribute, desired] of stamps) {
+        try { if (!desired.has(node) && node.hasAttribute(attribute)) node.removeAttribute(attribute); }
+        catch { /* A stale node cannot prevent cleanup of other attributes. */ }
       }
+    };
+    try {
+      for (const node of document.querySelectorAll(ownedStampSelector)) clearStale(node);
+    } catch {
+      // Preserve the section-local recovery when a document query fails. In
+      // particular, running/temporary hints are route-stamped, not scan-stamped.
+      for (const group of groups) for (const section of group.sections) {
+        clearStale(section);
+        try { for (const node of section.querySelectorAll(ownedStampSelector)) clearStale(node); }
+        catch { /* An unreadable section cannot stop the other sections. */ }
+      }
+    }
+    for (const [attribute, desired] of stamps) for (const [node, value] of desired) {
+      try { if (node.getAttribute(attribute) !== value) node.setAttribute(attribute, value); }
+      catch { /* A missing stamp leaves its descriptor unusable to the reader. */ }
     }
     return out;
   }
@@ -2806,15 +3111,17 @@
     // A stamp from scan N is therefore unusable against descriptors from scan N+1 even when
     // React leaves the old DOM node mounted and both scans happen to use index 0.
     const scanToken = nonce;
+    const analyses = new WeakMap();
     const rows = [];
     let turns = [];
     let scanOk = true;
     let found;
+    let staleRows;
     try {
       // Inspect existing native tool containers, never translated control labels.
       // The row-local Fiber group is the authority; built-in tools fail describe().
       found = [...document.querySelectorAll(TOOL)].filter(row => !row.closest(OWN_SURFACES));
-      for (const old of document.querySelectorAll(CONNECTOR)) old.removeAttribute('data-clf-fiber');
+      staleRows = new Set(document.querySelectorAll(CONNECTOR));
     } catch {
       return post({ source: REPLY, nonce, scanToken, v: VERSION, scanOk: false, rows: [], turns }, location.origin);
     }
@@ -2823,13 +3130,17 @@
       const row = found[index];
       let descriptor = null;
       try {
-        descriptor = describe(row, index);
+        descriptor = describe(row, index, analyses);
       } catch {
         // One unreadable row must not cost the rest of the page its labels.
         descriptor = null;
       }
       try {
-        if (descriptor) row.setAttribute('data-clf-fiber', `${scanToken}:${index}`);
+        if (descriptor) {
+          const stamp = `${scanToken}:${index}`;
+          if (row.getAttribute('data-clf-fiber') !== stamp) row.setAttribute('data-clf-fiber', stamp);
+          staleRows.delete(row);
+        }
       } catch {
         // If the page will not take the marker, the descriptor is unusable: drop it
         // rather than let the other side match it to a row by position.
@@ -2837,9 +3148,12 @@
       }
       if (descriptor) rows.push(descriptor);
     }
+    for (const old of staleRows) {
+      try { old.removeAttribute('data-clf-fiber'); } catch { /* Old tokens cannot name this scan. */ }
+    }
     // Row stamps must exist before native activity projection excludes connectors.
     try {
-      turns = turnsOf(scanToken);
+      turns = turnsOf(scanToken, analyses);
     } catch {
       turns = [];
       scanOk = false;
@@ -2876,7 +3190,7 @@
 
   /** Picker data is account-evaluated state, never a scraped English announcement.
    * Copy only selection metadata; no conversation, account object or callbacks cross worlds. */
-  function pickerSnapshot() {
+  function pickerSnapshot(why) {
     // The closed native trigger retains the same picker owner. Passive recording
     // must not depend on discovery opening its portal first.
     const form = document.querySelector('#prompt-textarea, form[data-chatgpt-composer] [contenteditable="true"][role="textbox"]')?.closest('form');
@@ -2897,7 +3211,9 @@
     const fallback = native.length === 1 ? native[0] : triggers.length === 1 ? triggers[0] : null;
     const node = document.querySelector('[data-testid="composer-intelligence-picker-content"], [data-model-picker-view]') || identified?.node || fallback;
     let state = null;
-    try { state = identified?.picker || readPickerSnapshot(node); } catch { /* Unknown state invalidates prior proof. */ }
+    try { state = identified?.picker || readPickerSnapshot(node, why); } catch { if (why) why.reason = 'no-owner'; /* Unknown state invalidates prior proof. */ }
+    // No picker button and no mounted picker: a Free account, the Work surface or a page still mounting, not a changed shape.
+    if (!state && why && !triggers.length && !node) why.reason = 'no-trigger';
     const selected = state ? state.choices.find(choice => choice.bucket === state.currentBucket && choice.available)
       : (node && node === fallback ? closedPickerSelection(node) : null);
     const provenTrigger = identified?.node || (selected && node === fallback ? fallback : null);
@@ -2958,7 +3274,12 @@
   const PICKER_MAX_VERSIONS = 48, PICKER_MAX_CHOICES = 48;
   /** The slider's own lane order, unreadable lanes included (#1905): each one still takes an arrow key. */
   const nativeLanes = lanes => lanes.length <= PICKER_MAX_CHOICES && lanes.every(Number.isInteger) && new Set(lanes).size === lanes.length ? { lanes } : {};
-  function readPickerSnapshot(node) {
+  /** Why a picker read came back empty: a closed set, never a label or a value from the page (the drift canary). */
+  const PICKER_REASONS = ['no-trigger', 'no-owner', 'no-models-data', 'over-bounds', 'no-version', 'no-choice', 'no-current', 'selection-mismatch'];
+  function readPickerSnapshot(node, why) {
+    // `why` is optional: callers that only test for null keep working unchanged.
+    const miss = reason => { if (why) why.reason = reason; return null; };
+    let sawState = false;
     let fiber = node && fiberOf(node);
     for (let up = 0; fiber && up < MAX_CLIMB; up++, fiber = fiber.return) {
       // The September composer retains the unmounted menu as dropdownContent.
@@ -2966,8 +3287,8 @@
       const owner = fiber.memoizedProps;
       const props = owner?.composerIntelligencePickerState ? owner : owner?.dropdownContent?.props;
       const state = props?.composerIntelligencePickerState, data = props?.modelsData;
-      if (!state || !Array.isArray(data?.versions)) continue;
-      if (data.versions.length > PICKER_MAX_VERSIONS || !Array.isArray(state.bucketSelections) || state.bucketSelections.length > PICKER_MAX_CHOICES) return null;
+      if (!state || !Array.isArray(data?.versions)) { if (state) sawState = true; continue; }
+      if (data.versions.length > PICKER_MAX_VERSIONS || !Array.isArray(state.bucketSelections) || state.bucketSelections.length > PICKER_MAX_CHOICES) return miss('over-bounds');
       const id = value => typeof value === 'string' && /^[a-zA-Z0-9._-]{1,80}$/.test(value) ? value : null;
       // Native version groups may have spaces; execution slugs retain their strict contract.
       const groupId = value => typeof value === 'string' && value.length <= 80 && /^[\p{L}\p{N}._: -]+$/u.test(value) && value.trim() === value && value.trim() ? value : null;
@@ -2992,16 +3313,16 @@
         .filter(v => v.id && v.label);
       const readable = choices.filter(c => Number.isInteger(c.bucket) && c.id && c.label && c.effort);
       choices.splice(0, choices.length, ...readable);
-      if (!versions.length || !choices.length ||
-          new Set(versions.map(v => v.id)).size !== versions.length || new Set(choices.map(c => c.bucket)).size !== choices.length) return null;
+      if (!versions.length || new Set(versions.map(v => v.id)).size !== versions.length) return miss('no-version');
+      if (!choices.length || new Set(choices.map(c => c.bucket)).size !== choices.length) return miss('no-choice');
       const version = groupId(state.selectedVersionEntry?.id), currentBucket = state.currentBucket;
-      if (!versions.some(v => v.id === version) || !choices.some(c => c.bucket === currentBucket)) return null;
+      if (!versions.some(v => v.id === version) || !choices.some(c => c.bucket === currentBucket)) return miss('no-current');
       const selected = state.currentSelection;
       const chosen = choices.find(c => c.bucket === currentBucket);
-      if (selected?.modelSlug !== chosen.id || effortOf(selected) !== chosen.effort) return null;
+      if (selected?.modelSlug !== chosen.id || effortOf(selected) !== chosen.effort) return miss('selection-mismatch');
       return { version, currentBucket, versions, choices, ...lanes };
     }
-    return null;
+    return miss(sawState ? 'no-models-data' : 'no-owner');
   }
 
   /** @ehkogh/#318: the shell's evaluated powers normalize into the existing picker
@@ -3075,13 +3396,25 @@
    * projected JSON at 300,000 characters.
    */
   const PLUGIN_SCHEMA_READ_BYTES = 900000;
+  // A dense numeric array can fit the 250,000-byte publication limit with
+  // many more than 20,000 nodes. Only external Plugins get this read budget;
+  // the downstream 300,000-character and 257-tool limits remain unchanged.
+  const pluginSchemaBudget = externalPlugins => ({
+    bytes: PLUGIN_SCHEMA_READ_BYTES,
+    nodes: externalPlugins ? 150000 : 20000,
+    externalPlugins
+  });
 
   function copySchema(value, budget, depth = 0) {
     if (depth > 32 || --budget.nodes < 0) throw new Error('schema_bound');
     const spend = bytes => { budget.bytes -= bytes; if (budget.bytes < 0) throw new Error('schema_bound'); };
     if (value === null) { spend(4); return null; }
     if (typeof value === 'string') { spend(value.length * 3 + 2); return value; }
-    if (typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) { spend(32); return value; }
+    if (typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) {
+      // Only a finite number or boolean reaches this branch. Its primitive
+      // string length is its JSON length, without serializing a page object.
+      spend(budget.externalPlugins ? String(value).length : 32); return value;
+    }
     if (!value || typeof value !== 'object') throw new Error('schema_shape');
     if (Array.isArray(value)) {
       if (value.length > budget.nodes) throw new Error('schema_bound');
@@ -3142,7 +3475,7 @@
     // (Windows Desktop 24 in 2.1.44, which the old bound of 16 refused, #1763); Plugins holds every
     // enabled external plugin's tools. A test keeps 64 above what Core and Desktop declare.
     if ((!connector.actions.length && !externalPlugins) || connector.actions.length > (externalPlugins ? 257 : 64)) return null;
-    const budget = { bytes: PLUGIN_SCHEMA_READ_BYTES, nodes: 20000 };
+    const budget = pluginSchemaBudget(externalPlugins);
     // Measured 2026-09-27: this page sends `description_model: ""` rather than null, so `??`
     // read every declaration as empty and no refresh could ever match the published schema.
     const tools = connector.actions.map(action => ({ name: action.name, description: copySchema(action.description_model || action.description, budget), inputSchema: copySchema(action.params, budget) }));
@@ -3188,7 +3521,7 @@
         observedActions = props.actions;
         const externalPlugins = pluginsConnectorApp(props.connector.name, props.connector.id);
         if ((!props.actions.length && !externalPlugins) || props.actions.length > (externalPlugins ? 257 : 64) || typeof props.connector.name !== 'string') return null;
-        const budget = { bytes: PLUGIN_SCHEMA_READ_BYTES, nodes: 20000 };
+        const budget = pluginSchemaBudget(externalPlugins);
         const tools = props.actions.map(action => ({ name: action.name, description: copySchema(action.description_model ?? action.description, budget), inputSchema: copySchema(action.params, budget) }));
         if (tools.some(tool => !NAME.test(tool.name) || typeof tool.description !== 'string' || !tool.inputSchema || tool.inputSchema.type !== 'object') ||
             new Set(tools.map(tool => tool.name)).size !== tools.length) return null;
@@ -3387,15 +3720,19 @@
       return;
     }
     if (data.source === 'clf-plugin-ask') {
-      let plugin = null;
-      try { plugin = pluginSnapshot(data.refresh); } catch { /* Unrecognized installed settings. */ }
-      post({ source: 'clf-plugin-reply', nonce, v: 1, plugin }, location.origin);
+      let plugin = null, diagnostic = null;
+      try { plugin = pluginSnapshot(data.refresh); } catch (error) {
+        if (['schema_bound', 'schema_shape', 'schema_accessor'].includes(error?.message)) diagnostic = error.message;
+      }
+      post({ source: 'clf-plugin-reply', nonce, v: 1, plugin, ...(diagnostic ? { diagnostic } : {}) }, location.origin);
       return;
     }
     if (data.source === 'clf-picker-ask') {
       let picker = null;
-      try { picker = pickerSnapshot(); } catch { /* Unknown provider shape fails closed. */ }
-      post({ source: 'clf-picker-reply', nonce, v: 1, picker }, location.origin);
+      const why = {};
+      try { picker = pickerSnapshot(why); } catch { /* Unknown provider shape fails closed. */ }
+      // The reason is one word of a closed set and travels only when the read came back empty.
+      post({ source: 'clf-picker-reply', nonce, v: 1, picker, ...(!picker && PICKER_REASONS.includes(why.reason) ? { reason: why.reason } : {}) }, location.origin);
       return;
     }
     try {

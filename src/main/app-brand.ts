@@ -1,6 +1,7 @@
 import { app, Menu, type BrowserWindow } from 'electron';
 import { APP_DISPLAY_NAME } from '../shared/app-brand-name.js';
 import { mainText } from './main-texts.js';
+import { getDisplayVersion } from './version.js';
 
 // The only development/production decision for display branding. Never change app.name:
 // Electron uses that identity for the existing userData path and native integration.
@@ -13,7 +14,7 @@ export const appBrand = {
 
 export function refreshNativeBrand(window: BrowserWindow | null): void {
   const applicationName = mainText(appBrand.displayName);
-  app.setAboutPanelOptions({ applicationName, applicationVersion: app.getVersion() });
+  app.setAboutPanelOptions({ applicationName, applicationVersion: getDisplayVersion() });
   if (window && !window.isDestroyed()) window.setTitle(applicationName);
   // Preserve native app-menu identity (Electron in checkout builds), roles and shortcuts.
   // macOS ignores a custom first-menu label: distinguish dev via the About item instead.

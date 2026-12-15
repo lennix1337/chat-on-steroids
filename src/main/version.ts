@@ -12,7 +12,33 @@
  * extension does nothing" into a diagnosable mismatch.
  */
 
-export const APP_VERSION = '2.1.59';
+import { app } from 'electron';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { formatDisplayVersion, parseLocalBuild, type LocalBuild } from '../shared/local-version.js';
+
+export const APP_VERSION = '2.1.60';
+
+let localBuild: LocalBuild | null | undefined;
+
+/** Read only the installed package's immutable metadata. Never infer a revision from userData or env. */
+export function getLocalBuild(): LocalBuild | null {
+  if (!app.isPackaged) return null;
+  if (localBuild === undefined) {
+    try {
+      const manifest = JSON.parse(readFileSync(path.join(app.getAppPath(), 'package.json'), 'utf8'));
+      localBuild = manifest.version === APP_VERSION && app.getVersion() === APP_VERSION
+        ? parseLocalBuild(manifest.cosLocalBuild, APP_VERSION) : null;
+    } catch {
+      localBuild = null;
+    }
+  }
+  return localBuild;
+}
+
+export function getDisplayVersion(): string {
+  return formatDisplayVersion(app.getVersion(), getLocalBuild());
+}
 
 /**
  * Standalone extension recovery must stay on the app's own release. Using GitHub's moving

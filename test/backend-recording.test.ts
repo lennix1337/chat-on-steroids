@@ -167,6 +167,162 @@ it('reopened activity hydrates once and subsequent polls reuse the bounded commi
   expect(spy).not.toHaveBeenCalled();
 });
 
+it('cold transcript and recent history each read a canonical shard only once', async () => {
+  const session = await createSession({ conversationId: 'conv-cold-single-snapshot' });
+  for (let i = 0; i < 12; i++) await upsertMessageEvent(session.id, {
+    kind: 'user_message', source: 'extension', time: i, messageId: `q-${i}`,
+    message: { text: `q-${i}`, chars: `q-${i}`.length, truncated: false }
+  });
+  await appendEvent(session.id, { kind: 'progress', source: 'app', time: 20, message: { text: 'work', chars: 4, truncated: false } });
+  const expected = await readEvents(session.id);
+  await flushSessions(); resetSessionStoreForTests();
+  const spy = vi.spyOn(fs, 'readFile');
+  const shardReads = () => spy.mock.calls.map(([file]) => String(file)).filter(file => file.includes(`${path.sep}messages${path.sep}`) && file.endsWith('.json'));
+  expect(await readEvents(session.id)).toEqual(expected);
+  expect(shardReads()).toHaveLength(12);
+  expect(new Set(shardReads()).size).toBe(12);
+  spy.mockClear();
+  expect(await readRecentEvents(session.id, 30)).toEqual(expected);
+  expect(shardReads()).toHaveLength(12);
+  expect(new Set(shardReads()).size).toBe(12);
+  spy.mockClear();
+  expect(await readRecentEvents(session.id, 30, { kinds: ['progress'] })).toEqual(expected.filter(event => event.kind === 'progress'));
+  expect(shardReads()).toHaveLength(12);
+});
+
+it('cold canonical-only history remains recoverable without either metadata checkpoint', async () => {
+  const session = await createSession({ conversationId: 'conv-canonical-only-recovery' });
+  await upsertMessageEvent(session.id, { kind: 'user_message', source: 'extension', time: 1, messageId: 'only-question',
+    message: { text: 'question', chars: 8, truncated: false } });
+  const expected = await readEvents(session.id);
+  await flushSessions(); resetSessionStoreForTests();
+  const folder = path.join(dir, 'sessions', session.id);
+  await fs.rm(path.join(folder, 'meta.json'), { force: true });
+  await fs.rm(path.join(folder, 'meta.backup.json'), { force: true });
+  expect(await readRecentEvents(session.id, 10)).toEqual(expected);
+  await fs.rm(path.join(folder, 'meta.json'), { force: true });
+  await fs.rm(path.join(folder, 'meta.backup.json'), { force: true });
+  expect(await readEvents(session.id)).toEqual(expected);
+});
+
+it('activity deltas do not sort retained history when only one row changed or nothing changed', async () => {
+  const session = await createSession({ conversationId: 'conv-delta-sort' });
+  const message = { time: 1, source: 'extension' as const, kind: 'user_message' as const, messageId: 'resume', message: { text: '[[CLF-RESUME:abcdefghijklmnop]]\nhello', chars: 38, truncated: false } };
+  const original = await upsertMessageEvent(session.id, message);
+  for (let i = 0; i < 64; i++) await appendEvent(session.id, { kind: 'progress', source: 'app', time: i + 2, message: { text: 'work', chars: 4, truncated: false } });
+  const initial = await readActivityEvents(session.id, 0);
+  const cursor = Math.max(...initial.events.map(event => event.seq)) + 1;
+  const revised = await upsertMessageEvent(session.id, { ...message, message: { ...message.message, text: message.message.text + ' revised' } });
+  const sorter = vi.spyOn(Array.prototype, 'sort');
+  let delta: Awaited<ReturnType<typeof readActivityEvents>>;
+  let empty: Awaited<ReturnType<typeof readActivityEvents>>;
+  let largest: number;
+  try {
+    delta = await readActivityEvents(session.id, cursor);
+    empty = await readActivityEvents(session.id, revised.event.seq + 1);
+    largest = Math.max(0, ...sorter.mock.contexts.map(value => Array.isArray(value) ? value.length : 0));
+  } finally { sorter.mockRestore(); }
+  expect(delta.events.map(event => event.seq)).toEqual([revised.event.seq]);
+  expect(empty.events).toEqual([]);
+  expect(empty.resumeBoundary).toBe(original.event.seq);
+  expect(empty.openingUserMessage?.seq).toBe(revised.event.seq);
+  expect(empty.resumeUserMessage?.seq).toBe(revised.event.seq);
+  expect(largest).toBeLessThan(64);
+});
+
+it('indexed activity visits no retained rows on repeated idle and one-row owned deltas', async () => {
+  const session = await createSession({ conversationId: 'conv-indexed-delta' });
+  const user = { time: 1, source: 'extension' as const, kind: 'user_message' as const, messageId: 'resume', message: { text: '[[CLF-RESUME:abcdefghijklmnop]]\nhello', chars: 38, truncated: false } };
+  const original = await upsertMessageEvent(session.id, user);
+  await appendEvent(session.id, { kind: 'turn_start', source: 'extension', time: 2, turnId: 'owned' });
+  const old = await appendEvent(session.id, { kind: 'progress', source: 'app', time: 3, turnId: 'owned', message: { text: 'old', chars: 3, truncated: false } });
+  for (let i = 0; i < 100; i++) await appendEvent(session.id, { kind: 'progress', source: 'app', time: i + 4, turnId: 'owned', message: { text: 'work', chars: 4, truncated: false } });
+  for (let i = 0; i < 24; i++) await upsertMessageEvent(session.id, { ...user, messageId: `q-${i}`, message: { text: `q-${i}`, chars: 4, truncated: false } });
+  const initial = await readActivityEvents(session.id, 0);
+  const cursor = Math.max(...initial.events.map(row => row.seq)) + 1;
+  const oldSeq = old.seq;
+  let oldVisits = 0, canonicalVisits = 0;
+  Object.defineProperty(old, 'seq', { configurable: true, enumerable: true, get: () => { oldVisits++; return oldSeq; } });
+  const values = Map.prototype.values;
+  const scan = vi.spyOn(Map.prototype, 'values').mockImplementation(function (this: Map<unknown, unknown>) {
+    const iterator = values.call(this);
+    if (this.has('user_message\u0000resume')) {
+      const next = iterator.next.bind(iterator);
+      iterator.next = () => { const result = next(); if (!result.done) canonicalVisits++; return result; };
+    }
+    return iterator;
+  });
+  try {
+    for (let i = 0; i < 20; i++) expect((await readActivityEvents(session.id, cursor)).events).toEqual([]);
+    const next = await appendEvent(session.id, { kind: 'progress', source: 'app', time: 200, turnId: 'owned', message: { text: 'new', chars: 3, truncated: false } });
+    for (let i = 0; i < 20; i++) {
+      const page = await readActivityEvents(session.id, cursor);
+      expect(page.events.map(row => row.seq)).toEqual([next.seq]);
+      expect(page.resumeBoundary).toBe(original.event.seq);
+    }
+    expect(oldVisits).toBe(0);
+    expect(canonicalVisits).toBe(0);
+  } finally {
+    scan.mockRestore();
+    Object.defineProperty(old, 'seq', { value: oldSeq, writable: true, enumerable: true, configurable: true });
+  }
+  // Multiple revisions after the cursor deliver only the current canonical revision, even
+  // when a one-row page must skip superseded receipts before finding its first result.
+  const first = await upsertMessageEvent(session.id, { ...user, message: { text: 'intermediate', chars: 12, truncated: false } });
+  const final = await upsertMessageEvent(session.id, { ...user, message: { ...user.message, text: user.message.text + ' revised' } });
+  const page = await readActivityEvents(session.id, first.event.seq, 1);
+  expect(page.events.map(row => row.seq)).toEqual([final.event.seq]);
+  expect(page.resumeBoundary).toBe(original.event.seq);
+  expect(page.resumeUserMessage?.seq).toBe(final.event.seq);
+  await flushSessions(); resetSessionStoreForTests();
+  expect(await readActivityEvents(session.id, first.event.seq, 1)).toEqual(page);
+});
+
+it('activity change ring wraps without retaining evicted legacy user anchors or skipping the current cursor', async () => {
+  const session = await createSession({ conversationId: 'conv-index-wrap' });
+  const opening = await appendEvent(session.id, { kind: 'user_message', source: 'extension', time: 1,
+    messageId: 'legacy', message: { text: 'legacy opening', chars: 14, truncated: false } });
+  expect((await readActivityEvents(session.id, 0)).openingUserMessage?.seq).toBe(opening.seq);
+  // Real durable appends, rather than a synthetic mutation of the store's private index.
+  for (let i = 0; i < 4098; i++) await appendEvent(session.id, { kind: 'progress', source: 'app', time: i + 2,
+    message: { text: 'work', chars: 4, truncated: false } });
+  const latest = await upsertMessageEvent(session.id, { kind: 'user_message', source: 'extension', time: 5000,
+    messageId: 'new', message: { text: 'new opening', chars: 11, truncated: false } });
+  const delta = await readActivityEvents(session.id, latest.event.seq - 2, 2);
+  expect(delta.reset).toBe(false);
+  expect(delta.events.map(row => row.seq)).toEqual([latest.event.seq - 2, latest.event.seq - 1]);
+  expect(delta.openingUserMessage?.seq).toBe(latest.event.seq);
+  const next = await readActivityEvents(session.id, latest.event.seq, 1);
+  expect(next.events.map(row => row.seq)).toEqual([latest.event.seq]);
+  // A canonical revision consumes a ring slot but not a journal tail slot. The oldest
+  // covered journal cursor therefore lies just before the receipt ring, with no reset.
+  const gapCursor = latest.event.seq - 4096;
+  const gap = await readActivityEvents(session.id, gapCursor, 1);
+  expect(gap.reset).toBe(false);
+  expect(gap.events.map(row => row.seq)).toEqual([gapCursor]);
+  const stale = await readActivityEvents(session.id, opening.seq, 2);
+  expect(stale.reset).toBe(true);
+  expect(stale.events.map(row => row.seq)).toEqual([latest.event.seq - 1, latest.event.seq]);
+}, 60_000);
+
+it('a rejected durable append never enters the activity change index', async () => {
+  const session = await createSession({ conversationId: 'conv-index-failed-append' });
+  const first = await appendEvent(session.id, { kind: 'progress', source: 'app', time: 1,
+    message: { text: 'first', chars: 5, truncated: false } });
+  await readActivityEvents(session.id, 0);
+  const cursor = first.seq + 1;
+  const append = vi.spyOn(fs, 'appendFile').mockRejectedValueOnce(Object.assign(new Error('locked'), { code: 'EBUSY' }));
+  try {
+    await expect(appendEvent(session.id, { kind: 'progress', source: 'app', time: 2,
+      message: { text: 'failed', chars: 6, truncated: false } })).rejects.toThrow('locked');
+  } finally { append.mockRestore(); }
+  expect((await readActivityEvents(session.id, cursor)).events).toEqual([]);
+  const committed = await appendEvent(session.id, { kind: 'progress', source: 'app', time: 3,
+    message: { text: 'committed', chars: 9, truncated: false } });
+  expect(committed.seq).toBe(cursor);
+  expect((await readActivityEvents(session.id, cursor)).events).toEqual([expect.objectContaining(committed)]);
+});
+
 it('an old canonical message cannot hide a gap before a byte-bounded cold journal tail', async () => {
   const session = await createSession({ conversationId: 'conv-byte-tail' });
   await upsertMessageEvent(session.id, { time: 1, source: 'extension', kind: 'user_message', messageId: 'old', message: { text: 'old', chars: 3, truncated: false } });

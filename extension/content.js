@@ -415,6 +415,8 @@
   const seenErrors = new WeakMap();
   /** The generation an error node was first seen in, so an old banner cannot fail a later turn. */
   const errorFirstSeen = new WeakMap();
+  /** The navigation epoch in which each standing notice card was first seen (#2284). */
+  const noticeSeenInEpoch = new WeakMap();
   /** The last label sent for each identified ChatGPT-native tool row of this generation. */
   const pageToolsReported = new Map();
   /** The last round outline sent for each local turn, newest last (`turnTraceOf`). */
@@ -1300,6 +1302,7 @@
   /** Set while a specific goal is being saved or its opening message written. */
   let objectiveBusy = false;
   let objectiveStopTask = null;
+  let objectiveSaveOwner = null;
   /** The last specific-goal failure, in the app's words, until the next attempt replaces it. */
   let objectiveError = '';
   /**
@@ -1380,6 +1383,16 @@
   function later(fn, ms) {
     const id = ++hopSeq;
     hopQueue.set(id, fn);
+    // A native wake already supplies an event-loop turn. Do not put it
+    // behind Chrome's background timer budget, even for a zero delay.
+    if (ms === 0) {
+      queueMicrotask(() => {
+        if (!hopQueue.has(id)) return;
+        hopQueue.delete(id);
+        fn();
+      });
+      return id;
+    }
     setTimeout(() => {
       if (!hopQueue.has(id)) return;
       if (hop) {
@@ -1432,12 +1445,23 @@
     return entry;
   }
 
+  // Only a pressure eviction, not a successful custody transfer or a superseded
+  // revision, makes an optional presentation eligible for the next native scan.
+  function forgetDroppedPresentation(entry) {
+    if (!entry || queueEpochs.get(entry) !== epoch || entry.conversationId !== conversationId ||
+        entry.agent !== agent || entry.agentCommandId !== agentCommandId || entry.event.docId !== RUN_ID) return;
+    const event = entry.event;
+    const cache = event.kind === 'assistant_presentation' ? presentationReported : event.kind === 'turn_trace' ? tracesReported : null;
+    const key = event.kind === 'assistant_presentation' ? event.messageId : event.turnId;
+    if (cache && cache.get(key)?.docSeq === event.docSeq) cache.delete(key);
+  }
+
   const finalObservation = (event) => event?.final === true || event?.state === 'final';
 
   /** A later streaming revision cannot replace a terminal or cross an ownership/lifecycle boundary. */
   function supersededQueueIndex(queued) {
     const event = queued.event;
-    const assistant = event.kind === 'assistant_message' && typeof event.messageId === 'string' && event.messageId;
+    const assistant = (event.kind === 'assistant_message' || event.kind === 'assistant_presentation') && typeof event.messageId === 'string' && event.messageId;
     const wholeTurn = (event.kind === 'turn_trace' || event.kind === 'turn_messages') && typeof event.turnId === 'string';
     if (!assistant && !wholeTurn) return -1;
     for (let index = queue.length - 1; index >= 0; index--) {
@@ -1638,6 +1662,8 @@
       }
       return value.slice(0, low) + marker;
     };
+    if (bounded.kind === 'assistant_presentation' && (typeof bounded.text !== 'string' || !bounded.renderedHtml ||
+        utf8Bytes(bounded.text) + utf8Bytes(bounded.renderedHtml) > wireBudget)) return;
     if (typeof bounded.text === 'string') {
       bounded.text = takeUtf8(bounded.text, wireBudget);
       wireBudget -= utf8Bytes(bounded.text);
@@ -1674,8 +1700,8 @@
     while (queue.length > 400 || queueBytes > MAX_PAGE_QUEUE_BYTES) {
       // Diagnostic request traces (#1752) go first and leave no gap: they are not history.
       const available = (entry) => !queueGapKeys.has(entry) && !sendingBatch?.has(entry);
-      const trace = queue.findIndex((entry) => entry.event?.kind === 'request_trace' && available(entry));
-      if (trace >= 0) { removeQueueEntry(trace); continue; }
+      const trace = queue.findIndex((entry) => (entry.event?.kind === 'request_trace' || entry.event?.kind === 'assistant_presentation') && available(entry));
+      if (trace >= 0) { forgetDroppedPresentation(removeQueueEntry(trace)); continue; }
       // Protect authored inputs, terminal answers and turn/tool identity ahead of interim prose
       // and presentation outlines. Keep even lossy eviction explicit in the existing gap record.
       const interim = (entry) => entry.event?.kind === 'progress' || entry.event?.kind === 'turn_trace' ||
@@ -1686,6 +1712,7 @@
       if (index < 0) index = queue.findIndex((entry) => !queueGapKeys.has(entry));
       if (index < 0) break;
       const dropped = removeQueueEntry(index);
+      forgetDroppedPresentation(dropped);
       const key = `${dropped.conversationId || ''}\u0000${dropped.agent || ''}\u0000${dropped.agentCommandId || ''}`;
       let held = queueGaps.get(key);
       if (!held) {
@@ -2156,6 +2183,7 @@
     pendingObjectiveSend = null;
     objectiveBusy = false;
     objectiveStopTask = null;
+    objectiveSaveOwner = null;
     objectiveError = '';
     removeStagePanel();
     generating = false;
@@ -2179,6 +2207,8 @@
     fiberSettled = null;
     steeredTurns.clear();
     pageToolsReported.clear();
+    tracesReported.clear();
+    traceCallsSeen.clear();
     nativeImagesReported.clear();
     nativeImageCaptures.clear();
     nativeImageCaptureQueue.clear();
@@ -2193,6 +2223,7 @@
     requestOwnerRetryAt.clear();
     requestOwnerAttempts.clear();
     messagesReported.clear();
+    presentationReported.clear();
     turnStreamingIds.clear();
     turnMissingStreaming.clear();
     turnLastScanToken.clear();
@@ -2573,6 +2604,12 @@
   }
 
   /**
+   * Outcomes that rest on nothing but the maximum-length notice (#2284). They are not
+   * generation-owned failures, so an answer that shows up before the turn settles replaces them.
+   */
+  const noticeOnlyOutcomes = new WeakSet();
+
+  /**
    * Why a turn stopped.
    *
    * Deliberately conservative. "The model hit its output limit" is a claim this page
@@ -2599,6 +2636,21 @@
       const failure = failures.find(error => error.reason !== 'thinking_failed') || failures[0];
       return { outcome: 'failed', detail: failure.text,
         ...(failure.reason === 'thinking_failed' ? { reason: 'thinking_failed' } : {}) };
+    }
+    // A question sent into a conversation ChatGPT has closed at its maximum length is never
+    // answered (#2284). The notice is a standing card: it was on the page before this send, so it
+    // is not this generation's by first sight (above), and nothing else ends the turn. With no
+    // answer text, no native final and no running Stop, the card is the reason the turn ended.
+    // A card left mounted by the chat before is not this chat's (it is bound to the epoch it was
+    // first seen in), and a running or approval-held generation is not over, so a steering message
+    // sent into it is not failed by a card.
+    const fullNotice = nativeFinal || Boolean(fiberTurnFor(turn)?.endMessageId) || answerText(turn).length > 0 || CLF_DOM.generating() || CLF_DOM.approvalWaiting() ? null :
+      CLF_DOM.errors().find((error) => error.fullConversation === true && !isStale(error.node) &&
+        noticeSeenInEpoch.get(error.node) === epoch);
+    if (fullNotice) {
+      const outcome = { outcome: 'failed', detail: fullNotice.text };
+      noticeOnlyOutcomes.add(outcome);
+      return outcome;
     }
     if (turn && CLF_DOM.interrupted(turn)) {
       return {
@@ -2998,6 +3050,8 @@
         void ask({ type: 'closed', conversationId });
         retireVisible(turnsNow());
         epoch++;
+        // What the model picker showed on the old page says nothing about this one (the drift canary).
+        try { CLF_DOM.resetPickerWatch?.(); } catch { /* diagnostics only */ }
         conversationId = id;
         // The worker identity belongs to the conversation the bootstrap created, not to this
         // tab. On 2026-09-02 the user pressed New chat in worker-3's tab and typed their own
@@ -3187,9 +3241,10 @@
       const nextQuestion = unwitnessedGeneration ? observedTurns.findIndex(turn =>
         turn.role === 'user' && CLF_DOM.messagesIn(turn).some(message => message.id === newUserMessage)) : -1;
       const closingTurns = unwitnessedGeneration ? observedTurns.slice(0, Math.max(0, nextQuestion)) : observedTurns;
-      const ended = quietTurn || generationTurn(closingTurns);
+      const noticeOnlyQuiet = Boolean(quietOutcome && noticeOnlyOutcomes.has(quietOutcome));
+      const ended = noticeOnlyQuiet ? generationTurn(closingTurns) || quietTurn : quietTurn || generationTurn(closingTurns);
       const fresh = endOutcome(ended);
-      const result = quietOutcome && quietOutcome.outcome !== 'unknown' ? quietOutcome : fresh;
+      const result = quietOutcome && quietOutcome.outcome !== 'unknown' && !noticeOnlyOutcomes.has(quietOutcome) ? quietOutcome : fresh;
       const endedFinal = ended && fiberTurnFor(ended)?.endMessageId;
       const endedTerminal = Boolean(endedFinal && !settledFinals.has(endedFinal) && !approvalHolding());
       if (endedTerminal) {
@@ -3314,6 +3369,7 @@
     const visibleErrors = CLF_DOM.errors();
     for (const error of visibleErrors) {
       if (!errorFirstSeen.has(error.node)) errorFirstSeen.set(error.node, turnId);
+      if (error.fullConversation === true && !noticeSeenInEpoch.has(error.node)) noticeSeenInEpoch.set(error.node, epoch);
     }
 
     const turn = generating ? generationTurn(observedTurns) : currentAssistantTurn(observedTurns);
@@ -3439,6 +3495,19 @@
         quietTurn = turn || null;
         quietOutcome = endOutcome(turn);
       }
+      // The full-conversation notice was only the best reading of a turn with no answer. Read again.
+      // Read the turn this generation owns now: an answer can land in a sibling section of the same
+      // page turn that the section captured at the first quiet observation does not hold.
+      if (quietOutcome && noticeOnlyOutcomes.has(quietOutcome)) {
+        const current = turn || quietTurn;
+        const reread = endOutcome(current);
+        if (!noticeOnlyOutcomes.has(reread)) {
+          quietOutcome = reread;
+          quietTurn = current;
+        }
+      }
+      // Read after the reread above, so a notice-only failure computed from the old section cannot
+      // be restored over an answer that has just landed.
       const freshOutcome = endOutcome(quietTurn || turn);
       // An error discovered after an earlier quiet/unknown observation starts its
       // own grace. All subsequent real progress uses the existing lastChangeAt.
@@ -3682,6 +3751,9 @@
     let urgentQueued = false;
     let liveQueued = false;
     let idlePresentationPending = false;
+    const authoredSelector = CLF_DOM.AUTHORED_SELECTOR;
+    const authoredAttribute = (record) => record.type === 'attributes' &&
+      record.target.closest?.(authoredSelector) && !record.target.closest?.('.clf-stream');
     const observer = new MutationObserver((records) => {
       if (!recorderHandle.healthy() || !sameChat()) return;
       // Attribute-only native updates matter when React reuses the submit button.
@@ -3689,6 +3761,7 @@
       if (records.every(record => record.type === 'attributes')) {
         const composer = CLF_DOM.composerBox();
         if (!records.some(record => (composer && (composer.contains(record.target) || record.target.contains?.(composer))) ||
+          authoredAttribute(record) ||
           (generating && record.attributeName !== 'class' && record.attributeName !== 'style' &&
             record.target.closest?.(TURN_SECTION) && !record.target.closest?.('.clf-stream')))) return;
       }
@@ -3733,7 +3806,6 @@
         return false;
       });
       if (!relevant) return;
-      const authoredSelector = CLF_DOM.AUTHORED_SELECTOR;
       const nativeAuthoredNode = (node) => {
         const element = node && node.nodeType === 1 ? node : node?.parentElement;
         return Boolean(element && !ownStreamNode(element) &&
@@ -3742,7 +3814,7 @@
       idlePresentationPending ||= records.some(record =>
         record.type === 'characterData'
           ? nativeAuthoredNode(record.target)
-          : [...(record.addedNodes || []), ...(record.removedNodes || [])].some(nativeAuthoredNode));
+          : authoredAttribute(record) || [...(record.addedNodes || []), ...(record.removedNodes || [])].some(nativeAuthoredNode));
       // Hidden Chromium tabs can throttle a 250 ms timeout to a minute. A real
       // native mutation already wakes this document; coalesce against the current
       // model read and sample it without depending on that timer.
@@ -3769,11 +3841,31 @@
           urgentQueued = true;
           const settled = fiberSettled;
           const settledEpoch = epoch;
-          void Promise.resolve().then(() => {
+          void Promise.resolve(fiberAsking).then(() => {
             urgentQueued = false;
             if (!alive || epoch !== settledEpoch || !sameChat() || fiberSettled !== settled) return;
+            idlePresentationPending = false;
             observe();
             if (!generating && epoch === settledEpoch && fiberSettled === settled) void refreshFiber(settled);
+          });
+        }
+        return;
+      }
+      // Historical presentation changes are also native wake events in hidden tabs. Wait
+      // for the current read to finish, then take a fresh presentation-only snapshot.
+      if (idlePresentationPending && document.visibilityState === 'hidden') {
+        if (timer !== null) { clearTimeout(timer); timer = null; }
+        if (!liveQueued) {
+          liveQueued = true;
+          const observedEpoch = epoch;
+          const observedRoute = CLF_DOM.conversationId();
+          void Promise.resolve(fiberAsking).then(async () => {
+            liveQueued = false;
+            if (!alive || epoch !== observedEpoch || !sameChat()) return;
+            idlePresentationPending = false;
+            observe();
+            if (generating || fiberSettleUntil > Date.now() || epoch !== observedEpoch || CLF_DOM.conversationId() !== observedRoute) return;
+            if (await refreshFiber(null, true) && alive && !generating && epoch === observedEpoch && CLF_DOM.conversationId() === observedRoute) renderStreams();
           });
         }
         return;
@@ -3814,7 +3906,10 @@
       }, TRANSCRIPT_OBSERVE_MS);
     });
     observer.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true,
-      attributeFilter: ['data-testid', 'aria-label', 'hidden', 'aria-hidden', 'inert', 'style', 'class'] });
+      attributeFilter: ['data-testid', 'aria-label', 'hidden', 'aria-hidden', 'inert', 'style', 'class',
+        'data-d-component', 'data-d-size', 'data-d-default-strong', 'data-d-weight', 'data-d-align', 'data-d-text-align',
+        'data-d-justify', 'data-d-has-border', 'data-d-gap', 'data-d-color', 'data-d-background', 'data-color',
+        'dir', 'align', 'colspan', 'rowspan', 'scope', 'href', 'src'] });
     rememberCleanup(() => {
       observer.disconnect();
       if (timer !== null) clearTimeout(timer);
@@ -4021,6 +4116,22 @@
   const requestOwnerAttempts = new Map();
   /** Last canonical snapshot and strongest non-conflicting local owner per assistant message. */
   const messagesReported = new Map();
+  // Historical DOM hydration has no lifecycle authority. Keep compact signatures for
+  // at least two full bounded Fiber windows, rather than retaining historical HTML/text.
+  const presentationReported = new Map();
+  function presentationSignature(message) {
+    // Only a redundant optional decoration may be suppressed by a hash collision.
+    // Canonical text and all identity/sequence decisions remain exact elsewhere.
+    let a = 2166136261, b = 5381;
+    for (const value of [message.rawText, message.renderedHtml]) {
+      for (let i = 0; i < value.length; i++) {
+        const code = value.charCodeAt(i);
+        a = Math.imul(a ^ code, 16777619);
+        b = Math.imul(b, 33) ^ code;
+      }
+    }
+    return `${message.rawMessageId}:${message.rawText.length}:${message.renderedHtml.length}:${a}:${b}`;
+  }
   /** Streaming assistant message IDs observed per local turn before settlement. */
   const turnStreamingIds = new Map();
   /** Consecutive complete-scan absence counts per "turnId\\0messageId" before retracting. */
@@ -4233,6 +4344,7 @@
           ? { parentId: entry.parentId, parentExact: entry.parentExact === true } : {}),
         ...(attachments.length ? { attachments } : {}),
         renderedHtml,
+        ...(entry.presentationExact === true && renderedHtml ? { presentationExact: true } : {}),
         sectionIndex:
           Number.isInteger(entry.sectionIndex) && entry.sectionIndex >= 0 && entry.sectionIndex < 64
             ? entry.sectionIndex
@@ -4338,7 +4450,11 @@
       codeIds.add(messageId);
       codeModeCalls.push({ messageId, tool: 'functions.exec', requestId: cap(entry.requestId, 100), answered: entry.answered === true });
     }
-    const trace = turnTraceOf(raw.trace);
+    // An explicit empty outline is an observation only from a complete, identified
+    // shell turn. An omitted or invalid outline is unknown, not a clear signal.
+    const trace = Array.isArray(raw.trace) && raw.trace.length === 0
+      ? (raw.messagesComplete === true && !raw.conversationConflict && cap(raw.question, 200) ? [] : null)
+      : turnTraceOf(raw.trace);
     if (codeModeCalls.length === 0 && kept.length === 0 && requests.length === 0 && keptMessages.length === 0 && keptActivities.length === 0 &&
         keptThoughtNotifications.length === 0 && keptImages.length === 0 && !endMessageId && !trace && sightings.length === 0) {
       return null;
@@ -4782,6 +4898,9 @@
       if (requestOwnersConfirmed.get(call.requestId) === ownerConversation) continue;
       const key = `${ownerConversation}\u0000${call.requestId}`;
       if (requestOwnersPending.has(key) || (requestOwnerRetryAt.get(key) || 0) > Date.now()) continue;
+      // The bridge consumes at most FIBER_MAX_CALLS per correlation. Do not mark
+      // evidence beyond that wire bound as attempted or apply failure backoff to it.
+      if (byRequest.size >= FIBER_MAX_CALLS) break;
       byRequest.set(call.requestId, call);
       requestOwnersPending.add(key);
       traceStage(call.requestId, 'read');
@@ -5022,7 +5141,34 @@
     // observation. A previously recorded request id can resolve settledTurnOwner() and make an
     // old final look activeNow/Goal-eligible even though no generation is open. Stop after the
     // same route/epoch-validated Fiber snapshot has updated presentation identity.
-    if (presentationOnly) return true;
+    if (presentationOnly) {
+      if (!generating && askedConversation && askedConversation === routeConversation) {
+        for (const turn of answer.turns) {
+          if (turn.conversationId !== askedConversation || turn.conversationConflict === true) continue;
+          for (const message of turn.messages) {
+            if (message.role !== 'assistant' || !message.presentationExact || message.sectionIndex === null ||
+                !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(message.rawMessageId || '') ||
+                !message.rawText || !message.renderedHtml || message.renderedHtml.length > 120_000) continue;
+            const signature = presentationSignature(message);
+            const prior = presentationReported.get(message.messageId);
+            if (prior?.signature === signature) {
+              presentationReported.delete(message.messageId);
+              presentationReported.set(message.messageId, prior);
+              continue;
+            }
+            if (utf8Bytes(message.rawText) + utf8Bytes(message.renderedHtml) > 400 * 1024) continue;
+            const docSeq = ++observationSeq;
+            presentationReported.delete(message.messageId);
+            presentationReported.set(message.messageId, { signature, docSeq });
+            while (presentationReported.size > 2 * FIBER_MAX_TURNS * FIBER_MAX_MESSAGES) presentationReported.delete(presentationReported.keys().next().value);
+            emit({ kind: 'assistant_presentation', messageId: message.messageId, providerMessageId: message.rawMessageId,
+              text: message.rawText, renderedHtml: message.renderedHtml, docId: RUN_ID, docSeq });
+          }
+        }
+        void flush();
+      }
+      return true;
+    }
     CLF_DOM.presentUserPrompts?.(message => userMessageSource(message)?.text ?? null);
     for (const check of pageViewChecks) void check();
     completeDesktopDecision();
@@ -5070,7 +5216,7 @@
       // one only delayed the mapping until ChatGPT's safety check released the `api_tool`
       // message, which is precisely the window the app spends deciding the call is
       // unattributed. Labelled rows go first so the id carries its tool when both exist.
-      const ownerCalls = [];
+      let ownerCalls = [];
       const ownerSeen = new Set();
       for (const source of ['calls', 'requests']) {
         for (const turn of answer.turns) {
@@ -5080,6 +5226,27 @@
             if (!call || !call.requestId || ownerSeen.has(call.requestId)) continue;
             ownerSeen.add(call.requestId);
             ownerCalls.push(call);
+          }
+        }
+      }
+      // A scan may contain several turns, each independently capped at 200.
+      // When the aggregate exceeds the wire cap, put the current/newest exact
+      // turn first, retaining the labelled copy of each request when available.
+      if (ownerCalls.length > FIBER_MAX_CALLS) {
+        const labelled = new Map(ownerCalls.map(call => [call.requestId, call]));
+        ownerSeen.clear();
+        ownerCalls = [];
+        const turns = [...answer.turns].sort((a, b) =>
+          Number(b === ownedPageTurn) - Number(a === ownedPageTurn) || b.index - a.index);
+        for (const turn of turns) {
+          const pageConversation = concreteConversation(turn.conversationId);
+          if (turn !== ownedPageTurn && pageConversation !== askedConversation) continue;
+          const recent = [...(turn.requests || []).slice().reverse(), ...(turn.calls || []).slice().reverse()]
+            .sort((a, b) => (b.createTime ?? -Infinity) - (a.createTime ?? -Infinity));
+          for (const call of recent) {
+            if (!call.requestId || ownerSeen.has(call.requestId)) continue;
+            ownerSeen.add(call.requestId);
+            ownerCalls.push(labelled.get(call.requestId) || call);
           }
         }
       }
@@ -5600,21 +5767,29 @@
       // The provider's outline of this turn's rounds, for the timeline only. It needs a local turn
       // to be filed under, so an unowned historical section sends none; an unchanged outline sends
       // nothing, and a settled turn read after a reload refreshes the outline its recaps came late to.
-      if (localOwner && turn.trace) {
-        if (index === activeTurnIndex && generating) {
+      if (localOwner && turn.trace && !turn.conversationConflict) {
+        const liveTrace = generating && index === activeTurnIndex && localOwner === turnId && !turn.endMessageId && !turn.terminalWithoutFinal;
+        // An open headline belongs to the exact live turn, never a history scan.
+        // An unresolved binding must not erase the live turn's newer status.
+        if (generating && localOwner === turnId && index !== activeTurnIndex && turn !== settledClosingTurn) continue;
+        const trace = liveTrace ? turn.trace : turn.trace.filter(item => item.kind !== 'now');
+        if (!trace.length && !liveTrace) continue;
+        if (liveTrace) {
           const now = Date.now();
-          for (const item of turn.trace) {
+          for (const item of trace) {
             if (item.kind !== 'call' || item.at) continue;
             item.at = now;
             traceCallsSeen.set(item.id, now);
           }
           while (traceCallsSeen.size > 2000) traceCallsSeen.delete(traceCallsSeen.keys().next().value);
         }
-        const signature = JSON.stringify(turn.trace);
-        if (tracesReported.get(localOwner) !== signature) {
+        const signature = JSON.stringify(trace);
+        if (tracesReported.get(localOwner)?.signature !== signature) {
+          const docSeq = ++observationSeq;
           tracesReported.delete(localOwner);
-          tracesReported.set(localOwner, signature);
-          emit({ kind: 'turn_trace', turnId: localOwner, trace: turn.trace, ...(turn.question ? { question: turn.question } : {}) });
+          tracesReported.set(localOwner, { signature, docSeq });
+          emit({ kind: 'turn_trace', turnId: localOwner, trace, docId: RUN_ID, docSeq,
+            ...(turn.question ? { question: turn.question } : {}) });
         }
       }
     }
@@ -5828,6 +6003,10 @@
    * undo what it did, or our labels stay frozen on the page for the life of the tab.
    */
   function unpaint() {
+    // Only older candidates ever marked native rows. Today's recorded disclosures
+    // also carry data-clf-call, but are inside the canonical stream and do not
+    // require a whole native transcript scan on every observation/activity tick.
+    if (!document.querySelector('[data-clf-call]:not(.clf-stream *), [data-clf-page]:not(.clf-stream *)')) return;
     for (const turn of CLF_DOM.turns()) {
       if (turn.role !== 'assistant') continue;
       for (const block of CLF_DOM.toolBlocks(turn)) {
@@ -7570,7 +7749,10 @@
         // not reachable yet". A structured application refusal is an answer to the identity
         // question, so it must release the gate rather than freezing this page forever.
         if (current()) { operationProgress = null; injectStage(); }
-        if (resumeIdentityPending && appAnswered(reply)) resumeIdentityPending = false;
+        if (current() && resumeIdentityPending && appAnswered(reply)) {
+          resumeIdentityPending = false;
+          notifyCommandReadiness();
+        }
         return;
       }
       if (!current()) return;
@@ -7787,9 +7969,11 @@
       // The local phase describes this tab's part of a native compaction, which is over
       // the moment the app's job has moved past waiting for the handoff. Leaving it set
       // would make the button go on saying "ChatGPT is writing…" over a finished job.
-      if (!job || job.stage !== 'handoff-pending') {
+      // The activity feed can have been sampled before the ticket was filed.
+      // Only the running native operation (or explicit cancellation/navigation)
+      // releases its local guard; a projection cannot revoke that operation.
+      if (!nativeBusy && (!job || job.stage !== 'handoff-pending')) {
         nativePhase = '';
-        if (!job || !job.busy) nativeBusy = false;
       }
       const compactionBusyNow = Boolean(nativeBusy || job?.busy);
       compactionFreed = compactionBusyBefore && !compactionBusyNow;
@@ -7811,6 +7995,9 @@
       // A pull that brought the Goal settings, this chat's resume role, or released compaction
       // re-reads the transcript with them. A page settled before this pull has nothing else to wake it.
       if (compactionFreed || JSON.stringify([goalConfig?.enabled ?? null, goalConfig?.objective ?? null, bootstrap]) !== goalBefore) observe();
+      // Pending tools, role and restored turn identity are readiness inputs,
+      // even when React has nothing new to render and the tab's timers are paused.
+      notifyCommandReadiness();
       // The activity snapshot is now authoritative and visible. Arm the next read before
       // compaction or Goal side effects below can wait on the page for tens of seconds.
       armNextActivityPull();
@@ -7869,6 +8056,14 @@
           mode: job.error ? 'waiting' : 'busy',
           label: job.error ? t('content_waiting', 'Waiting…') : t('content_opening', 'Opening…'),
           hint: job.error || t('content_compact_opening_fresh', 'Handoff saved, opening the fresh chat'),
+          action: 'cancel'
+        };
+      }
+      if (job.stage === 'retrying') {
+        return {
+          mode: 'waiting',
+          label: t('content_waiting', 'Waiting…'),
+          hint: retryingNote(job),
           action: 'cancel'
         };
       }
@@ -8843,6 +9038,8 @@
     const saveEpoch = epoch;
     const which = mode === 'loop' ? 'loop' : 'goal';
     const goal = String(text || '').trim();
+    const owner = {};
+    objectiveSaveOwner = owner;
     objectiveBusy = true;
     objectiveStopTask = null;
     objectiveError = '';
@@ -8868,7 +9065,8 @@
         await openWithObjective(goal, which);
         return;
       }
-      const current = () => alive && epoch === saveEpoch && conversationId === where.id && CLF_DOM.conversationId() === where.id;
+      const current = () => alive && objectiveSaveOwner === owner && epoch === saveEpoch &&
+        conversationId === where.id && CLF_DOM.conversationId() === where.id;
       const reply = await ask({ type: 'goal_objective', conversationId: where.id, text: goal, mode: which }, current);
       if (!current()) return;
       if (!reply || reply.ok !== true) {
@@ -8925,11 +9123,14 @@
         }
       }
     } finally {
-      if (epoch === saveEpoch) {
+      if (objectiveSaveOwner === owner) {
+        objectiveSaveOwner = null;
         objectiveBusy = false;
-        renderMenu();
-        renderControl();
-        injectStage();
+        if (alive && epoch === saveEpoch) {
+          renderMenu();
+          renderControl();
+          injectStage();
+        }
       }
     }
   }
@@ -9653,13 +9854,24 @@
     return { state: 'waiting', detail: '' };
   }
 
+  /** Why a saved handoff waits instead of opening, and when the app tries again (stage `retrying`). */
+  function retryingNote(job) {
+    const at = Number.isFinite(job.nextTryAt) ? new Date(job.nextTryAt) : null;
+    return at
+      ? t('content_retry_open_at', 'ChatGPT did not open the project in time. The handoff is saved; the app tries again at $1.',
+        at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))
+      : t('content_retry_open_soon', 'ChatGPT did not open the project in time. The handoff is saved; the app tries again soon.');
+  }
+
   function stageView(input) {
     const { job, goal, phase = nativePhase, summary } = input;
     if (job && job.busy) {
       const stage =
         job.stage === 'opening'
           ? job.error ? t('content_waiting', 'Waiting…') : t('content_stage_opening_fresh_chat', 'Opening a fresh chat')
-          : job.stage === 'waiting-for-browser'
+          : job.stage === 'retrying'
+            ? t('content_stage_retrying_open', 'Trying again to open the fresh chat')
+            : job.stage === 'waiting-for-browser'
             ? t('content_stage_waiting_for_chrome', 'Waiting for Chrome')
             : phase === 'delivering'
               ? t('content_stage_saving_handoff', 'Saving the handoff')
@@ -9679,14 +9891,14 @@
         job.sourceSend &&
         (job.sourceSend.state === 'dispatched-unresolved' || job.sourceSend.state === 'sent');
       const at =
-        job.stage === 'opening' || job.stage === 'waiting-for-browser'
+        job.stage === 'opening' || job.stage === 'retrying' || job.stage === 'waiting-for-browser'
           ? 3
           : phase === 'delivering'
             ? 2
             : phase === 'prompting' || phase === 'waiting' || asked
               ? 1
               : 0;
-      return { stage, detail: job.error || summary?.detail || '', body: '', kind: 'compact', steps: COMPACT_STEPS, at, done: false };
+      return { stage, detail: job.stage === 'retrying' ? retryingNote(job) : job.error || summary?.detail || '', body: '', kind: 'compact', steps: COMPACT_STEPS, at, done: false };
     }
     const goalView = goalStageView(goal);
     if (goalView) return goalView;
@@ -10240,8 +10452,18 @@
     let stoppedTurnId = turnId;
     let stoppedQuestionId = CLF_DOM.messages().filter(message => message.role === 'user').at(-1)?.id ?? null;
     const initialSendReceipt = userSendReceipt;
-    const sameTurn = () => turnId === stoppedTurnId &&
-      (CLF_DOM.messages().filter(message => message.role === 'user').at(-1)?.id ?? null) === stoppedQuestionId;
+    const initialGeneration = genCount;
+    const newestQuestion = () => CLF_DOM.messages().filter(message => message.role === 'user').at(-1)?.id ?? null;
+    const sameTurn = () => {
+      if (genCount !== initialGeneration || newestQuestion() !== stoppedQuestionId) return false;
+      // A late activity reply can adopt the already-recorded turn after a reload.
+      // That is not a new Send. Only adopt its identity when the exact question
+      // is unchanged and the recorder itself anchored that question.
+      if (stoppedTurnId === null && turnId && stoppedQuestionId && openedUserMessageId === stoppedQuestionId) {
+        stoppedTurnId = turnId;
+      }
+      return turnId === stoppedTurnId;
+    };
     localError = '';
     pressedAt = Date.now();
     job = null;
@@ -10338,12 +10560,16 @@
     // the conversation's first: that is the same question, by place rather than by its id.
     const firstQuestionShown = () => !stoppedQuestionId && policyData.recordedQuestionFirst === true &&
       expectedQuestionId === policyData.recordedQuestionId && CLF_DOM.firstQuestionPending();
-    const sourceReady = () => editableSource() && (!expectedQuestionId ||
-      CLF_DOM.messages().filter(message => message.role === 'user').at(-1)?.id === expectedQuestionId || firstQuestionShown());
-    if (!sourceReady()) {
-      const hydrationCurrent = () => current() && userSendReceipt === initialSendReceipt &&
-        (!stoppedQuestionId || (CLF_DOM.messages().filter(message => message.role === 'user').at(-1)?.id ?? null) === stoppedQuestionId) &&
-        (!stoppedTurnId || turnId === stoppedTurnId);
+    // The editor can be disabled until Stop completes. A known, mounted source
+    // question proves the chat independently; runNativeCompaction owns the
+    // subsequent editor-readiness boundary before inserting anything.
+    const sourceReady = () => (editableSource() || (expectedQuestionId && CLF_DOM.generating())) &&
+      (!expectedQuestionId || newestQuestion() === expectedQuestionId || firstQuestionShown());
+    const hydrationCurrent = () => current() && genCount === initialGeneration &&
+      (!userSendReceipt || userSendReceipt === initialSendReceipt) &&
+      (!stoppedQuestionId || !newestQuestion() || newestQuestion() === stoppedQuestionId) &&
+      (!stoppedTurnId || turnId === stoppedTurnId);
+    if (!sourceReady() || !hydrationCurrent()) {
       const ready = await waitPageView(sourceReady, hydrationCurrent, INTERRUPT_WAIT_MS);
       if (!current()) return;
       if (!ready || !hydrationCurrent()) {
@@ -10365,16 +10591,18 @@
             'content_compact_chat_changed_preparing',
             'The chat changed while preparing the handoff. Nothing was sent.'
           );
-        if (!automatic || !hydrationCurrent()) await retireUnsentCompaction(forId, String(filed.data.token || ''), localError, current);
+        if (!automatic || genCount !== initialGeneration || (userSendReceipt && userSendReceipt !== initialSendReceipt)) await retireUnsentCompaction(forId, String(filed.data.token || ''), localError, current);
         else reportDeferredCompaction(forId, String(filed.data.token || ''), localError);
         if (!current()) return;
         renderControl();
         return;
       }
-      observe();
-      stoppedTurnId = turnId;
-      stoppedQuestionId = CLF_DOM.messages().filter(message => message.role === 'user').at(-1)?.id ?? null;
     }
+    // Hydration may have completed while the policy/ticket requests were in
+    // flight, before the explicit waiter was needed. Freeze the verified view
+    // in both paths; never replace a known question or generation with another.
+    observe();
+    if (!stoppedQuestionId) stoppedQuestionId = newestQuestion();
 
     // The barrier, before the request rather than after it.
     //
@@ -10568,6 +10796,25 @@
       });
     }
     return true;
+  }
+
+  /** A sent handoff is recovered by reading its exact answer, never by sending again. */
+  async function collectSentCompactionFromRepair(expectedConversationId) {
+    const ticket = job?.stage === 'handoff-pending' ? job : null;
+    const source = ticket?.sourceSend;
+    if (!ticket?.token || source?.state !== 'sent' || !source.messageId ||
+        !alive || conversationId !== expectedConversationId || CLF_DOM.conversationId() !== expectedConversationId) return false;
+    const forEpoch = epoch;
+    const current = () => alive && epoch === forEpoch && conversationId === expectedConversationId &&
+      CLF_DOM.conversationId() === expectedConversationId;
+    const proofKey = continuationReconciliationKey(`HANDOFF:${ticket.token}`, { messageId: source.messageId }, expectedConversationId);
+    // The local recorder may have collected the full prose but missed its
+    // terminal boundary. Give the current document one native read before
+    // reloading it; only the durable stored receipt can accept the pickup.
+    if (!await refreshFiber() || !current()) return false;
+    const pending = continuationReconciliations.get(proofKey);
+    if (pending) await pending;
+    return current() && reconciledContinuations.get(proofKey) === 'committed';
   }
 
   /**
@@ -10816,7 +11063,7 @@
         // A late failure belongs to this exact pre-Send ticket, never to a newer
         // manual retry. The durable guard refuses an already-dispatched request.
         await retireUnsentCompaction(forId, token, why, current);
-      }
+      } else reportDeferredCompaction(forId, token, why);
       if (!current()) return;
       renderControl();
       void pullActivity();
@@ -10844,8 +11091,7 @@
       const ready = editable() || await waitPageView(editable, () => current() && sameSource(), INTERRUPT_WAIT_MS);
       if (!current()) return;
       if (!sameSource()) return void (await abandonBeforeSend(
-        t('content_compact_chat_changed_preparing', 'The chat changed while preparing the handoff. Nothing was sent.'),
-        true
+        t('content_compact_chat_changed_preparing', 'The chat changed while preparing the handoff. Nothing was sent.')
       ));
       if (!ready) {
         const reason = CLF_DOM.composer() ? 'composer_unavailable' : 'composer_missing';
@@ -10895,8 +11141,7 @@
       if (!sameSource()) {
         CLF_DOM.clearPromptExact(prompt);
         return void (await abandonBeforeSend(
-          t('content_compact_chat_changed_preparing', 'The chat changed while preparing the handoff. Nothing was sent.'),
-          true
+          t('content_compact_chat_changed_preparing', 'The chat changed while preparing the handoff. Nothing was sent.')
         ));
       }
       const composer = CLF_DOM.composer();
@@ -10944,8 +11189,7 @@
       if (!sameSource()) {
         console.info('Chat On Steroids: source handoff stopped because the source chat changed.');
         return void (await abandonBeforeSend(
-          t('content_compact_chat_changed_preparing', 'The chat changed while preparing the handoff. Nothing was sent.'),
-          true
+          t('content_compact_chat_changed_preparing', 'The chat changed while preparing the handoff. Nothing was sent.')
         ));
       }
       if (!sendComposer) {
@@ -11168,9 +11412,10 @@
       conversationId: sourceConversation,
       token: marked.token,
       sourceMessageId: marked.messageId,
-      // A monotonic measure of the exact response, not the page's generating spinner.
+      // Count only response growth. A grouped exchange includes the handoff prompt,
+      // which disappears from the answer when ChatGPT remounts it as a split turn.
       sourceProgress: Math.min(4_000_000, (marked.answer?.messages || []).reduce(
-        (total, message) => total + String(message.rawText || '').length, 0
+        (total, message) => total + (message.role === 'assistant' ? String(message.rawText || '').length : 0), 0
       ) + (marked.answer?.calls || []).filter(call => call?.answered === true).length)
     }, currentSource);
     if (!currentSource()) return false;
@@ -12343,7 +12588,7 @@
    * no usable message box, the chat is still answering, or the box holds text. Null once it is ready.
    */
   function revivalWaitReason(target) {
-    if (!commandReadinessInitialized || !alive || CLF_DOM.conversationId() !== target) return 'revival-editor';
+    if (!commandReadinessInitialized || resumeIdentityPending || !alive || CLF_DOM.conversationId() !== target) return 'revival-editor';
     if (generating || CLF_DOM.generating() || CLF_DOM.stopButton?.() || approvalHolding() ||
         pendingTools > 0 || nativeBusy || goalBusy || (job && job.busy)) return 'revival-busy';
     if (!CLF_DOM.composerVisible() || !CLF_DOM.composerWritable?.()) return 'revival-editor';
@@ -12352,7 +12597,7 @@
 
   /** Everything revivalSubmitReady requires except an empty editor. */
   function revivalReadyButForDraft(target) {
-    if (!commandReadinessInitialized || !alive || CLF_DOM.conversationId() !== target) return false;
+    if (!commandReadinessInitialized || resumeIdentityPending || !alive || CLF_DOM.conversationId() !== target) return false;
     if (generating || CLF_DOM.generating() || approvalHolding()) return false;
     return !(pendingTools > 0 || nativeBusy || goalBusy || (job && job.busy));
   }
@@ -12647,6 +12892,11 @@
       // can put the same marker back in front of this exact chat. The prime's text stays solely in
       // the app-side command until the later redeem succeeds.
       if (!(await waitForDeferredRevivalCustody(id, openedConversation, attempt))) return;
+      // The wake is a native event, not an idle timer. Consume the current
+      // page and app state now; the same readiness waiter is notified when an
+      // already-in-flight activity response publishes its state.
+      observe();
+      await pullActivity({ resumeCompaction: false }).catch(() => undefined);
       // Told to the app, and again whenever it changes, so a wake that never gets here can say why
       // (#882: a restored draft, a chat still answering, a page that never showed its message box).
       let reportedReason = null;
@@ -14235,9 +14485,10 @@
     };
     if (message.draftOnly === true) {
       const questionId = CLF_DOM.messages().filter(row => row.role === 'user').at(-1)?.id ?? null;
+      const changed = message.expected && message.expected.questionId !== questionId;
       return verdict([[!current(), 'page-changed'], [desktopInputBusy, 'sending'], [draft(), 'draft'],
-        [message.expected && message.expected.questionId !== questionId, 'changed']],
-      { revision: turnProgressRevision, turnId, questionId });
+        [changed, 'changed']],
+      { revision: turnProgressRevision, turnId, questionId, ...(changed ? { changed: 'question' } : {}) });
     }
     if (!current()) return { safe: false, why: 'page-changed' };
     if (stopRequestedAt) return { safe: false, why: 'stop-requested' };
@@ -14682,10 +14933,16 @@
         return ownUnsent.includes(sendText(shown)) || ownUnsent.includes(sendText(unescapeMarkdown(shown)));
       };
       const leftover = !ownResidue && ownLeftover();
-      if ((!ownsFreshPage() && CLF_DOM.composerText(composer).trim() && !ownResidue && !leftover) || CLF_DOM.hasComposerAttachments()) return fail(t(
+      const draftText = !ownsFreshPage() && CLF_DOM.composerText(composer).trim() && !ownResidue && !leftover;
+      const draftAttachments = CLF_DOM.hasComposerAttachments();
+      if (draftText || draftAttachments) return fail(t(
         'content_delivery_existing_draft',
         'ChatGPT already contains an unsent draft. Send or clear that draft in this browser before trying again.'
-      ));
+      ),
+      // The app logs this code beside the refusal (#2391, #2409): the words are the same for all of these.
+      // An attachment wins; for text, `no-leftovers` means the app listed no earlier text of its own to
+      // compare with, so a stale leftover of the app cannot be told from a person's draft. Never the text.
+      draftAttachments ? 'draft-attachments' : ownUnsent.length ? 'draft-text' : 'draft-text-no-leftovers');
       if (message.directTurn) {
         // The offer only wakes this document. The just-committed outbox claim names the exact turn
         // this message is for; a changed turn or a lost claim forbids sending it into another one.
@@ -15220,11 +15477,15 @@
     // Settings routes share a conversation epoch. A different marked settings URL is
     // still a navigation, never permission to act or attribute this page's failed read.
     const ownsRequest = () => epoch === requestEpoch && location.href === requestHref && ownsPluginRefreshPage(request.id);
-    const fail = error => ownsRequest() ? ask({ type: 'plugin_refresh', action: 'fail', id: request.id, error }, ownsRequest) : null;
+    let schemaDiagnostic = null;
+    const onDiagnostic = diagnostic => { schemaDiagnostic = diagnostic; };
+    const fail = error => ownsRequest() ? ask({ type: 'plugin_refresh', action: 'fail', id: request.id, error,
+      ...(schemaDiagnostic ? { diagnostic: schemaDiagnostic } : {}) }, ownsRequest) : null;
     const canonical = value => Array.isArray(value) ? `[${value.map(canonical).join(',')}]` : value && typeof value === 'object' ? `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}` : JSON.stringify(value);
     const schemaKey = tools => Array.isArray(tools) ? canonical(tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })).sort((a, b) => a.name.localeCompare(b.name))) : null;
     try {
       const current = () => ownsRequest() && CLF_DOM.pluginManagementIdle();
+      const manualRecreation = request.observeOnly === true && request.manualRecreation === true && !!request.appId;
       const listUrl = new URL(location.href);
       const pathList = listUrl.pathname === '/settings/plugins-settings' && !listUrl.hash;
       if (pathList || (listUrl.pathname === '/' && listUrl.hash === '#settings/Plugins')) {
@@ -15238,8 +15499,10 @@
           location.assign(url.href); return true;
         }
         let linkHref = null, unavailableInstalled = false;
+        const installedButtons = () => CLF_DOM.pluginInstalledButtons(request.connectorName, installedAppId, installedSurface, true,
+          ...(manualRecreation ? [true] : []));
         const buttons = await waitPageView(() => {
-          const found = CLF_DOM.pluginInstalledButtons(request.connectorName, installedAppId, installedSurface, true);
+          const found = installedButtons();
           // Native discovery distinguishes no observed row from an installed target that
           // cannot be used. Let hydration resolve it within the existing wait, then report
           // the known failure rather than leaving the request silently pending forever.
@@ -15261,11 +15524,11 @@
           // The native installed link already names an exact management route. Recheck
           // the same visible owner across the await and carry custody into navigation;
           // reading the destination's schema is a later step, not a prerequisite here.
-          const found = CLF_DOM.pluginInstalledButtons(request.connectorName, installedAppId, installedSurface, true);
+          const found = installedButtons();
           if (!current() || !button.isConnected || found?.length !== 1 || found[0] !== button || button.href !== linkHref) return false;
           const url = new URL(linkHref, requestHref);
           const route = /^\/settings\/plugins-settings\/plugin_(asdk_app_[a-zA-Z0-9_-]+)$/.exec(url.pathname);
-          if (url.origin !== listUrl.origin || !route || url.hash || (installedAppId && route[1] !== installedAppId)) return false;
+          if (url.origin !== listUrl.origin || !route || url.hash || (installedAppId && route[1] !== installedAppId && !manualRecreation)) return false;
           url.searchParams.set('cos-plugin-refresh', request.id);
           location.assign(url.href); return true;
         }
@@ -15288,8 +15551,10 @@
       // DOM observer and polling, with the same one-minute bound as post-refresh reads.
       // Slow native settings hydration can exceed 12 seconds; no click is claimed yet.
       const settle = settledPluginView();
+      const recreationRoute = manualRecreation && /^\/settings\/plugins-settings\/plugin_asdk_app_[a-zA-Z0-9_-]+$/.test(location.pathname) &&
+        pluginViewAppId(location.href) !== request.appId;
       const view = await waitPageView(async () => {
-        const next = await CLF_DOM.pluginRefreshView(request.connectorName, request.tools, request.appId, request.surface);
+        const next = await CLF_DOM.pluginRefreshView(request.connectorName, request.tools, recreationRoute ? null : request.appId, request.surface, onDiagnostic);
         const appId = pluginViewAppId(location.href);
         return settle(appId && next?.appId === appId && Array.isArray(next.tools) && (next.tools.length > 0 || next.settled === true) ? next : null);
       }, current, 60000, 250);
@@ -15313,7 +15578,7 @@
         return false;
       }
       if (!current()) return false;
-      if (request.appId && view.appId !== request.appId) {
+      if (request.appId && view.appId !== request.appId && !recreationRoute) {
         await fail(t(
           'content_connector_settings_unverified',
           'Exact plugin settings could not be verified'
@@ -15352,7 +15617,7 @@
       // a refresh that had worked as failed in 2 of 3 runs. Look every half second, for up to a
       // minute (the worker leaves a busy tab open); the one click stays one click.
       const after = await waitPageView(async () => {
-        const next = await CLF_DOM.pluginRefreshView(request.connectorName, request.tools, appId, request.surface);
+        const next = await CLF_DOM.pluginRefreshView(request.connectorName, request.tools, appId, request.surface, onDiagnostic);
         return next && before !== expected && schemaKey(next.tools) === expected ? next : null;
       }, stillCurrent, 60000, 500);
       if (!after) {
@@ -15595,6 +15860,13 @@
       }
       if (message.type === 'clf-resume-compaction') {
         const accepted = resumePendingCompactionFromRepair(message.conversationId);
+        if (!accepted && job?.stage === 'handoff-pending' && job.sourceSend?.state === 'sent' &&
+            alive && conversationId === message.conversationId) {
+          void collectSentCompactionFromRepair(message.conversationId)
+            .then(accepted => sendResponse({ accepted }))
+            .catch(() => sendResponse({ accepted: false }));
+          return true;
+        }
         if (accepted || job?.stage === 'handoff-pending' || !alive || !message.conversationId || conversationId !== message.conversationId) {
           sendResponse({ accepted });
           return false;
@@ -15618,8 +15890,11 @@
       }
       // Diagnostics report: which of ChatGPT's controls this page still has. Booleans only.
       if (message.type === 'clf-page-checks') {
-        sendResponse(CLF_DOM.pageChecks());
-        return false;
+        // The model picker's shape is read now (a structural miss is read again after five seconds): one word of a closed set.
+        void CLF_DOM.pickerShape().catch(() => 'unknown').then(modelPicker => sendResponse({ ...CLF_DOM.pageChecks(), modelPicker,
+          // The episode lets the app log one drift once, and a relapse again, whichever tab reports it.
+          ...(String(modelPicker).startsWith('drift:') && CLF_DOM.pickerEpisode?.() ? { modelPickerEpisode: CLF_DOM.pickerEpisode() } : {}) }));
+        return true;
       }
       // Popup diagnostics. Ids and counters only — no prose, no transcript, no page text.
       if (message.type === 'clf-page-status') {

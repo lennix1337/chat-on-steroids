@@ -347,6 +347,8 @@ const api = {
   downloadUpdate: () => call<boolean>('update:download'),
   /** Settings opened: re-check for an update if the last answer is older than ten minutes. */
   refreshUpdate: () => call<boolean>('update:refresh'),
+  localReinstallStatus: () => call<import('../shared/local-reinstall.js').LocalReinstallStatus>('localReinstall:status'),
+  authorizeLocalReinstall: (buildId: string) => call<import('../shared/local-reinstall.js').LocalReinstallStatus>('localReinstall:authorize', buildId),
 
   // Sessions, compaction and the browser bridge. Everything here is read-only or a
   // named action; there is still no channel that takes a path or a command.
@@ -443,7 +445,7 @@ const api = {
     call<{ ok: true; did: 'queued' | 'retrying' } | { ok: false; code: 'no-chat' | 'history-limit' | 'nothing-waiting' | 'changed' | 'not-sent' | 'not-started' }>('sessions:pickupNow', { id, ...shown }),
   setSessionAutomation: (id: string, automation: SessionControlsView['automation'], afterTurn?: boolean) => call<SessionControlsView>('sessions:automation', { id, automation, afterTurn }),
   setSessionObjective: (id: string, text: string, mode: 'goal' | 'loop') => call<SessionControlsView>('sessions:objective', { id, text, mode }),
-  compactSession: (id: string) => call<SessionControlsView>('sessions:compact', { id }),
+  compactSession: (id: string, focus?: string) => call<SessionControlsView>('sessions:compact', focus ? { id, focus } : { id }),
   resumeFromHandoff: (id: string, handoffId: string) => call<SessionControlsView>('sessions:resumeFromHandoff', { id, handoffId }),
   cancelSessionCompaction: (id: string) => call<SessionControlsView>('sessions:cancelCompaction', { id }),
   draftTaskPlan: (text: string, backend: 'api' | 'chatgpt', requestId?: string) => call<string[]>('sessions:plan', { text, backend, requestId }),
@@ -484,7 +486,7 @@ const api = {
     call<string[]>('sessions:trust', { id, expectedConversationId, trusted }),
   deleteSession: (id: string) => call<boolean>('sessions:delete', { id }),
   /** Chats matching every word of `query`, by title first, then by what was said in them. */
-  searchSessions: (query: string) => call<SessionSearchReply>('sessions:search', { query }),
+  searchSessions: (query: string, primeOnly?: boolean) => call<SessionSearchReply>('sessions:search', primeOnly ? { query, primeOnly } : { query }),
   locateSearchMatch: (id: string, query: string) => call<SessionSearchLocation | null>('sessions:locate-match', { id, query }),
   locateMessage: (id: string, messageId: string) => call<SessionSearchLocation | null>('sessions:locate-message', { id, messageId }),
   listBookmarks: (id: string) => call<SessionBookmark[]>('sessions:bookmarks', { id }),
@@ -520,6 +522,11 @@ const api = {
     const wrapped = (_event: unknown, state: AppState): void => listener(state);
     ipcRenderer.on('state:changed', wrapped);
     return () => ipcRenderer.removeListener('state:changed', wrapped);
+  },
+  onLocalReinstallChanged: (listener: (status: import('../shared/local-reinstall.js').LocalReinstallStatus) => void): (() => void) => {
+    const wrapped = (_event: unknown, status: import('../shared/local-reinstall.js').LocalReinstallStatus): void => listener(status);
+    ipcRenderer.on('localReinstall:changed', wrapped);
+    return () => ipcRenderer.removeListener('localReinstall:changed', wrapped);
   },
   onLogEntry: (listener: (entry: LogEntry) => void): (() => void) => {
     const wrapped = (_event: unknown, entry: LogEntry): void => listener(entry);

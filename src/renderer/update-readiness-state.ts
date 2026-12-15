@@ -28,7 +28,7 @@ export function updateReadiness(next: AppState): ReadinessRow[] {
   const connectionFailed = ['offline', 'auth-failed', 'tunnel-unavailable'].includes(status.state);
   const rows: ReadinessRow[] = [
     { id: 'app', label: 'Chat On Steroids', status: appReady ? 'pass' : update.stage === 'failed' ? 'fail' : 'not-run',
-      detail: t('Version {0}', [update.current]) + ' · ' + appDetail,
+      detail: t('Version {0}', [next.displayVersion ?? update.current]) + ' · ' + appDetail,
       reason: update.stage === 'failed' && update.error ? updateErrorText(update.error) : undefined,
       nextStep: update.stage === 'failed' ? updateErrorNeedsDiagnostics(update.error)
         ? updateErrorNextStep(update.error!) : t('Choose Update all to retry. You can keep using the current app.')

@@ -268,7 +268,7 @@ export async function readTextFile(
   // Returns whether the stream should keep going, which is no longer the same question as
   // whether the line was kept: past `endLine` the scan runs on to finish counting the file
   // while buffering nothing, so the header can state a total the caller can act on.
-  const pushLine = (line: string): boolean => {
+  const pushLine = (source: string, start: number, end: number): boolean => {
     lineNo++;
     if (lineNo < startLine) return true;
     if (lineNo > endLine) {
@@ -276,6 +276,9 @@ export async function readTextFile(
       return countToEnd;
     }
     if (budgetExhausted) return countToEnd;
+    // Only materialize lines that can still enter the output. The rest of a
+    // counted range needs the delimiter position, not a substring or CR scan.
+    const line = source.slice(start, end > start && source.charCodeAt(end - 1) === 13 ? end - 1 : end);
     const size = Buffer.byteLength(line, 'utf8') + 1;
     if (bytesReturned + size > maxBytes) {
       // Returning zero lines and telling the caller to resume at the same line is an infinite
@@ -312,17 +315,18 @@ export async function readTextFile(
       decoder = new TextDecoder(detectTextFormat(chunk).encoding);
     }
     carry += decoder.decode(chunk, { stream: true });
+    let start = 0;
     let index = carry.indexOf('\n');
     while (index !== -1) {
-      const line = carry.slice(0, index).replace(/\r$/, '');
-      carry = carry.slice(index + 1);
-      if (!pushLine(line)) {
+      if (!pushLine(carry, start, index)) {
         sawAllLines = false;
-        carry = '';
         break;
       }
-      index = carry.indexOf('\n');
+      start = index + 1;
+      index = carry.indexOf('\n', start);
     }
+    // Keep only the unfinished line, once per chunk rather than once per line.
+    carry = sawAllLines ? carry.slice(start) : '';
     if (carry.length > MAX_DECODED_LINE_CHARS) {
       throw new LongLineReadError(
         `A line exceeds the safe decoded-line limit (${formatBytes(MAX_DECODED_LINE_CHARS)}). Narrow or transform the file before reading it.`
@@ -334,7 +338,7 @@ export async function readTextFile(
   if (sawAllLines && decoder !== null) {
     carry += decoder.decode();
     if (carry.length > 0) {
-      if (!pushLine(carry.replace(/\r$/, ''))) sawAllLines = false;
+      if (!pushLine(carry, 0, carry.length)) sawAllLines = false;
     }
   }
 

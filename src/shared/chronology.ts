@@ -284,27 +284,35 @@ export function projectTimeline<T extends Chronological>(
   entries: readonly T[], turns: TimelineTurns = {}, requests: RequestTurns = {},
   messages: Iterable<Chronological> = entries
 ): T[] {
-  const starts = Object.values(turns).sort((a, b) => a.origin - b.origin);
+  let starts: TimelineTurns[string][] | undefined;
+  const turnStarts = () => starts ??= Object.values(turns).sort((a, b) => a.origin - b.origin);
   // Reload can lose the document-local owner of later public prose. An earlier
   // canonical message of that exact native response still proves its display group.
   // Resolve from all canonical messages, including anchors/conflicts outside this
   // page. This neither coalesces sibling messages nor grants a lifecycle turnId.
-  const responses = new Map<string, TimelineTurns[string] | null>();
-  for (const message of messages) {
-    if (!message.turnId) continue;
-    const key = assistantResponseKey(message);
-    if (!key) continue;
-    const resolved = message.kind === 'assistant_message' ? effectiveFinalTurnId(turns, message) : message.turnId;
-    const boundary = resolved ? turns[responseTurnId(turns, resolved)] ?? null : null;
-    if (!responses.has(key)) responses.set(key, boundary);
-    else if (!boundary || responses.get(key)?.origin !== boundary.origin) responses.set(key, null);
-  }
+  // An incremental page of explicitly owned work needs neither a global response census nor
+  // a sorted turn index. Construct each only when a row actually uses that fallback.
+  let responses: Map<string, TimelineTurns[string] | null> | undefined;
+  const responseOwners = () => {
+    if (responses) return responses;
+    responses = new Map();
+    for (const message of messages) {
+      if (!message.turnId) continue;
+      const key = assistantResponseKey(message);
+      if (!key) continue;
+      const resolved = message.kind === 'assistant_message' ? effectiveFinalTurnId(turns, message) : message.turnId;
+      const boundary = resolved ? turns[responseTurnId(turns, resolved)] ?? null : null;
+      if (!responses.has(key)) responses.set(key, boundary);
+      else if (!boundary || responses.get(key)?.origin !== boundary.origin) responses.set(key, null);
+    }
+    return responses;
+  };
   return entries.map(entry => {
     const resolvedTurnId = entry.kind === 'assistant_message' ? effectiveFinalTurnId(turns, entry) : entry.turnId;
     let boundary = resolvedTurnId ? turns[responseTurnId(turns, resolvedTurnId)] : undefined;
     if (!entry.turnId) {
       const response = assistantResponseKey(entry);
-      if (response) boundary = responses.get(response) ?? undefined;
+      if (response) boundary = responseOwners().get(response) ?? undefined;
     }
     // Older recorders dropped the local turn after its end. Its earlier exact request
     // proof still places the call, including when that proof lies outside this page.
@@ -315,11 +323,12 @@ export function projectTimeline<T extends Chronological>(
     // late in one run) was positioned at that late write and drawn below the newer turn's work. Its
     // provider timestamp names the turn it was written in.
     const written = !boundary && !entry.turnId && entry.kind === 'assistant_message' ? authoredTimeOf(entry) : undefined;
-    if (written !== undefined && starts.some(start => start.time > written && start.origin < positionOf(entry))) {
+    if (written !== undefined && turnStarts().some(start => start.time > written && start.origin < positionOf(entry))) {
       const owner = turnOpenAt(turns, written);
       if (owner) boundary = turns[owner];
     }
     if (!boundary && requestOwner === undefined && !entry.turnId && entry.kind !== 'user_message' && entry.kind !== 'assistant_message' && entry.kind !== 'native_image') {
+      const starts = turnStarts();
       let low = 0, high = starts.length;
       while (low < high) {
         const mid = (low + high) >>> 1;

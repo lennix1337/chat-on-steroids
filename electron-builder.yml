@@ -75,6 +75,8 @@ win:
   target: nsis
   icon: build/icon.ico
   requestedExecutionLevel: asInvoker
+  # Preserve the byte-verified upstream Axish binary even when CoS is signed.
+  signExts: ['!axish.exe']
   files:
     - from: resources/packaging/native/win32/${arch}/node_modules
       to: node_modules
@@ -88,6 +90,9 @@ win:
     - from: resources/packaging/rg/win32/${arch}
       to: rg
       filter: ['**/*']
+    - from: resources/packaging/axish/win32/${arch}
+      to: axish
+      filter: ['axish.exe', 'LICENSE', 'DEPENDENCY-NOTICES.txt', 'VERSION']
 
 nsis:
   include: scripts/windows-installer-acl.nsh

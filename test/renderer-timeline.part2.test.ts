@@ -80,6 +80,31 @@ it('loads recorded tool images on expansion and hides truncated binary envelopes
   expect(tool.querySelector('img')?.getAttribute('src')).toBe('data:image/png;base64,YQ==');
 });
 
+it('releases closed tool images and stops reads from a discarded output instance', async () => {
+  const app = await boot([]);
+  const { w } = app;
+  const event = toolCall(1, 'discarded-image') as Extract<SessionEvent, { kind: 'tool_call' }>;
+  event.call.tool = 'get_viewport_screenshot';
+  event.call.assets = ['abcdefab.png', 'abcdefac.png'].map(id => ({ id, mimeType: 'image/png', bytes: 99 }));
+  let finishFirst!: (result: { ok: boolean; data: string }) => void;
+  const getImage = vi.fn(async () => ({ ok: true, data: 'data:image/png;base64,YQ==' }));
+  getImage.mockImplementationOnce(() => new Promise(resolve => { finishFirst = resolve; }));
+  (w as any).api.getSessionImage = getImage;
+  await app.append([event]);
+  const tool = w.document.querySelector('details.tool') as HTMLDetailsElement;
+  tool.open = true; tool.dispatchEvent(new w.Event('toggle')); await settle();
+  const previous = tool.querySelector('.raw')!;
+  expect(getImage).toHaveBeenCalledTimes(1);
+  tool.open = false; tool.dispatchEvent(new w.Event('toggle'));
+  expect(tool.querySelector('.raw')).toBeNull();
+  tool.open = true; tool.dispatchEvent(new w.Event('toggle')); await settle();
+  expect(tool.querySelectorAll('img')).toHaveLength(2);
+  finishFirst({ ok: true, data: 'data:image/png;base64,YQ==' }); await settle();
+  expect(getImage).toHaveBeenCalledTimes(3);
+  expect(previous.querySelector('img')).toBeNull();
+  expect(tool.querySelectorAll('img')).toHaveLength(2);
+});
+
 it("shows a project's older chats when it is expanded, asking for that project's pages only", async () => {
   const f = await olderProjectFixture(); f.heading().click(); await settle();
   expect(f.w.document.querySelector('.project-group [data-id="older-parent"]')).not.toBeNull();
@@ -1810,6 +1835,15 @@ describe('an answer while ChatGPT writes it', () => {
     expect(selection.toString()).toBe('Alpha');
   });
 
+  it('keeps the selected later block when a native decoration revises an earlier block', async () => {
+    const body = 'Alpha.\n\nBeta.';
+    const { w, append } = await boot([answer(1, body)]);
+    const beta = blocks(w)[1]!;
+    await append([answer(2, body, { renderedHtml: text('<p data-cos-tone="success">Alpha.</p><p>Beta.</p>') })]);
+    expect(blocks(w)[0]!.classList.contains('markdown-presentation-tone-success')).toBe(true);
+    expect(blocks(w)[1]).toBe(beta);
+  });
+
   it('fades in only the blocks a revision adds, not the one that grew', async () => {
     const { w, append } = await boot([answer(1, 'Alpha.\n\nBeta')]);
     await append([answer(2, 'Alpha.\n\nBeta grew.\n\nGamma.\n\n- Delta')]);
@@ -2005,6 +2039,47 @@ describe('an answer while ChatGPT writes it', () => {
       expect(shown(w)).toEqual(['Alpha.', 'Beta is done.', 'Gamma.']);
       // The final event is not held: it draws its own time.
       expect(w.document.querySelector('.ev-assistant_message time')!.textContent).not.toBe(clock);
+      lex.mockRestore();
+    });
+
+    it('draws a late native color on a held completed paragraph but ignores the growing tail', async () => {
+      const body = 'Alpha.\n\nBe';
+      const { w, append } = await boot([start, written(2, body, { renderedHtml: text('<p>Alpha.</p><p>Be</p>') })]);
+      await append([written(3, body, { renderedHtml: text('<p data-cos-tone="success">Alpha.</p><p>Be</p>') })]);
+      expect(blocks(w)[0]!.classList.contains('markdown-presentation-tone-success')).toBe(true);
+      const alpha = blocks(w)[0];
+      const lex = vi.spyOn(Lexer, 'lex');
+      await append([written(4, 'Alpha.\n\nBeta is', { renderedHtml: text('<p data-cos-tone="success">Alpha.</p><p data-cos-tone="muted">Beta is</p>') })]);
+      expect(lex).not.toHaveBeenCalled();
+      expect(blocks(w)[0]).toBe(alpha);
+      lex.mockRestore();
+    });
+
+    it('hydrates a late native icon without repainting an unchanged completed block', async () => {
+      const body = 'Alpha.\n\nBe';
+      const svg = '<svg data-d-component="icon" viewBox="0 0 24 24"><path d="M2 2L20 20" stroke="currentColor"/></svg>';
+      const { w, append } = await boot([start, written(2, body, { renderedHtml: text('<p>Alpha.</p><p>Be</p>') })]);
+      await append([written(3, body, { renderedHtml: text(`<p>${svg}Alpha.</p><p>Be</p>`) })]);
+      expect(blocks(w)[0]!.querySelector('svg')).not.toBeNull();
+      const alpha = blocks(w)[0];
+      const lex = vi.spyOn(Lexer, 'lex');
+      await append([written(4, 'Alpha.\n\nBeta is', { renderedHtml: text(`<p data-unused="new">${svg}Alpha.</p><p>Beta is</p>`) })]);
+      expect(lex).not.toHaveBeenCalled();
+      expect(blocks(w)[0]).toBe(alpha);
+      lex.mockRestore();
+    });
+
+    it('ignores a growing unrelated table with the same headers as a completed table', async () => {
+      const body = '| A | B |\n| --- | --- |\n| One | Two |\n\n';
+      const table = '<table><tr><th>A</th><th>B</th></tr><tr><td data-cos-tone="success">One</td><td>Two</td></tr></table>';
+      const tail = (value: string) => `<table><tr><th>A</th><th>B</th></tr><tr><td>${value}</td><td>Other</td></tr></table>`;
+      const { w, append } = await boot([start, written(2, body + 'Be', { renderedHtml: text(table + tail('Be')) })]);
+      const row = w.document.querySelector('.ev-assistant_message');
+      expect(row?.querySelector('td.markdown-presentation-tone-success')?.textContent).toBe('One');
+      const lex = vi.spyOn(Lexer, 'lex');
+      await append([written(3, body + 'Beta is', { renderedHtml: text(table + tail('Beta is')) })]);
+      expect(lex).not.toHaveBeenCalled();
+      expect(w.document.querySelector('.ev-assistant_message')).toBe(row);
       lex.mockRestore();
     });
 

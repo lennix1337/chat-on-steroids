@@ -30,8 +30,9 @@ import { lastRequestAt, selfTestHeaders, startMcpServer, tunnelProbeHeaders, typ
 import { lastToolCallAt, type ToolContext } from '../src/main/mcp/tools.js';
 import { publishPluginSurface, pluginRefreshStatuses, resetPluginRefreshForTests } from '../src/main/plugin-refresh.js';
 import { friendlyError } from '../src/main/mcp/kernel.js';
+import * as kernel from '../src/main/mcp/kernel.js';
 import { serverInstructions } from '../src/main/mcp/instructions.js';
-import { SURFACE_LIST, surfaceDefinition, type SurfaceId } from '../src/main/mcp/surfaces.js';
+import { SURFACE_LIST, surfaceDefinition, desktopToolNames, surfaceIsUseful, type SurfaceId } from '../src/main/mcp/surfaces.js';
 import {
   createSession,
   initSessionStore,
@@ -81,6 +82,7 @@ import {
 import { unifiedExecManager } from '../src/main/codex/manager.js';
 import * as execHints from '../src/main/exec-hints.js';
 import { locateRipgrep } from '../src/main/ripgrep.js';
+import { locateAxish } from '../src/main/codex/axish.js';
 import { IS_WINDOWS, makeTempDir, removeTempDir, writeTree } from './helpers.js';
 
 // ---------------------------------------------------------------- transport
@@ -1975,6 +1977,54 @@ describe('desktop capabilities', () => {
   beforeEach(() => { getConfig().ui.desktopUnattributed = true; });
   afterEach(() => { delete getConfig().ui.desktopUnattributed; });
 
+  it('omits browser MCP tools from discovery without removing native desktop tools', async () => {
+    const config = getConfig();
+    const previous = config.mcp;
+    const previousAllowance = config.multiAgent.allowUnattributedCalls;
+    try {
+      // The HTTP fixture has no chat identity; code mode has its own unattributed-call gate.
+      config.multiAgent.allowUnattributedCalls = true;
+      const mcp = { ...previous, browserToolsEnabled: false };
+      config.mcp = mcp;
+      ctx.readOnly = false;
+      ctx.caps = withCaps({ screen: true, control: true, clipboardRead: true, clipboardWrite: true });
+      const names = toolNames(await desktop('tools/list'));
+      expect(serverInstructions(ctx, 'core')).not.toContain('browser_snapshot');
+      expect(serverInstructions(ctx, 'core')).not.toContain('background browser tabs');
+      expect(surfaceDefinition('desktop').description).not.toContain('browser tabs');
+      expect(serverInstructions(ctx, 'desktop')).not.toContain('browser_snapshot');
+      expect(failed(await desktop('tools/call', { name: 'browser_tabs', arguments: { action: 'list' } }))).toBe(true);
+      for (const name of BROWSER_TOOLS) expect(names).not.toContain(name);
+      if (names.includes('exec')) {
+        const script = await desktop('tools/call', { name: 'exec', arguments: { code: 'text(ALL_TOOLS.map(t => t.name));' } });
+        expect(failed(script), textOf(script)).toBe(false);
+        for (const name of BROWSER_TOOLS) expect(textOf(script)).not.toContain(name);
+      }
+      if (IS_WINDOWS) {
+        for (const name of WINDOWS_COMPUTER_METHODS) expect(names).toContain(name);
+        expect(names).toContain('read_clipboard');
+        expect(names).toContain('write_clipboard');
+      } else if (process.platform === 'darwin') {
+        expect(names).toContain('observe');
+        expect(names).toContain('computer');
+      }
+      const linux = config.ui.linuxDesktopEnabled;
+      try {
+        config.ui.linuxDesktopEnabled = false;
+        expect(desktopToolNames(ctx.caps, 'linux')).toEqual([]);
+        expect(surfaceIsUseful('desktop', ctx.caps, 'linux')).toBe(false);
+        config.ui.linuxDesktopEnabled = true;
+        expect(desktopToolNames(ctx.caps, 'linux')).toEqual(['linux_observe', 'linux_act']);
+        expect(surfaceIsUseful('desktop', ctx.caps, 'linux')).toBe(true);
+      } finally { config.ui.linuxDesktopEnabled = linux; }
+      config.mcp = { ...previous, browserToolsEnabled: true };
+      expect(toolNames(await desktop('tools/list'))).toEqual(expect.arrayContaining([...BROWSER_TOOLS]));
+    } finally {
+      config.mcp = previous;
+      config.multiAgent.allowUnattributedCalls = previousAllowance;
+    }
+  });
+
   it.skipIf(!IS_WINDOWS && process.platform !== 'darwin')('refuses desktop control for a call without a known chat unless the person allowed it (2026-10-30)', async () => {
     ctx.readOnly = false;
     ctx.caps = withCaps({ screen: true, control: true });
@@ -2764,6 +2814,11 @@ describe('bounded output', () => {
     expect(text).toContain('lines 1-1 of 2');
   });
 
+  const GLOB_SCAN_TEST_TIMEOUT_MS = 120_000;
+  // Creating 5,000 files and removing them again takes 3 to 7 seconds on the hosted Windows runner (38 passing CI runs on
+  // 2026-12-12 and 13; one took 21 s). In one run the file system stalled for over 30 s twice in a row, so the default 30 s
+  // limit and its one retry both timed out while the rerun passed in 4.9 s. The scan itself is not slow: the limit is for
+  // the setup and cleanup, so this one test gets more room than the default.
   it('reports an exhausted glob scan instead of claiming there were no matches', async () => {
     const broad = path.join(approved, 'glob-scan-cap');
     await fs.mkdir(broad, { recursive: true });
@@ -2790,7 +2845,7 @@ describe('bounded output', () => {
     } finally {
       await fs.rm(broad, { recursive: true, force: true });
     }
-  });
+  }, GLOB_SCAN_TEST_TIMEOUT_MS);
 
   it('does not call an exactly-full glob result truncated until a 21st match actually exists', async () => {
     const folder = path.join(approved, 'exact-glob-cap');
@@ -3293,6 +3348,79 @@ describe('exec_command and write_stdin', () => {
     ctx.readOnly = false;
     ctx.caps = withCaps({ command: true });
     getConfig().commandAllowlist = { enabled: false, mode: 'allow', rules: [] };
+  });
+
+  it.runIf(Boolean(locateAxish()))('executes bundled Axish through MCP, preserving completed session results and policy', async () => {
+    const launch = vi.spyOn(unifiedExecManager, 'execCommand');
+    try {
+      const reply = await core('tools/call', {
+        name: 'exec_command', arguments: { cmd: 'echo cos_axish_mcp', shell: 'axish', workdir: '/workspace' }
+      });
+      expect(failed(reply), textOf(reply)).toBe(false);
+      expect(textOf(reply)).toContain('cos_axish_mcp');
+      expect(launch).toHaveBeenLastCalledWith(expect.objectContaining({ command: [locateAxish(), '--no-daemon', '--raw', '-c', 'echo cos_axish_mcp'], tty: false }));
+      const compound = await core('tools/call', {
+        name: 'exec_command', arguments: { cmd: 'echo first && echo second', shell: 'axish', workdir: '/workspace' }
+      });
+      expect(failed(compound), textOf(compound)).toBe(true);
+      expect(textOf(compound)).toContain('AXISH_UNSUPPORTED_COMMAND');
+      expect(launch).toHaveBeenCalledTimes(1);
+      const external = await core('tools/call', {
+        name: 'exec_command', arguments: { cmd: 'node -e "process.exit(-1)"', shell: 'axish', workdir: '/workspace' }
+      });
+      expect(failed(external)).toBe(true);
+      expect(textOf(external)).toContain('AXISH_UNSUPPORTED_COMMAND');
+      expect(launch).toHaveBeenCalledTimes(1);
+      launch.mockClear();
+      getConfig().commandAllowlist = { enabled: true, mode: 'allow', rules: ['echo cos_axish_mcp'] };
+      const refused = await core('tools/call', {
+        name: 'exec_command', arguments: { cmd: 'echo cos_axish_mcp', shell: 'axish', workdir: '/workspace' }
+      });
+      expect(failed(refused)).toBe(true);
+      expect(textOf(refused)).toContain('AXISH_UNAVAILABLE');
+      expect(launch).not.toHaveBeenCalled();
+    } finally { launch.mockRestore(); }
+  });
+
+  it.runIf(Boolean(locateAxish() && locateRipgrep()))('uses direct ripgrep for the explicit native search path and preserves errors', async () => {
+    const launch = vi.spyOn(unifiedExecManager, 'execCommand');
+    try {
+      const missing = await core('tools/call', {
+        name: 'exec_command', arguments: { cmd: 'rg -n needle missing-axish-fixture.txt', shell: 'axish', workdir: '/workspace' }
+      });
+      expect(textOf(missing)).toContain('Process exited with code 2');
+      expect(textOf(missing)).toContain('missing-axish-fixture.txt');
+      expect(launch).toHaveBeenLastCalledWith(expect.objectContaining({ command: [locateRipgrep(), '-n', 'needle', 'missing-axish-fixture.txt'], tty: false }));
+      const absent = await core('tools/call', {
+        name: 'exec_command', arguments: { cmd: 'rg -n impossible_axish_search_token_8365 notes.txt', shell: 'axish', workdir: '/workspace' }
+      });
+      expect(textOf(absent)).toContain('Process exited with code 1');
+      expect(failed(absent), textOf(absent)).toBe(false);
+    } finally { launch.mockRestore(); }
+  });
+
+  it('rechecks an enabled or changed command policy at the final launch boundary', async () => {
+    const command = IS_WINDOWS ? 'Write-Output policy-race' : 'echo policy-race';
+    const validate = kernel.validatedWorkspace;
+    for (const shell of [undefined, ...(locateAxish() ? ['axish'] : [])]) {
+      getConfig().commandAllowlist = { enabled: false, mode: 'allow', rules: [] };
+      let calls = 0;
+      const gate = vi.spyOn(kernel, 'validatedWorkspace').mockImplementation(async () => {
+        const result = await validate();
+        if (++calls === 3) getConfig().commandAllowlist = { enabled: true, mode: 'allow', rules: [] };
+        return result;
+      });
+      const launch = vi.spyOn(unifiedExecManager, 'execCommand');
+      try {
+        const reply = await core('tools/call', { name: 'exec_command', arguments: {
+          cmd: shell === 'axish' ? 'echo policy-race' : command, ...(shell ? { shell } : {}), workdir: '/workspace'
+        } });
+        expect(calls).toBe(3);
+        expect(failed(reply), textOf(reply)).toBe(true);
+        expect(textOf(reply)).toContain(shell === 'axish' ? 'AXISH_UNAVAILABLE' : 'COMMAND_NOT_ALLOWED');
+        expect(launch).not.toHaveBeenCalled();
+      } finally { gate.mockRestore(); launch.mockRestore(); }
+    }
   });
 
   it('enforces the same optional policy at the shared handler before process launch', async () => {

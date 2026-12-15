@@ -68,6 +68,8 @@ const REAL_OUTAGE_LINES = [
   'poll failed; backing off: dial tcp: i/o timeout',
   'poll failed; backing off: connection refused',
   'poll failed; backing off: network is unreachable',
+  'poll failed; backing off: controlplane client: poll transport failed (network_error)',
+  'WARN control-plane DNS resolution failed',
   'poll timed out; backing off: context deadline exceeded'
 ];
 
@@ -88,11 +90,13 @@ describe('network error classification', () => {
     expect(isUnreachableError('mcp probe failed: context deadline exceeded')).toBe(false);
     expect(isUnreachableError('dial tcp: i/o timeout')).toBe(false);
     expect(isUnreachableError('context deadline exceeded while probing the local MCP server')).toBe(false);
+    expect(isUnreachableError('MCP probe failed: poll transport failed (network_error)')).toBe(false);
+    expect(isUnreachableError('DNS resolution failed')).toBe(false);
   });
 
   it('explains the cause in words a non-engineer can act on', () => {
     expect(describeNetworkError('lookup api.openai.com: no such host')).toBe(
-      'no internet connection'
+      'DNS resolution failed'
     );
     expect(describeNetworkError('wsarecv: An established connection was aborted')).toBe(
       'the connection dropped'

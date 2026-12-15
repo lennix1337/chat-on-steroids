@@ -64,6 +64,7 @@ import {
 import { approvalCardWaiting } from '../approval-wait.js';
 import { maybeParseApplyPatchForExec } from '../codex/apply-patch/invocation.js';
 import { composeCommandBatch, parseCommandBatchSections } from '../codex/command-batch.js';
+import { nativeAxishArguments, locateAxish, nativeAxishCommand } from '../codex/axish.js';
 import { formatExecOutputForModel, newStreamOutput } from '../codex/exec-output.js';
 import { DEFAULT_TRUNCATION_POLICY, EXEC_OUTPUT_CEILING_POLICY, unifiedExecManager } from '../codex/manager.js';
 import {
@@ -79,8 +80,7 @@ import {
 import {
   UnifiedExecError,
   applyUnifiedExecEnv,
-  execCommandResponseText,
-  execCommandStructuredOutput,
+  formatExecCommandResult,
   type ExecCommandToolOutput
 } from '../codex/unified-exec.js';
 import {
@@ -835,7 +835,18 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
           }
           const server = dir.remote;
           if (input.validation_paths && (!reg.caps.read || server)) return fail('VALIDATION_SCOPE_UNAVAILABLE: validation_paths requires Read permission and a local workdir. No command was run.');
-          const shell = server
+          const explicitAxish = input.shell?.toLowerCase() === 'axish';
+          const axishExecutable = explicitAxish && !server ? locateAxish() : null;
+          if (explicitAxish && (!axishExecutable || server || isBatch || input.tty || input.login || getConfig().commandAllowlist.enabled)) {
+            return fail('AXISH_UNAVAILABLE: Axish needs the bundled Windows x64 executable, a local single noninteractive command, no login profile, and no command policy. No command was run.');
+          }
+          const nativeCommand = explicitAxish ? nativeAxishCommand(rawCommands[0]!) : null;
+          if (explicitAxish && nativeCommand === null) {
+            return fail('AXISH_UNSUPPORTED_COMMAND: Axish 0.2.0 supports only literal native read/search commands here. Use the default shell for scripts, external executables, unsupported flags, pipelines and mutations. No command was run.');
+          }
+          const shell = explicitAxish && axishExecutable
+            ? { shellType: 'sh' as const, shellPath: axishExecutable }
+            : server
             ? SERVER_SHELL
             : input.shell === undefined ? defaultUserShell() : getShellByModelProvidedPath(input.shell, dir.real);
           if (!shell) {
@@ -888,7 +899,7 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
           const boundCommands = rawCommands.map((rawCommand, index) => {
             // These repairs answer this computer's shells and its bundled ripgrep. A server's
             // login shell gets the command exactly as written.
-            if (server) {
+            if (server || explicitAxish) {
               normalizedCommands.push(rawCommand);
               return rawCommand;
             }
@@ -911,17 +922,18 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
             );
             return chained.cmd;
           });
-          if (getConfig().commandAllowlist.enabled) {
+          const currentPolicyError = (): string | null => {
+            const settings = getConfig().commandAllowlist;
+            if (!settings.enabled) return null;
+            if (explicitAxish) return 'AXISH_UNAVAILABLE: the command policy changed before execution. No command was run.';
+            const current = evaluateCommandAllowlist(settings, rawCommands, shell.shellType);
+            if (!current.allowed) return `COMMAND_NOT_ALLOWED${isBatch ? ` in command ${current.commandIndex + 1}` : ''}: ${current.detail} No command was run.`;
             const changed = normalizedCommands.findIndex((command, index) =>
-              !commandHasSameArguments(policy.args[index]!, command, shell.shellType)
-            );
-            if (changed !== -1) {
-              return fail(
-                `COMMAND_NOT_ALLOWED${isBatch ? ` in command ${changed + 1}` : ''}: command normalization changed the authorized argument list. ` +
-                'No command was run. Change the command policy in Settings if this launch should be permitted.'
-              );
-            }
-          }
+              !commandHasSameArguments(current.args[index]!, command, shell.shellType));
+            return changed === -1 ? null : `COMMAND_NOT_ALLOWED${isBatch ? ` in command ${changed + 1}` : ''}: command normalization changed the authorized argument list. No command was run. Change the command policy in Settings if this launch should be permitted.`;
+          };
+          const normalizationError = currentPolicyError();
+          if (normalizationError) return fail(normalizationError);
           // Shell functions/aliases can resolve before applications on PATH. The app deliberately
           // ships ripgrep, parses rg's flags against that exact version, and puts it first on child
           // PATH, so a shadowing `rg` is not a harmless customization: it breaks the normalizer's
@@ -937,9 +949,13 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
           // profile work before the requested command even begins. Keep explicit login=true,
           // but make the deterministic/no-profile path the Windows default.
           const useLoginShell = input.login ?? process.platform !== 'win32';
-          const command = deriveExecArgs(shell, boundCommand, useLoginShell);
+          const command = explicitAxish
+            ? [shell.shellPath, '--no-daemon', '--raw', '-c', nativeCommand!.command]
+            : deriveExecArgs(shell, boundCommand, useLoginShell);
           try {
             await validatedWorkspace();
+            const prePatchPolicyError = currentPolicyError();
+            if (prePatchPolicyError) return fail(prePatchPolicyError);
             // Current Codex intercepts an explicit `apply_patch` shell invocation before spawning
             // the shell process. The parser is the port of apply-patch/src/invocation.rs and uses
             // the same tree-sitter-bash grammar/query as upstream.
@@ -968,9 +984,10 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
                 };
                 noteExec({ running: false, exitCode: null, timedOut: false, durationMs: 0 });
                 noteDetail(commandDetail.replace(/\s+/g, ' ').slice(0, 120));
+                const formatted = formatExecCommandResult(output);
                 return {
-                  content: [{ type: 'text' as const, text: execCommandResponseText(output) }],
-                  structuredContent: execCommandStructuredOutput(output)
+                  content: [{ type: 'text' as const, text: formatted.text }],
+                  structuredContent: formatted.structuredContent
                 };
               }
             }
@@ -997,16 +1014,10 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
               );
             }
 
-            const processId = unifiedExecManager.allocateProcessId();
-            // Process ids are deliberately small/reusable, while chat ownership lives in a
-            // separate registry. Clear any stale row at the allocation boundary so a recycled
-            // id cannot briefly authorize its previous chat before this call publishes the new owner.
-            forgetExecOwner(processId);
-
             const ripgrep = server ? null : locateRipgrep();
             // A server command is one ssh connection of its own; the folder and login shell are
             // set up on the server by `remoteCommand`, so the local side only needs somewhere to run.
-            const executionCommand = server
+            const executionCommand = explicitAxish ? await nativeAxishArguments(shell.shellPath, nativeCommand!, ripgrep) : server
               ? [sshProgram(), ...sshArgs(server, [(input.tty ?? DEFAULT_TTY) ? '-tt' : '-T'], [remoteCommand(dir.real, boundCommand)])]
               : deriveExecArgs(shell,
                 withPosixPathPrefix(boundCommand, shell.shellType, ripgrep ? nodePath.dirname(ripgrep) : null), useLoginShell);
@@ -1016,8 +1027,16 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
               return fail(`VALIDATION_SCOPE_UNAVAILABLE: ${validationBefore.reason ?? 'unavailable'}. Check the named local files and read permission; no command was run.`);
             }
             await validatedWorkspace();
+            const preLaunchPolicyError = currentPolicyError();
+            if (preLaunchPolicyError) return fail(preLaunchPolicyError);
+            const processId = unifiedExecManager.allocateProcessId();
+            // Process ids are reusable; never leave a reservation from a refused preflight.
+            forgetExecOwner(processId);
             const output = await unifiedExecManager.execCommand({
               classifyExit: (exitCode, rawOutput) => {
+                if (explicitAxish && nativeCommand?.program === 'rg') {
+                  return nonZeroExitIsBenign(bindBundledRipgrep(nativeCommand.command, 'sh', ripgrep), exitCode, rawOutput);
+                }
                 if (!batch) return nonZeroExitIsBenign(boundCommand, exitCode, rawOutput);
                 const sections = parseCommandBatchSections(rawOutput, batch.marker);
                 const nonzero = sections.filter(section => section.exitCode !== 0);
@@ -1040,7 +1059,7 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
             // Which exact session or temporary request principal may later write to this
             // process id. Request custody upgrades lazily when exact correlation arrives.
             noteExecOwner(output.processId ?? output.completedSessionId ?? null, owner);
-            const responseText = execCommandResponseText(output);
+            const { text: responseText, structuredContent } = formatExecCommandResult(output);
             // A search that found nothing exits 1 and has not failed. Recording it as an
             // error made a session's error count meaningless; see exec-hints.ts for why this
             // cannot launder a real failure. `benign` only ever *withholds* the error mark —
@@ -1071,7 +1090,7 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
               commandNotes.push(`Validation revision: ${evidence.state}. Only the named file set is covered. Inspect session_context quality for freshness.`);
             }
             noteDetail(commandDetail.replace(/\s+/g, ' ').slice(0, 120));
-            logInfo(`tool exec_command ${shell.shellType} -> ${output.processId ?? `exit ${output.exitCode ?? 'unknown'}`}`);
+            logInfo(`tool exec_command ${explicitAxish ? nativeCommand?.program === 'rg' ? 'rg-direct' : 'axish' : shell.shellType} -> ${output.processId ?? `exit ${output.exitCode ?? 'unknown'}`}`);
             // `benign` was previously spent only on the error count, leaving the model to read
             // `Process exited with code 1` under an empty body and re-run a search that had
             // already answered. It is the same classification, now also said out loud.
@@ -1127,7 +1146,7 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
             return {
               content: [{ type: 'text' as const, text: withExecNotes(responseText, notes) }],
               structuredContent: {
-                ...execCommandStructuredOutput(output),
+                ...structuredContent,
                 ...(notes.length > 0 ? { supplemental_context: execNotesText(notes) } : {})
               }
             };
@@ -1210,9 +1229,10 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
               durationMs: output.wallTimeMs
             });
             logInfo(`tool write_stdin ${input.session_id} (${(input.chars ?? '').length} chars)`);
+            const formatted = formatExecCommandResult(output);
             return {
-              content: [{ type: 'text' as const, text: execCommandResponseText(output) }],
-              structuredContent: execCommandStructuredOutput(output)
+              content: [{ type: 'text' as const, text: formatted.text }],
+              structuredContent: formatted.structuredContent
             };
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error);

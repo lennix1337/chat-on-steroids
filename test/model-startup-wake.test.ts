@@ -20,7 +20,7 @@ function harness(status = 200, unavailableSocket = false, drain = async () => {}
     activeTabs, connectionEpoch: 0, pairing: null, pairingEpoch: -1, pairingReconnect: false, extensionReloadPending: false, setTimeout, clearTimeout,
     discover: async () => ({ port: 8765, compatible: true }), load: async () => {},
     fetchBounded: async () => ({ response: { ok: status === 200, status }, data: {} }),
-    REQUEST_TIMEOUT_MS: 15000, TIMED_OUT: 'timed_out', versionHeaders: () => ({}), maintain,
+    REQUEST_TIMEOUT_MS: 15000, TIMED_OUT: 'timed_out', versionHeaders: () => ({}), workerInstanceHeaders: () => ({}), maintain,
     persist: async () => {}, latchAppDisconnect: async () => {}, forgetPort: () => {},
     drainCommandAcks: async () => {}, drain, drainCloses: async () => {} });
   vm.runInContext(`${wake}\n${transport}\nglobalThis.callBridge = call; globalThis.closeWake = closeWakeSocket;`, context);

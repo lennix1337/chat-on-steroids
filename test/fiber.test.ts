@@ -363,7 +363,7 @@ interface TurnFixture {
   viewItems?: any[];
   viewStatus?: string;
   /** A visible `.markdown` block: its text, or markup when the test is about the markup. */
-  rendered?: Array<string | { html: string; nativeId?: string; selectedMessageId?: string; selectedConversationId?: string;
+  rendered?: Array<string | { html: string; nativeId?: string; selectedMessageId?: string; selectedConversationId?: string; rootStyle?: string;
     fiberProps?: Record<string, unknown>; fiber?: Fiber; staleMessageStamp?: string; pillFibers?: Fiber[] }>;
   activities?: Array<{ label: string; fiber: Fiber; staleThoughtStamp?: string; v5?: boolean }>;
   images?: Array<{ assetId: string; clones?: number }>;
@@ -392,6 +392,8 @@ async function scan(
   thoughtStamps: Array<string | null>;
   imageStamps: Array<string | null>;
   repeatedStampMutations: number;
+  cleanupQueries: number;
+  historicalCleanupQueries: number;
   turns: TurnEvidence[];
 }> {
   const dom = new JSDOM('<!doctype html><html><body></body></html>', {
@@ -477,6 +479,7 @@ async function scan(
       if (typeof entry === 'string') block.textContent = entry;
       else {
         block.innerHTML = entry.html;
+        if (entry.rootStyle) block.setAttribute('style', entry.rootStyle);
         if (entry.nativeId) block.setAttribute('data-message-id', entry.nativeId);
         if (entry.fiberProps) (block as unknown as Record<string, unknown>)['__reactFiber$qlrmvxwbkkq'] = chain(entry.fiberProps);
         if (entry.fiber) (block as unknown as Record<string, unknown>)['__reactFiber$qlrmvxwbkkq'] = entry.fiber;
@@ -530,6 +533,17 @@ async function scan(
     return row;
   });
 
+  let cleanupQueries = 0, historicalCleanupQueries = 0;
+  const documentQuery = document.querySelectorAll.bind(document);
+  const elementQuery = window.Element.prototype.querySelectorAll;
+  document.querySelectorAll = ((selector: string) => {
+    if (selector.includes('[data-clf-fiber-message]') && selector.includes('[data-clf-fiber-turn]')) cleanupQueries++;
+    return documentQuery(selector);
+  }) as typeof document.querySelectorAll;
+  window.Element.prototype.querySelectorAll = function(selector: string) {
+    if (selector.includes('[data-clf-fiber-message]') && selector.includes('.markdown')) historicalCleanupQueries++;
+    return elementQuery.call(this, selector);
+  };
   window.eval(source);
 
   const nonce = 'test-nonce';
@@ -553,7 +567,7 @@ async function scan(
   if (repeatStableScan) {
     const observer = new window.MutationObserver(() => {});
     observer.observe(document.body, { subtree: true, attributes: true,
-      attributeFilter: ['data-clf-fiber-turn', 'data-clf-fiber-message', 'data-clf-fiber-thought'] });
+      attributeFilter: ['data-clf-fiber', 'data-clf-fiber-turn', 'data-clf-fiber-message', 'data-clf-fiber-thought'] });
     window.dispatchEvent(new window.MessageEvent('message', { data: { source: 'clf-fiber-ask', nonce }, source: window }));
     repeatedStampMutations = observer.takeRecords().length;
     observer.disconnect();
@@ -579,6 +593,8 @@ async function scan(
     thoughtStamps,
     imageStamps,
     repeatedStampMutations,
+    cleanupQueries,
+    historicalCleanupQueries,
     turns: (data.turns ?? []) as TurnEvidence[]
   };
 }
@@ -641,6 +657,30 @@ describe('reading a row out of the page', () => {
       expect(result.turns[0]!.messages.every(message => message.role === 'user')).toBe(true);
     }
   );
+
+  it.each(['complete', 'in_progress'] as const)('reports an explicitly empty public trace only for an exact %s shell snapshot', async viewStatus => {
+    const question = { type: 'user-message', messageId: 'trace-question', message: 'Question' };
+    const snapshot = { id: 'empty-shell', messages: [], renderer: 'shell' as const, viewStatus,
+      viewItems: [question, { type: 'chatgpt-reasoning-group', items: [] }] };
+    const empty = await scan([], [snapshot]);
+    expect(empty.turns[0]).toMatchObject({ conversationId: THREAD, question: 'trace-question', messagesComplete: true, trace: [] });
+    for (const viewItems of [
+      [question, { type: 'chatgpt-reasoning-group' }],
+      [question, { type: 'chatgpt-reasoning-group', items: [{ type: 'reasoning', presentation: 'thought' }] }],
+      [question, { type: 'chatgpt-reasoning-group', items: [{ type: 'mcp-tool-call', invocation: { server: APP, tool: `${LINK}/read` } }] }],
+      [question, { type: 'chatgpt-reasoning-group', items: [], activeReasoning: { type: 'reasoning', presentation: 'thought', content: 'Still thinking' } }],
+      [question, { type: 'unknown-public-item' }]
+    ]) {
+      const result = await scan([], [{ ...snapshot, viewItems }]);
+      expect(result.turns[0]?.trace).not.toEqual([]);
+    }
+    const legacy = await scan([], [{ ...snapshot, renderer: 'search' }]);
+    expect(legacy.turns[0]?.trace).toBeUndefined();
+    const noQuestion = await scan([], [{ ...snapshot, viewItems: [
+      { type: 'assistant-message', messageId: 'orphan', phase: 'commentary', content: 'No opening question' }
+    ] }]);
+    expect(noQuestion.turns[0]?.trace).toBeUndefined();
+  });
 
   it('reads the interim updates of a search-unit turn and still ends it, however long its work is (#2157)', async () => {
     const interim = (index: number) => ({ type: 'assistant-message', messageId: `interim-${index}`,
@@ -1200,6 +1240,104 @@ describe('the calls a turn says it made', () => {
     expect(message.renderedHtml.length).toBeGreaterThan(120_000);
     expect(message.renderedHtml).toContain('END_OF_BRIEF');
     expect(message.renderedHtml).not.toContain('data-decor');
+  });
+
+  it('captures bounded native presentation cues without active markup or arbitrary style', async () => {
+    const id = '6d83d23a-24b5-474d-b0a6-410f875ac985';
+    const prose = 'Status Passed';
+    const html = '<div data-d-component="grid" style="grid-template-columns: repeat(2, minmax(0px, 1fr)); gap: 12px; position: fixed">' +
+      '<table><tr><th scope="col" colspan="2" class="text-right font-semibold text-sm">Status</th></tr>' +
+      '<tr><td rowspan="2" style="text-align: center; color: var(--color-text-success); background-image: url(https://example.test/unsafe)" ' +
+      'class="bg-token-surface-success" onclick="alert(1)">Passed</td></tr></table>' +
+      '<script>alert(1)</script><iframe src="https://example.test/unsafe"></iframe>' +
+      '<svg data-d-component="icon" viewBox="0 0 24 24" style="color: var(--color-text-success)"><path d="M12.707 18.707L1 1"/></svg>' +
+      '<svg data-d-component="icon" viewBox="0 0 24 24" onload="alert(1)"><circle r="2"/></svg>' +
+      '<a href="javascript:alert(1)">Unsafe link</a><input type="text" value="PRIVATE_VALUE"><textarea>PRIVATE_TEXT</textarea></div>';
+    const result = await scan([], [{ id: 'styled-final', messages: [authored(id, prose, { endTurn: true, status: 'finished_successfully' })],
+      rendered: [{ html, selectedMessageId: id, selectedConversationId: THREAD, rootStyle: 'text-align: center' }] }]);
+    const message = result.turns[0]!.messages[0]!;
+    expect(message).toMatchObject({ rawText: prose, presentationExact: true, sectionIndex: 0 });
+    const dom = new JSDOM(message.renderedHtml);
+    try {
+      const document = dom.window.document;
+      expect(document.body.firstElementChild?.getAttribute('data-cos-align')).toBe('center');
+      expect(document.querySelector('[data-d-component="grid"]')?.getAttribute('data-cos-style')).toContain('grid-template-columns: repeat(2, minmax(0px, 1fr))');
+      expect(document.querySelector('th')?.outerHTML).toContain('data-cos-align="right"');
+      expect(document.querySelector('th')?.outerHTML).toContain('data-cos-weight="semibold"');
+      expect(document.querySelector('th')?.outerHTML).toContain('data-cos-size="sm"');
+      expect(document.querySelector('th')?.getAttribute('scope')).toBe('col');
+      expect(document.querySelector('th')?.getAttribute('colspan')).toBe('2');
+      expect(document.querySelector('td')?.getAttribute('rowspan')).toBe('2');
+      expect(document.querySelector('td')?.getAttribute('data-cos-align')).toBe('center');
+      expect(document.querySelector('td')?.getAttribute('data-cos-tone')).toBe('success');
+      expect(document.querySelector('td')?.getAttribute('data-cos-bg-tone')).toBe('success');
+      expect(document.querySelector('svg')?.getAttribute('data-cos-tone')).toBe('success');
+      expect(document.querySelectorAll('svg')).toHaveLength(1);
+      expect(document.querySelector('path')?.getAttribute('d')).toBe('M12.707 18.707L1 1');
+      expect(document.querySelector('script, iframe, [style], [onclick], [onload], [value], a[href]')).toBeNull();
+      expect(message.renderedHtml).not.toMatch(/PRIVATE_|example\.test|position: fixed/);
+    } finally { dom.window.close(); }
+  });
+
+  it('captures complete native icon geometry, explicit semantic sizing and portable inherited tone', async () => {
+    const id = '6d83d23a-24b5-474d-b0a6-410f875ac985';
+    const html = '<div data-d-component="box" style="align-items:center">' +
+      '<div data-d-component="row" style="justify-content:space-between">' +
+      '<span class="text-token-text-warning"><svg data-d-component="icon" aria-hidden="true" viewBox="0,0,24,24" width="1em" height="1em" fill="none" stroke="currentColor">' +
+      '<g stroke-width="1.5" stroke-linecap="round"><path d="M1 2L12 18Z"/><circle cx="12" cy="10" r="2"/></g></svg>Ready</span>' +
+      '<svg data-d-component="icon" data-d-size="2xl" viewBox="0 0 24 24"><rect x="1" y="2" width="10" height="12" rx="2" fill="#1a2b3c"/><polygon points="0,0 1,1 2,0"/></svg>' +
+      '<svg data-d-component="icon" viewBox="0 0 24 24" width="18" height="18"><line x1="1" y1="2" x2="3" y2="4"/></svg></div></div>';
+    const result = await scan([], [{ id: 'styled-final', messages: [authored(id, 'Ready', { endTurn: true, status: 'finished_successfully' })],
+      rendered: [{ html, selectedMessageId: id, selectedConversationId: THREAD }] }]);
+    const dom = new JSDOM(result.turns[0]!.messages[0]!.renderedHtml);
+    try {
+      const doc = dom.window.document;
+      const icons = [...doc.querySelectorAll('svg')];
+      expect(icons).toHaveLength(3);
+      expect(icons[0]?.getAttribute('viewBox')).toBe('0 0 24 24');
+      expect(icons[0]?.getAttribute('data-d-size')).toBe('md');
+      expect(icons[0]?.getAttribute('data-cos-tone')).toBe('warning');
+      expect(icons[0]?.getAttribute('stroke')).toBe('currentColor');
+      expect(icons[0]?.querySelector('g')?.getAttribute('stroke-width')).toBe('1.5');
+      expect(icons[0]?.querySelector('circle')?.getAttribute('r')).toBe('2');
+      expect(icons[1]?.getAttribute('data-d-size')).toBe('2xl');
+      expect(icons[1]?.querySelector('rect')?.getAttribute('fill')).toBe('#1a2b3c');
+      expect(icons[2]?.hasAttribute('data-d-size')).toBe(false);
+      expect(doc.querySelector('[data-d-component="box"]')?.getAttribute('data-d-align')).toBe('center');
+      expect(doc.querySelector('[data-d-component="row"]')?.getAttribute('data-d-justify')).toBe('between');
+      expect(doc.querySelector('[style], [class]')).toBeNull();
+      expect(doc.body.textContent).toBe('Ready');
+    } finally { dom.window.close(); }
+  });
+
+  it('drops unsupported or oversized native icons atomically, without losing the authored prose', async () => {
+    const id = '6d83d23a-24b5-474d-b0a6-410f875ac985';
+    const icon = (body: string, attrs = '') => `<svg data-d-component="icon" viewBox="0 0 24 24" ${attrs}><path d="M0 0L12 12"/>${body}</svg>`;
+    const html = '<p>Ready' + [
+      icon('<use href="#missing"/>'),
+      icon('<circle r="1" fill="url(#paint)"/>'),
+      icon('<g transform="rotate(5)"><rect width="1" height="1"/></g>'),
+      icon('<path d="M0 0L1e999 12"/>'),
+      icon('<circle r="1"/>'.repeat(48)),
+      icon('<circle r="1"/>', 'style="filter: blur(1px)"'),
+      icon('<circle r="1"/>', 'onload="alert(1)"'),
+      icon('<circle r="1"/>', 'hidden'),
+      icon('<circle r="1"/>', 'style="color: red"'),
+      icon('<circle r="-1"/>'),
+      icon('<circle r="1" opacity="1.5"/>'),
+      icon('<circle r="1" stroke-width="33"/>'),
+      icon('<path d="M0 0L1 1" pathLength="4"/>'),
+      icon('<circle r="1" fill="#12345"/>'),
+      '<svg data-d-component="icon" viewBox="0 0 .1 24"><circle r="1"/></svg>',
+      '<svg data-d-component="icon" viewBox="0 0 1 24"><circle r="1"/></svg>',
+      '<svg data-d-component="icon"><circle r="1"/></svg>'
+    ].join('') + '</p>';
+    const result = await scan([], [{ id: 'styled-final', messages: [authored(id, 'Ready', { endTurn: true, status: 'finished_successfully' })],
+      rendered: [{ html, selectedMessageId: id, selectedConversationId: THREAD }] }]);
+    const message = result.turns[0]!.messages[0]!;
+    expect(message.rawText).toBe('Ready');
+    expect(message.renderedHtml).toContain('Ready');
+    expect(message.renderedHtml).not.toContain('<svg');
   });
 
   it('does not give an unowned or foreign long block the larger final allowance', async () => {
@@ -1787,6 +1925,20 @@ describe('the calls a turn says it made', () => {
     ]);
   });
 
+  it('keeps a repeated current request in the bounded evidence list with its original witness', async () => {
+    const bare = (id: string, requestId: string): Message => ({
+      id, author: { role: 'assistant' }, recipient: 'all', metadata: { request_id: requestId }
+    });
+    const { turns } = await scan([], [{ id: 'turn-long-request', messages: [
+      bare('first', 'wfr_current'),
+      ...Array.from({ length: 200 }, (_, index) => bare(`message-${index}`, `wfr_other_${index}`)),
+      bare('last', 'wfr_current')
+    ] }]);
+    expect(turns[0]!.requests).toHaveLength(200);
+    expect(turns[0]!.requests!.at(-1)).toEqual({ requestId: 'wfr_current', messageId: 'first', createTime: null });
+    expect(turns[0]!.requests!.some(item => item.requestId === 'wfr_other_0')).toBe(false);
+  });
+
   it('carries nothing but the id, the message it sat on and its stamp', async () => {
     const pending = authored('m-allowlist', 'Working.', { createTime: 1786873650.5 });
     pending.metadata!['request_id'] = 'wfr_allowlist';
@@ -1806,9 +1958,87 @@ describe('the calls a turn says it made', () => {
     expect(turns).toEqual([]);
     expect(turnStamps).toEqual([null]);
   });
+
+  it('reconciles old stamps in one document query instead of rescanning sixty mounted sections', async () => {
+    const fixtures: TurnFixture[] = Array.from({ length: 60 }, (_, at) => ({
+      id: `cleanup-${at}`, messages: [authored(`message-${at}`, `Prose ${at}`)], staleStamp: 'old:0',
+      rendered: [{ html: `Prose ${at}`, nativeId: `message-${at}`, staleMessageStamp: 'old:0:stale' }]
+    }));
+    const result = await scan([row([request('exact-cleanup-row', 'read_file')])], fixtures, true);
+    expect(result.turns.map(turn => turn.turnId)).toEqual(fixtures.slice(-6).map(turn => turn.id));
+    expect(result.turnStamps.slice(0, 54)).toEqual(Array(54).fill(null));
+    expect(result.messageStamps.slice(0, 54)).toEqual(Array(54).fill(null));
+    expect(result.cleanupQueries).toBe(2); // one per scan, including repeat
+    expect(result.historicalCleanupQueries).toBe(0);
+    expect(result.repeatedStampMutations).toBe(0);
+  });
 });
 
 describe('which call a row stands for', () => {
+  it('reads one exact shared turn parent graph per scan for 160 mounted rows, without retaining stale ownership', () => {
+    const dom = new JSDOM('<!doctype html><body></body>', {
+      url: `https://chatgpt.com/c/${THREAD}`, runScripts: 'outside-only'
+    });
+    try {
+      const page = dom.window;
+      const document = page.document;
+      // A passive question's id is read by resultParentsOf's graph construction,
+      // but not by request/result cardinality or the row-local descriptor.
+      let sharedGraphReads = 0, distinctGraphReads = 0;
+      const passive = (id: string, read: () => void): Message => ({
+        get id() { read(); return id; }, author: { role: 'user' }, recipient: 'all'
+      });
+      const pairs = Array.from({ length: 160 }, (_, index) => [
+        request(`shared-request-${index}`, 'read_file'), answer(`shared-result-${index}`, `shared-request-${index}`, 'read_file')
+      ]);
+      const shared = [passive('shared-question', () => sharedGraphReads++), ...pairs.flat()];
+      const mount = (messages: Message[], allMessages: Message[]) => {
+        const element = document.createElement('span');
+        element.className = 'group/tool-message';
+        (element as unknown as Record<string, unknown>)['__reactFiber$fixture'] = chain(
+          { ...group(messages), turnId: 'same-turn-id' }, LIVE_DEPTH, turnNode(allMessages));
+        document.body.append(element);
+      };
+      for (const pair of pairs) mount(pair, shared);
+      // Same reported turn id and request object, but a different committed list
+      // which lacks the answer. Its cardinality and receipt must not be borrowed.
+      const distinct = [passive('distinct-question', () => distinctGraphReads++), pairs[0]![0]!];
+      mount(pairs[0]!, distinct);
+      const replies: { rows?: Descriptor[] }[] = [];
+      page.postMessage = (message: { source?: string; rows?: Descriptor[] }) => {
+        if (message.source === 'clf-fiber-reply') replies.push(message);
+      };
+      page.eval(source);
+      const read = (nonce: string) => {
+        const before = replies.length;
+        page.dispatchEvent(new page.MessageEvent('message', { source: page as unknown as Window,
+          data: { source: 'clf-fiber-ask', nonce } }));
+        expect(replies).toHaveLength(before + 1);
+        const reply = replies[before];
+        expect(reply?.rows).toHaveLength(161);
+        return reply!.rows!;
+      };
+      const first = read('shared-first');
+      expect(sharedGraphReads).toBe(1); // previously one complete graph per row: 160
+      expect(distinctGraphReads).toBe(1);
+      for (let index = 0; index < 160; index++) expect(first[index]).toMatchObject({
+        messageId: `shared-request-${index}`, localCount: 160, answered: true
+      });
+      expect(first[160]).toMatchObject({ messageId: 'shared-request-0', localCount: 1, answered: false });
+
+      // Keep the array and every mounted row identity, but change its contents.
+      // No time/DOM invalidation heuristic is allowed to hide this new evidence.
+      shared.splice(2, 1);
+      shared.push(request('fresh-request', 'read_file'));
+      const second = read('shared-next');
+      expect(sharedGraphReads).toBe(2);
+      expect(distinctGraphReads).toBe(2);
+      expect(second[0]).toMatchObject({ localCount: 161, answered: false });
+      expect(second[159]).toMatchObject({ localCount: 161, answered: true });
+      expect(second[160]).toMatchObject({ localCount: 1, answered: false });
+    } finally { dom.window.close(); }
+  });
+
   /**
    * ChatGPT's own "Open tool call list" for the turn behind this fixture read
    * `1: list_resources, 2: create_agents` under a single row, and the row showed

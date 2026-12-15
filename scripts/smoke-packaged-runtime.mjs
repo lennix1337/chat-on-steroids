@@ -2,7 +2,8 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
-import { RIPGREP, TUNNEL_CLIENT } from './packaging-versions.mjs';
+import { AXISH, RIPGREP, TUNNEL_CLIENT } from './packaging-versions.mjs';
+import { verifyAxishPayload } from './fetch-axish.mjs';
 import { normalizeArch, normalizePlatform, PLATFORM_INFO } from './packaging-targets.mjs';
 
 const repository = path.resolve(import.meta.dirname, '..');
@@ -134,6 +135,7 @@ const tunnelVersion = readFileSync(path.join(resourcesDir, 'tunnel', 'VERSION'),
 const rgVersion = readFileSync(path.join(resourcesDir, 'rg', 'VERSION'), 'utf8').trim();
 if (tunnelVersion !== TUNNEL_CLIENT.version) throw new Error(`Packaged tunnel-client ${tunnelVersion} != ${TUNNEL_CLIENT.version}`);
 if (rgVersion !== RIPGREP.version) throw new Error(`Packaged ripgrep ${rgVersion} != ${RIPGREP.version}`);
+verifyAxishPayload(path.join(resourcesDir, 'axish'), targetPlatform, targetArch);
 
 for (const packageName of readdirSync(path.join(resourcesDir, 'app.asar.unpacked', 'node_modules', '@img')).filter((name) => name.startsWith('sharp-'))) {
   const expected = targetPlatform === 'win32'
@@ -170,12 +172,13 @@ for (const forbidden of [
   }
 }
 
-function runExecutable(executable, args, expectedText, input) {
-  const result = spawnSync(executable, args, { cwd: packageRoot, encoding: 'utf8', timeout: 15_000, input });
+function runExecutable(executable, args, expectedText, expectedStatus = 0) {
+  const result = spawnSync(executable, args, { cwd: packageRoot, encoding: 'utf8', timeout: 15_000 });
   if (result.error) throw result.error;
-  if (result.status !== 0) throw new Error(`${executable} exited ${result.status}: ${result.stderr || result.stdout}`);
+  if (result.status !== expectedStatus) throw new Error(`${executable} exited ${result.status}, expected ${expectedStatus}: ${result.stderr || result.stdout}`);
   const output = `${result.stdout ?? ''}${result.stderr ?? ''}`;
   if (expectedText && !output.includes(expectedText)) throw new Error(`${executable} output did not contain ${expectedText}: ${output}`);
+  return result;
 }
 
 if (process.platform !== targetPlatform || process.arch !== targetArch) {
@@ -186,6 +189,15 @@ if (process.platform !== targetPlatform || process.arch !== targetArch) {
 runExecutable(path.join(resourcesDir, 'rg', `rg${suffix}`), ['--version'], RIPGREP.version);
 runExecutable(path.join(resourcesDir, 'tunnel', `tunnel-client${suffix}`), ['--version'], TUNNEL_CLIENT.version.replace(/^v/, ''));
 runExecutable(path.join(resourcesDir, 'tunnel', `cloudflared${suffix}`), ['--version']);
+if (AXISH.targets[targetPlatform]?.[targetArch]) {
+  const executable = path.join(resourcesDir, 'axish', 'axish.exe');
+  const version = runExecutable(executable, ['--version']);
+  if (version.stdout.trim() !== `axish ${AXISH.version}` || version.stderr) throw new Error('Packaged Axish version mismatch');
+  // Exercise the exact standalone CLI contract used by the app; do not start the shared daemon.
+  const echo = runExecutable(executable, ['--no-daemon', '--raw', '-c', 'echo packaged-axish']);
+  if (echo.stdout !== 'packaged-axish\n' || echo.stderr) throw new Error('Packaged Axish raw output mismatch');
+  runExecutable(executable, ['--no-daemon', '--raw', '-c', 'false'], undefined, 1);
+}
 const probe = String.raw`
 (async () => {
   const base = process.env.COS_RESOURCES_DIR;

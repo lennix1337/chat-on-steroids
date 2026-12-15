@@ -1308,6 +1308,86 @@ describe('the reply', () => {
     expect(view.reply).toBe('');
   });
 
+  /**
+   * A structured `continue` is an instruction to type. Only the protocol spelling of the sentinel in it is
+   * ambiguous; ordinary prose that happens to say "no reply" (or an address such as no-reply@...) is a
+   * real instruction and must not be read as "the goal is met".
+   */
+  it.each([
+    ['prose', 'The API gives no reply on retry; check the timeout.'],
+    ['address', 'Email no-reply@example.com about the release.'],
+    ['lower case with a hyphen', 'Ask why the job returns a no-reply status.'],
+    ['a capitalised sentence start', 'No reply needed; check the timeout.']
+  ])('keeps a structured continuation that only mentions "no reply" in %s', async (name, reply) => {
+    const id = `c-structured-prose-${name.replace(/\W/g, '-')}`;
+    const sessionId = await seed(id);
+    globalThis.fetch = (async () => decision('continue', reply)) as never;
+
+    goal.startGoalDraft({ sessionId, conversationId: id, turnId: 'g-1' });
+    const view = await settled(id);
+    expect(view.stage).toBe('ready');
+    expect(view.reply).toBe(goal.humanReply(reply));
+  });
+
+  it.each([
+    ['the bare sentinel', 'NO_REPLY'],
+    ['the sentinel in scratchpad prose', 'Counting flush: NO_REPLY'],
+    ['the sentinel in capitals with a space', 'Everything is done, NO REPLY'],
+    ['the bracketed spelling', 'All done [no reply]'],
+    ['the exact lower-case spelling', 'no reply.']
+  ])('still stops a structured continuation that leaks %s', async (name, reply) => {
+    const id = `c-structured-leak-${name.replace(/\W/g, '-')}`;
+    const sessionId = await seed(id);
+    globalThis.fetch = (async () => decision('continue', reply)) as never;
+
+    goal.startGoalDraft({ sessionId, conversationId: id, turnId: 'g-1' });
+    const view = await settled(id);
+    expect(view.stage).toBe('no-reply');
+    expect(view.reply).toBe('');
+  });
+
+  it.each([
+    ['an identifier that starts with the sentinel', 'Inspect NO_REPLY_TIMEOUT and fix it.'],
+    ['an identifier that continues it', 'Rename NO_REPLY_X to something clearer.'],
+    ['an identifier that ends with it', 'Check the SEND_NO_REPLY flag.']
+  ])('keeps a structured continuation that mentions %s', async (name, reply) => {
+    const id = `c-structured-ident-${name.replace(/\W/g, '-')}`;
+    const sessionId = await seed(id);
+    globalThis.fetch = (async () => decision('continue', reply)) as never;
+
+    goal.startGoalDraft({ sessionId, conversationId: id, turnId: 'g-1' });
+    const view = await settled(id);
+    expect(view.stage).toBe('ready');
+    expect(view.reply).toBe(goal.humanReply(reply));
+  });
+
+  it.each([
+    ['leading spaces', '  no reply'],
+    ['a trailing full stop', 'no reply.'],
+    ['leading spaces and a line break', '\n  No Reply!\n'],
+    ['a control marker inside the word', 'NO_<|x|>REPLY']
+  ])('still stops a structured continuation that is only the sentinel with %s', async (name, reply) => {
+    const id = `c-structured-bare-${name.replace(/\W/g, '-')}`;
+    const sessionId = await seed(id);
+    globalThis.fetch = (async () => decision('continue', reply)) as never;
+
+    goal.startGoalDraft({ sessionId, conversationId: id, turnId: 'g-1' });
+    const view = await settled(id);
+    expect(view.stage).toBe('no-reply');
+    expect(view.reply).toBe('');
+  });
+
+  it('still fails closed on legacy plain text that mentions "no reply" in prose', async () => {
+    const sessionId = await seed('c-legacy-prose');
+    globalThis.fetch = (async () =>
+      stream([delta('The API gives no reply on retry; check the timeout.'), 'data: [DONE]\n'])) as never;
+
+    goal.startGoalDraft({ sessionId, conversationId: 'c-legacy-prose', turnId: 'g-1' });
+    const view = await settled('c-legacy-prose');
+    expect(view.stage).toBe('no-reply');
+    expect(view.reply).toBe('');
+  });
+
   it('accepts a strict structured continuation and strips tokenizer wrappers', async () => {
     const sessionId = await seed('c-structured-continue');
     globalThis.fetch = (async () => decision('continue', '<|begin_of_sentence|>what about the tests')) as never;
@@ -2573,7 +2653,7 @@ describe('a chat driven towards a specific goal', () => {
     });
   });
 
-  it('keeps the reply obligation pending when the draft payload ages past its ten-minute TTL', async () => {
+  it.each([false, true])('recovers an expired draft only if its native send was not reserved (%s)', async reserved => {
     const session = await createSession({ title: 'goal', conversationId: 'c-owed-after-ttl' });
     await appendEvent(session.id, {
       time: 1_000,
@@ -2592,14 +2672,31 @@ describe('a chat driven towards a specific goal', () => {
     globalThis.fetch = (async () => stream([delta('one last correction'), 'data: [DONE]\n'])) as never;
 
     goal.startGoalDraft({ sessionId: session.id, conversationId: 'c-owed-after-ttl', turnId: 'g-owed-ttl' });
-    expect((await settled('c-owed-after-ttl')).stage).toBe('ready');
+    const ready = await settled('c-owed-after-ttl');
+    expect(ready.stage).toBe('ready');
+    if (reserved) expect(await goal.authorizeGoalSendNow('c-owed-after-ttl', ready.token, '', () => true)).toBe(true);
 
     const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 11 * 60_000);
     try {
       // Reading the view is what runs the payload expiry. It may drop the text; it may not
       // decide, on a clock, that a turn nobody answered has been answered.
-      expect(goal.goalViewFor('c-owed-after-ttl')).toBeNull();
+      if (reserved) expect(goal.goalViewFor('c-owed-after-ttl', '')).toMatchObject({ token: ready.token, stage: 'failed', reply: '' });
+      else expect(goal.goalViewFor('c-owed-after-ttl')).toBeNull();
       expect(goal.goalPendingReplyFor('c-owed-after-ttl')).toMatchObject({ turnId: 'g-owed-ttl' });
+      const retry = goal.startGoalDraft({ sessionId: session.id, conversationId: 'c-owed-after-ttl', turnId: 'g-owed-ttl' });
+      if (reserved) {
+        expect(retry.token).toBe(ready.token);
+        expect(await goal.authorizeGoalSendNow('c-owed-after-ttl', retry.token, '', () => true)).toBe(false);
+        expect(await goal.ackGoalDraftNow('c-owed-after-ttl', ready.token, '')).toBe(true);
+        expect(goal.goalPendingReplyFor('c-owed-after-ttl')).toBeNull();
+      } else {
+        expect(retry.token).not.toBe(ready.token);
+        expect(await goal.ackGoalDraftNow('c-owed-after-ttl', ready.token, '')).toBe(false);
+        expect((await settled('c-owed-after-ttl')).stage).toBe('ready');
+        expect(await goal.authorizeGoalSendNow('c-owed-after-ttl', retry.token, '', () => true)).toBe(true);
+        expect(await goal.ackGoalDraftNow('c-owed-after-ttl', retry.token, '')).toBe(true);
+        expect(goal.goalPendingReplyFor('c-owed-after-ttl')).toBeNull();
+      }
     } finally {
       clock.mockRestore();
     }

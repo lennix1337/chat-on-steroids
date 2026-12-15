@@ -7,6 +7,7 @@
 
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { promises as fs } from 'node:fs';
+import { failNextFsCall } from './fs-fault.js';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { clickFinishedChatNotification } from '../src/main/finished-notification-click.js';
@@ -397,12 +398,18 @@ it('does not expose a local filesystem path to the Scheduled page when Run now p
     await call('schedules:save', { sessionId: session.id, text: 'Check the queue', repeat: { kind: 'hours', every: 1 }, until: null });
     const privatePath = path.join(dir, 'state', 'scheduled-runs.json');
     const failure = Object.assign(new Error(`rename '${privatePath}.tmp' -> '${privatePath}'`), { code: 'EIO' });
-    const realRename = fs.rename.bind(fs);
+    // Only the schedule store's own write fails: any other rename in the process must not take the failure.
     let failed = false;
-    const rename = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
-      if (!failed && String(to) === privatePath) { failed = true; throw failure; }
-      return realRename(from, to);
-    });
+    const rename = failNextFsCall(fs, 'rename', args => {
+      if (String(args[1]) !== privatePath) return false;
+      failed = true;
+      return true;
+    }, failure);
+    // An unrelated rename right after the spy is installed: the old `mockRejectedValueOnce` gave it the failure.
+    const from = path.join(dir, 'unrelated-from.tmp'), to = path.join(dir, 'unrelated-to.tmp');
+    await fs.writeFile(from, 'unrelated');
+    await fs.rename(from, to);
+    await fs.rm(to, { force: true });
     const result = await call('schedules:runNow', { sessionId: session.id });
     rename.mockRestore();
 
@@ -421,7 +428,12 @@ it('keeps the translated scheduled-state read error at the IPC boundary without 
   const call = (name: string, payload?: unknown) => handlers.get(name)!(null, payload) as Promise<any>;
   const privatePath = path.join(dir, 'state', 'scheduled-runs.json');
   const failure = Object.assign(new Error(`read '${privatePath}'`), { code: 'EIO' });
-  const read = vi.spyOn(fs, 'readFile').mockRejectedValueOnce(failure);
+  const read = failNextFsCall(fs, 'readFile', args => String(args[0]) === privatePath, failure);
+  // An unrelated read right after the spy is installed: the old `mockRejectedValueOnce` gave it the failure.
+  const unrelated = path.join(dir, 'unrelated-read.tmp');
+  await fs.writeFile(unrelated, 'unrelated');
+  expect(await fs.readFile(unrelated, 'utf8')).toBe('unrelated');
+  await fs.rm(unrelated, { force: true });
   const result = await call('schedules:get', { sessionId: 'scheduled-read-error' });
   read.mockRestore();
 
@@ -1570,6 +1582,18 @@ describe('settings writes from more than one UI', () => {
       expect(JSON.stringify(response)).not.toContain('synthetic-active-key');
     } finally { retired.mockRestore(); }
   });
+  it('persists browser tool exposure and preserves it through older settings forms', async () => {
+    const base = defaultConfig(); await saveConfig(base);
+    expect((await save({ ...base, mcp: { ...base.mcp, browserToolsEnabled: false } }, base)).ok).toBe(true);
+    expect(getConfig().mcp.browserToolsEnabled).toBe(false);
+    const { browserToolsEnabled: _, ...legacyMcp } = base.mcp;
+    const legacy = { ...base, mcp: legacyMcp };
+    expect((await save({ ...legacy, ui: { ...legacy.ui, minimizeToTray: !legacy.ui.minimizeToTray } }, legacy)).ok).toBe(true);
+    expect(getConfig().mcp.browserToolsEnabled).toBe(false);
+    const current = getConfig();
+    expect((await save({ ...current, mcp: { ...current.mcp, browserToolsEnabled: true } }, current)).ok).toBe(true);
+    expect(getConfig().mcp.browserToolsEnabled).toBe(true);
+  });
   it('persists unattributed notice suppression and preserves it through older settings forms', async () => {
     const base = defaultConfig(); await saveConfig(base);
     expect((await save({ ...base, mcp: { ...base.mcp, suppressUnattributedNotices: true } }, base)).ok).toBe(true);
@@ -1587,14 +1611,14 @@ describe('settings writes from more than one UI', () => {
     const base = defaultConfig(); await saveConfig(base);
     const wanted = { ...base, mcp: { instructions: 'Use the approved project only.' }, ui: { ...base.ui, browserOnly: true } };
     expect((await save(wanted, base)).ok).toBe(true);
-    expect(JSON.parse(await fs.readFile(path.join(dir, 'config.json'), 'utf8')).mcp).toEqual({ ...wanted.mcp, persistentUrls: false, suppressUnattributedNotices: false });
+    expect(JSON.parse(await fs.readFile(path.join(dir, 'config.json'), 'utf8')).mcp).toEqual({ ...wanted.mcp, persistentUrls: false, suppressUnattributedNotices: false, browserToolsEnabled: true });
     expect(getConfig().ui.browserOnly).toBe(true);
     expect((await save({ ...base, ui: { ...base.ui, minimizeToTray: !base.ui.minimizeToTray } }, base)).ok).toBe(true);
-    expect(getConfig().mcp).toEqual({ ...wanted.mcp, persistentUrls: false, suppressUnattributedNotices: false });
+    expect(getConfig().mcp).toEqual({ ...wanted.mcp, persistentUrls: false, suppressUnattributedNotices: false, browserToolsEnabled: true });
     expect(getConfig().ui.browserOnly).toBe(true);
     const legacy = { ...base } as any; delete legacy.mcp;
     expect((await save(legacy, legacy)).ok).toBe(true);
-    expect(getConfig().mcp).toEqual({ ...wanted.mcp, persistentUrls: false, suppressUnattributedNotices: false });
+    expect(getConfig().mcp).toEqual({ ...wanted.mcp, persistentUrls: false, suppressUnattributedNotices: false, browserToolsEnabled: true });
     const current = getConfig();
     expect((await save({ ...current, mcp: { instructions: '' } }, current)).ok).toBe(true);
     expect(getConfig().mcp.instructions).toBe('');
@@ -1854,6 +1878,28 @@ describe('settings writes from more than one UI', () => {
     expect(reply.ok, reply.error).toBe(true);
     expect(getConfig().ui.minimizeToTray).toBe(!base.ui.minimizeToTray);
     expect(getConfig().multiAgent.recoverAgentTabs).toBe(false);
+  });
+
+  it('round-trips showTrayIcon through settings save and invokes syncTrayVisibility on change', async () => {
+    let synced = 0;
+    registerIpc(() => currentWindow as any, () => { quitToInstallCalls += 1; }, () => { synced += 1; });
+    const base = defaultConfig();
+    await saveConfig(base);
+    expect(getConfig().ui.showTrayIcon).toBe(true);
+
+    const changed = await save({ ...base, ui: { ...base.ui, showTrayIcon: false } }, base);
+    expect(changed.ok).toBe(true);
+    expect(getConfig().ui.showTrayIcon).toBe(false);
+    expect(synced).toBe(1);
+
+    const unchanged = await save({ ...base, ui: { ...base.ui, showTrayIcon: false } }, { ...base, ui: { ...base.ui, showTrayIcon: false } });
+    expect(unchanged.ok).toBe(true);
+    expect(synced).toBe(1);
+
+    const restored = await save({ ...base, ui: { ...base.ui, showTrayIcon: true } }, { ...base, ui: { ...base.ui, showTrayIcon: false } });
+    expect(restored.ok).toBe(true);
+    expect(getConfig().ui.showTrayIcon).toBe(true);
+    expect(synced).toBe(2);
   });
 });
 
@@ -4474,4 +4520,15 @@ it('checks a group assignment against the project after a queued chat move compl
     expect(await assigning).toEqual({ ok: false, error: "This chat is not in that group's project" });
     expect((await groups.chatGroupsState()).members[chat.id]).toBe(newGroup.id);
   } finally { release(); await moving; await assigning; pause.mockRestore(); }
+});
+
+it('admits a pasted ChatGPT chat address longer than a word search may be, and still refuses a long word search (#1989)', async () => {
+  const conversation = '88888888-aaaa-4bbb-8ccc-888888888888';
+  const session = await createSession({ conversationId: conversation, title: 'Addressed chat' });
+  const search = (query: string) => handlers.get('sessions:search')!(null, { query }) as Promise<any>;
+  const address = `https://chatgpt.com/c/${conversation}?x=${'a'.repeat(150)}`;
+  expect(address.length).toBeGreaterThan(200);
+  expect((await search(address)).data.results.map((result: { id: string }) => result.id)).toEqual([session.id]);
+  expect(await search('word '.repeat(41))).toMatchObject({ ok: false });
+  expect(await search(`${address}${'a'.repeat(300)}`)).toMatchObject({ ok: false });
 });

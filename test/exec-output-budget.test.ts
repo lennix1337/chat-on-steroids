@@ -17,10 +17,11 @@
 
 import { describe, expect, it } from 'vitest';
 import { DEFAULT_TRUNCATION_POLICY, EXEC_OUTPUT_CEILING_POLICY } from '../src/main/codex/manager.js';
-import { policyTokenBudget } from '../src/main/codex/truncate.js';
+import { policyTokenBudget, truncateMiddleChars, truncateMiddleWithTokenBudget } from '../src/main/codex/truncate.js';
 import {
   execCommandResponseText,
   execCommandStructuredOutput,
+  formatExecCommandResult,
   type ExecCommandToolOutput
 } from '../src/main/codex/unified-exec.js';
 import {
@@ -142,6 +143,47 @@ describe('exec output budget', () => {
     expect(typeof structured.output).toBe('string');
     expect(String(structured.output).length).toBeGreaterThan(100_000);
     expect(String(structured.output)).toContain('Warning: truncated output');
+  });
+
+  it('formats one bounded display for both representations, including omitted batch bytes', () => {
+    const output = { ...execOutput(asciiOutput(200_000), 10_000),
+      displayOutput: Buffer.from('á😀\n'.repeat(40_000)), outputOmittedBytes: 1234 };
+    const expected = { text: execCommandResponseText(output), structuredContent: execCommandStructuredOutput(output) };
+    let decodes = 0;
+    const decode = output.displayOutput.toString.bind(output.displayOutput);
+    output.displayOutput.toString = (...args: Parameters<Buffer['toString']>) => { decodes++; return decode(...args); };
+    expect(formatExecCommandResult(output)).toEqual(expected);
+    expect(decodes).toBe(1);
+    expect(expected.text).toContain(String(expected.structuredContent.output));
+  });
+
+  it('keeps exact UTF-8 cut boundaries and marker counts, including lone surrogates', () => {
+    // The byte-space reference deliberately walks every scalar, independent of the
+    // optimized edge search. Include invalid UTF-16 (Node encodes it as U+FFFD).
+    for (const text of ['abc'.repeat(7), 'aé中😀\r\n\ud800x\udc00b', '😀'.repeat(9), '\ud800\ud800\udc00\udc00']) {
+      const points = Array.from(text);
+      const total = Buffer.byteLength(text);
+      const reference = (budget: number, tokens: boolean) => {
+        if (budget >= total) return text;
+        const left = Math.floor(budget / 2);
+        const right = budget - left;
+        let cursor = 0, head = '', tail = '', removed = 0;
+        for (const point of points) {
+          const end = cursor + Buffer.byteLength(point);
+          if (end <= left) head += point;
+          else if (cursor >= total - right) tail += point;
+          else removed++;
+          cursor = end;
+        }
+        return `${head}…${tokens ? Math.ceil((total - budget) / 4) : removed} ${tokens ? 'tokens' : 'chars'} truncated…${tail}`;
+      };
+      for (let budget = 0; budget <= total + 4; budget++) {
+        expect(truncateMiddleChars(text, budget)).toBe(reference(budget, false));
+        if (budget % 4 === 0) expect(truncateMiddleWithTokenBudget(text, budget / 4)).toEqual({
+          text: reference(budget, true), originalTokenCount: budget < total ? Math.ceil(total / 4) : null
+        });
+      }
+    }
   });
 
   it('leaves the 1 MiB collection cap in place beneath the model-facing budget', () => {

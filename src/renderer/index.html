@@ -157,6 +157,12 @@
         <button class="btn btn-quiet" id="updateInstall" type="button" hidden>Install now</button>
         <button class="btn btn-quiet" id="updateExtension" type="button" hidden>Update extension</button>
       </div>
+      <div class="notice" id="localReinstallNotice" hidden>
+        <i class="ico ph ph-arrows-clockwise" aria-hidden="true"></i>
+        <span id="localReinstallNoticeText" role="status" aria-live="polite"></span>
+        <button class="btn btn-quiet" id="localReinstallDetails" type="button">View details</button>
+        <button class="btn btn-icon" id="localReinstallDismiss" type="button" aria-label="Dismiss" title="Dismiss" hidden><i class="ico ph ph-x" aria-hidden="true"></i></button>
+      </div>
       <div class="notice offer-card" id="pluginRefreshOffer" role="region" aria-labelledby="pluginRefreshOfferTitle" hidden>
         <div class="offer-icon"><i class="ico ph ph-arrows-clockwise" aria-hidden="true"></i></div>
         <div class="offer-text">
@@ -270,6 +276,16 @@
               <div class="settings-surface pane appearance-settings-card">
                 <label class="setting"><span class="setting-text"><b>Hide secrets from ChatGPT</b><em>API keys, tokens, private keys and passwords in what tools return are replaced with a short note before ChatGPT sees them. Your files stay as they are. A project can turn this off in its menu.</em></span><input id="secretsShield" type="checkbox" /></label>
                 <label class="setting" id="privacyScreenshotsSetting"><span class="setting-text"><b>Screenshot only the active window</b><em>For privacy, ChatGPT's screenshots show the window in front instead of the whole screen.</em></span><input id="privacyScreenshots" type="checkbox" /></label>
+              </div>
+            </section>
+            <section class="appearance-section" id="localReinstallSettings" aria-labelledby="localReinstallTitle" hidden>
+              <header class="settings-section-head"><div><h2 id="localReinstallTitle" tabindex="-1">Local reinstall</h2><p id="localReinstallCurrent"></p></div></header>
+              <div class="settings-surface pane appearance-settings-card">
+                <div class="setting">
+                  <span class="setting-text"><b id="localReinstallStatus" role="status" aria-live="polite"></b><em id="localReinstallMessage" hidden></em><em id="localReinstallError" class="is-warn" role="alert" hidden></em></span>
+                  <button class="btn" id="localReinstallAuthorize" type="button" hidden>Restart and install</button>
+                </div>
+                <div class="setting" id="localReinstallHistory" hidden><div class="setting-text"><b>History</b><div id="localReinstallHistoryRows"></div></div></div>
               </div>
             </section>
             <section class="appearance-section" id="backupSettings">
@@ -1013,6 +1029,7 @@
                 <label class="inline" id="startAtLoginRow" hidden><input type="checkbox" id="startAtLogin" /> Start Chat On Steroids when I sign in</label>
                 <label class="inline"><input type="checkbox" id="autoConnect" /> Connect automatically at startup</label>
                 <label class="inline"><input type="checkbox" id="minimizeToTray" /> <span id="minimizeToTrayCopy">Keep running when closed</span></label>
+                <label class="inline" id="showTrayIconRow" hidden><input type="checkbox" id="showTrayIcon" /> <span id="showTrayIconCopy">Show icon in the menu bar</span></label>
               </div>
             </details>
           </div>
@@ -1803,6 +1820,7 @@
       <div class="search-dialog-field">
         <i class="ico ph ph-magnifying-glass" aria-hidden="true"></i>
         <input id="chatSearch" type="search" placeholder="Search chats" aria-label="Search chats" aria-controls="searchResults" autocomplete="off" spellcheck="false" />
+        <button class="btn search-dialog-prime" id="chatSearchPrime" type="button" aria-pressed="false" title="Search only the chats you started. Worker and sub-agent chats are left out.">Prime chats</button>
         <button class="btn search-dialog-clear" id="chatSearchClear" type="button" title="Clear search" aria-label="Clear search" hidden></button>
       </div>
       <div class="search-dialog-results" id="searchResults" aria-live="polite"></div>

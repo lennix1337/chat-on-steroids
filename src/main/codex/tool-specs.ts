@@ -64,7 +64,7 @@ export const EXEC_COMMAND_CMD_DESCRIPTION = LAUNCHES_WINDOWS_POWERSHELL_5
   : 'Shell command to execute. To read a file, use the read tool instead.';
 
 export const EXEC_COMMAND_CMDS_DESCRIPTION =
-  'Use cmd or cmds, not both. cmds runs sequentially in one shell session; sections show exit codes. It continues after ordinary non-zero exits; first non-zero exit wins.';
+  'Use cmd or cmds, not both. cmds: one shell session, sequential, each exit code shown; ordinary failures continue, first non-zero wins.';
 
 export const EXEC_COMMAND_WORKDIR_DESCRIPTION = 'Working directory for the command. Defaults to the turn cwd.';
 
@@ -90,7 +90,9 @@ export const EXEC_COMMAND_YIELD_TIME_DESCRIPTION = IS_WINDOWS
 export const MAX_OUTPUT_TOKENS_DESCRIPTION =
   'Ignored; still accepted so older cached schemas keep working. Omit it.';
 
-export const EXEC_COMMAND_SHELL_DESCRIPTION = "Shell binary to launch. Defaults to the user's default shell.";
+export const EXEC_COMMAND_SHELL_DESCRIPTION = IS_WINDOWS
+  ? "Default: PowerShell. 'axish': Windows x64 native literal read/search commands only."
+  : "Shell binary to launch. Defaults to the user's default shell.";
 
 export const EXEC_COMMAND_LOGIN_DESCRIPTION =
   IS_WINDOWS

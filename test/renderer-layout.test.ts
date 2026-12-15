@@ -57,7 +57,15 @@ it('keeps recorded DIL surfaces on CoS tokens across themes and high-contrast pa
   const badge = rule('.msg.rich .markdown-dil-badge.markdown-dil-success');
   expect(badge).toContain('var(--green-wash)');
   expect(badge).toContain('var(--green-line)');
-  expect(rule('.msg.rich .markdown-dil-panel')).toContain('background: var(--card)');
+  // Default surfaces deliberately use :where() so a captured semantic background
+  // can override both panels and standalone grid cells without importing provider CSS.
+  const surface = rule('.msg.rich :where(.markdown-dil-grid-standalone > .markdown-dil-grid-item > .markdown-dil-bordered, .markdown-dil-panel)');
+  expect(surface).toContain('background: var(--card)');
+  expect(surface).toContain('color: var(--ink)');
+  expect(rule('.msg.rich .markdown-dil-panel')).toContain('border: 1px solid var(--line)');
+  expect(rule('.msg.rich .markdown-presentation-bg-tone-success')).toContain('background-color: var(--green-wash)');
+  expect(rule('.msg.rich .markdown-presentation-bg-tone-warning')).toContain('background-color: var(--warn-wash)');
+  expect(rule('.msg.rich .markdown-presentation-bg-tone-danger')).toContain('background-color: var(--red-wash)');
   // Nested workflow tables must collapse with the same narrow-container rule as cards.
   expect(rule('.msg.rich .markdown-dil-panel .markdown-dil-grid')).not.toContain('grid-template-columns');
   expect(rule('.msg.rich .markdown-dil-chart')).toContain('var(--text-scale, 1)');

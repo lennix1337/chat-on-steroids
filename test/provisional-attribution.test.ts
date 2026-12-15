@@ -86,6 +86,27 @@ it.each(['before recording', 'after recording', 'not observed'] as const)(
   }
 );
 
+it.each(['before recording', 'after recording', 'not observed'] as const)(
+  'distinguishes matching stream traces from missing evidence for unattributed calls: %s', async timing => {
+    const requestId = `unplaced-${timing.replaceAll(' ', '-')}`;
+    const trace = () => noteRequestTraces('chat-b', [{ requestId, path: '/message:v.metadata.workflow_id' }]);
+    if (timing === 'before recording') trace();
+    expect(await record(requestId, null)).toMatchObject({ attributionMethod: 'unattributed' });
+    const warning = getLog().find(row => row.message.includes(`no page evidence for ${requestId} within`))?.message;
+    if (timing === 'before recording') {
+      expect(warning).toContain('; the stream of chat-b named it at /message:v.metadata.workflow_id');
+    } else {
+      expect(warning).toContain('; no matching stream trace observed');
+      if (timing === 'after recording') {
+        trace();
+        expect(getLog().some(row => row.message.includes(`${requestId} had no page evidence in time; ` +
+          'the stream of chat-b names it at /message:v.metadata.workflow_id'))).toBe(true);
+      }
+    }
+    expect(requestCorrelation(requestId)).toBeNull();
+  }
+);
+
 it.each(['before relocation', 'after relocation', 'during relocation', 'without relocation',
   'with source read failure', 'with source write failure'] as const)(
   'records a provisional background command exit %s', async phase => {
@@ -242,9 +263,13 @@ it('does not reread a chat\'s journal on every repair pass while its provisional
   await repairDeterministicAttribution(new Set(['evidence-1']));
   const first = opens();
   expect(first).toBeGreaterThan(0);
+  const skipped = () => getLog().filter(row => row.message.includes(`not rereading ${sessionId} for its provisional call(s)`));
+  const before = skipped().length;
   await repairDeterministicAttribution(new Set(['evidence-2']));
   await repairDeterministicAttribution(new Set(['evidence-3']));
   expect(opens()).toBe(first);
+  // Report the skip once per cached revision, rather than on each unrelated evidence burst.
+  expect(skipped()).toHaveLength(before + 1);
 });
 it('still repairs a cached provisional call when the proof for its own request id arrives', async () => {
   const sessionId = await begin();

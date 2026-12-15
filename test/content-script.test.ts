@@ -1642,6 +1642,9 @@ describe('desktop input delivery and helper ownership', () => {
     } else {
       expect(refused.some(error => /unsent draft/.test(error))).toBe(true);
       expect(sends()).toBe(0);
+      // The log says which kind of draft held it (#2391, #2409): the words are the same for all of them.
+      expect(live.sent.find(message => message.type === 'desktop_input' && message.fail)?.detail)
+        .toBe(kind === 'not listed' ? 'draft-text-no-leftovers' : 'draft-text');
     }
   });
 
@@ -3716,19 +3719,23 @@ describe('desktop input delivery and helper ownership', () => {
       if (scenario === 'draft-edit') expect(composerText(live.document)).toBe('Personal draft');
     });
 
-  it('preserves an attachment-only user draft and fails its owned input promptly without sending', async () => {
+  // The attachment wins: a draft with text and a file is still reported as the file (#2391, #2409).
+  it.each([['no text', ''], ['unrelated draft text', 'A sentence I was still writing']] as const)(
+    'preserves an attachment user draft (%s) and fails its owned input promptly without sending', async (_name, draftText) => {
     live = await harness(`https://chatgpt.com/c/${chatA}`, {
       desktop_input: () => ({ ok: true, data: { input: claimed() } })
     });
+    if (draftText) live.document.querySelector('#prompt-textarea')!.textContent = draftText;
     const attachment = live.document.createElement('button');
     attachment.setAttribute('aria-label', 'Remove file: personal.webp');
     live.document.querySelector('#prompt-textarea')!.closest('form')!.append(attachment);
     const sent = vi.fn(); live.document.querySelector('[data-testid="send-button"]')!.addEventListener('click', sent);
     expect(await live.runtimeMessage({ type: 'clf-desktop-input', id: inputId, conversationId: chatA })).toEqual({ ok: false });
     expect(live.sent).toContainEqual(expect.objectContaining({ type: 'desktop_input', owner: 'input-owner', fail: true,
-      error: expect.stringContaining('already contains an unsent draft') }));
+      error: expect.stringContaining('already contains an unsent draft'), detail: 'draft-attachments' }));
     expect(sent).not.toHaveBeenCalled();
     expect(attachment.isConnected).toBe(true);
+    expect(live.document.querySelector('#prompt-textarea')!.textContent).toBe(draftText);
   });
 
   it.each([
@@ -4610,7 +4617,8 @@ async function replyFiber(
   harnessed: Harness | null = null,
   observeOnly = false,
   preserveTurnStamps: ReadonlySet<HTMLElement> = new Set(),
-  presentationOnly = false
+  presentationOnly = false,
+  operation: (() => Promise<unknown>) | null = null
 ): Promise<void> {
   const active = harnessed ?? live!;
   const window = active.window as any;
@@ -4672,7 +4680,8 @@ async function replyFiber(
       // sometimes had not even arrived yet (canary 2026-10-13, macOS). Wait for the answer itself.
       await vi.waitFor(() => { if (!answered) throw new Error('the scan has not asked yet'); }, { timeout: 10_000, interval: 5 });
       await new Promise(resolve => globalThis.setTimeout(resolve, 100));
-    } else await active.hook.refreshFiber(settled, presentationOnly);
+    } else if (operation) await operation();
+    else await active.hook.refreshFiber(settled, presentationOnly);
   } finally {
     window.removeEventListener('message', onAsk);
     window.setTimeout = instant;
@@ -4775,6 +4784,26 @@ describe('page-native tool presentation and archived row evidence', () => {
     expect(row.classList.contains('clf-tool')).toBe(false);
     expect(row.dataset['clfCall']).toBeUndefined();
     expect(row.dataset['clfOriginal']).toBeUndefined();
+  });
+
+  it('skips legacy transcript relabel scans when only current stream call markers exist', async () => {
+    live = await harness();
+    for (let i = 0; i < 40; i++) assistantTurn(live.document, `history-${i}`, ['Called tool']);
+    const stream = live.document.createElement('div');
+    stream.className = 'clf-stream';
+    const call = live.document.createElement('details');
+    call.dataset.clfCall = 'recorded-call';
+    stream.append(call);
+    live.document.body.append(stream);
+    const api = (live.window as any).CLF_DOM;
+    const turns = vi.spyOn(api, 'turns');
+    const blocks = vi.spyOn(api, 'toolBlocks');
+    try {
+      for (let i = 0; i < 10; i++) live.hook.paint();
+      expect(turns).not.toHaveBeenCalled();
+      expect(blocks).not.toHaveBeenCalled();
+      expect(call.dataset.clfCall).toBe('recorded-call');
+    } finally { turns.mockRestore(); blocks.mockRestore(); }
   });
 
   it('does not close a bound conversation when ChatGPT temporarily loses its route id', async () => {
@@ -4908,6 +4937,32 @@ describe('page-native tool presentation and archived row evidence', () => {
     ]);
   });
 
+  // The drift canary names the episode of a confirmed drift, so the app logs one episode once (and a relapse again).
+  it('adds the picker episode to the page checks only while the picker is drifting', async () => {
+    live = await harness();
+    const dom = (live.window as any).CLF_DOM;
+    dom.pickerShape = async () => 'drift:no-owner'; dom.pickerEpisode = () => 'a1b2c3d4.2';
+    expect(await live.runtimeMessage({ type: 'clf-page-checks' })).toMatchObject({ modelPicker: 'drift:no-owner', modelPickerEpisode: 'a1b2c3d4.2' });
+    dom.pickerShape = async () => 'ok';
+    expect(await live.runtimeMessage({ type: 'clf-page-checks' })).not.toHaveProperty('modelPickerEpisode');
+  });
+
+  // The model picker drift canary keeps its watch per page lifetime: a move to another chat starts a new one.
+  it('tells the picker watch when a different concrete chat replaces the old one, and not otherwise', async () => {
+    const first = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const second = '11111111-2222-3333-4444-555555555555';
+    live = await harness(`https://chatgpt.com/c/${first}`);
+    const reset = vi.fn();
+    (live.window as any).CLF_DOM.resetPickerWatch = reset;
+    live.hook.observe();
+    await settle();
+    expect(reset).not.toHaveBeenCalled();
+    live.window.history.replaceState({}, '', `/c/${second}`);
+    live.hook.observe();
+    await settle();
+    expect(reset).toHaveBeenCalledTimes(1);
+  });
+
   /**
    * The turn that began and ended between two ticks.
    *
@@ -4948,7 +5003,10 @@ describe('page checks for the diagnostics report', () => {
     live = await harness();
     live.document.documentElement.lang = 'es';
     const answer = await live.runtimeMessage({ type: 'clf-page-checks' }) as Record<string, unknown>;
-    expect(Object.keys(answer).sort()).toEqual(['composer', 'language', 'modelMenu', 'plusMenu', 'renameControl', 'sendArea']);
+    expect(Object.keys(answer).sort()).toEqual(['composer', 'language', 'modelMenu', 'modelPicker', 'plusMenu', 'renameControl', 'sendArea']);
+    // This harness has no MAIN-world reader, so the picker read times out. A timeout is never drift; the
+    // shape is one word of a closed set, never page text (#2241 drift canary).
+    expect(answer.modelPicker).toBe('hydrating');
     expect(answer.language).toBe('es');
     for (const key of ['composer', 'sendArea', 'modelMenu', 'plusMenu']) expect(typeof answer[key]).toBe('boolean');
     expect(answer.renameControl).toBe(false);
@@ -6029,6 +6087,38 @@ describe('canonical Fiber transcript ingestion in 1.8', () => {
     ]);
   });
 
+  it('clears only an exactly observed empty live shell outline, not a missing or incomplete one', async () => {
+    live = await harness();
+    startGenerating(live.document);
+    const section = assistantTurn(live.document, 'page-turn-live-outline', []);
+    live.hook.observe();
+    await settle();
+    const owner = emitted(live.sent, 'turn_start')[0]!.event.turnId;
+    const descriptor = {
+      turnId: 'page-turn-live-outline', conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+      calls: [], messages: [], activities: [], question: 'q-live-outline', messagesComplete: true
+    };
+    const update = async (patch: Record<string, unknown>) => {
+      await bindFiberTurns([{ section, turn: { ...descriptor, ...patch } }]);
+      await live!.hook.flush(); await settle();
+    };
+    await update({ trace: [{ kind: 'now', text: 'Lendo os arquivos' }] });
+    expect(emitted(live.sent, 'turn_trace').at(-1)!.event).toMatchObject({ turnId: owner, question: 'q-live-outline', trace: [{ kind: 'now', text: 'Lendo os arquivos' }], docId: expect.any(String), docSeq: expect.any(Number) });
+    const first = emitted(live.sent, 'turn_trace').length;
+    await update({});
+    await update({ trace: [], messagesComplete: false });
+    await update({ trace: [{ kind: 'unknown' }] });
+    expect(emitted(live.sent, 'turn_trace')).toHaveLength(first);
+    await update({ trace: [] });
+    expect(emitted(live.sent, 'turn_trace').at(-1)!.event).toMatchObject({ turnId: owner, trace: [] });
+    expect(emitted(live.sent, 'turn_trace')).toHaveLength(first + 1);
+    await update({ trace: [] });
+    expect(emitted(live.sent, 'turn_trace')).toHaveLength(first + 1);
+    await update({ trace: [{ kind: 'now', text: 'Verificando os resultados' }] });
+    expect(emitted(live.sent, 'turn_trace').at(-1)!.event).toMatchObject({ turnId: owner, trace: [{ kind: 'now', text: 'Verificando os resultados' }] });
+    expect(emitted(live.sent, 'turn_end')).toHaveLength(0);
+  });
+
   it('keeps ChatGPT model order when a thinking headline and interim prose arrive in one scan', async () => {
     live = await harness();
     startGenerating(live.document);
@@ -6748,6 +6838,105 @@ describe('the app-owned chronological stream', () => {
     expect(emitted(live.sent, 'assistant_message')).toHaveLength(0);
     expect(emitted(live.sent, 'tool_evidence')).toHaveLength(0);
     expect(emitted(live.sent, 'page_tool')).toHaveLength(0);
+  });
+
+  it('publishes exact idle presentation revisions from native style-only mutations in a hidden tab', async () => {
+    live = await harness();
+    const window = live.window as any;
+    const nativeTimeout = window.setTimeout;
+    Object.defineProperty(live.document, 'visibilityState', { configurable: true, value: 'hidden' });
+    // Hidden-tab native mutations must not rely on the ordinary 250 ms timer.
+    window.setTimeout = (fn: () => void, ms: number) => ms === 250 ? 777 : globalThis.setTimeout(fn, ms);
+    const providerId = '6d83d23a-24b5-474d-b0a6-410f875ac985';
+    const messageId = 'idle-exact-message';
+    let section: HTMLElement | null = null;
+    let scans = 0;
+    let tone = 'muted';
+    let exact = true;
+    // More than the old 64-entry cache can hold. An unchanged scan must not
+    // replay every earlier row simply because they were evicted in scan order.
+    const history = Array.from({ length: 65 }, (_, index) => ({
+      messageId: `idle-history-${index}`, rawMessageId: `6d83d23a-24b5-474d-b0a6-${String(index).padStart(12, '0')}`,
+      role: 'assistant', stable: true, sectionIndex: 0, presentationExact: true,
+      rawText: `Historical status ${index}`, renderedHtml: `<p>Historical status ${index}</p>`
+    }));
+    const onAsk = (event: any) => {
+      if (event.data?.source !== 'clf-fiber-ask' || !section) return;
+      scans += 1;
+      const scanToken = event.data.nonce;
+      section.setAttribute('data-clf-fiber-turn', `${scanToken}:0`);
+      window.dispatchEvent(new window.MessageEvent('message', { source: window, data: {
+        source: 'clf-fiber-reply', nonce: scanToken, scanToken, v: fiberVersion, scanOk: true, rows: [], turns: [{
+          index: 0, turnId: 'idle-exact-turn', conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', calls: [], activities: [],
+          messages: [...history, { messageId, rawMessageId: providerId, role: 'assistant', stable: true, sectionIndex: 0,
+            presentationExact: exact, rawText: 'Status', renderedHtml: `<p data-cos-tone="${tone}">Status</p>` }]
+        }] }
+      }));
+    };
+    window.addEventListener('message', onAsk);
+    const updates = () => emitted(live!.sent, 'assistant_presentation').map(row => row.event);
+    try {
+      section = assistantTurn(live.document, 'idle-exact-turn', []);
+      prose(live.document, section, providerId, 'Status');
+      await vi.waitFor(async () => { await live!.hook.flush(); expect(updates()).toHaveLength(history.length + 1); }, { timeout: 1500, interval: 10 });
+      const body = section.querySelector('.markdown')!;
+      tone = 'success';
+      body.setAttribute('style', 'color: var(--color-text-success)');
+      await vi.waitFor(async () => { await live!.hook.flush(); expect(updates()).toHaveLength(history.length + 2); }, { timeout: 1500, interval: 10 });
+      expect(updates().at(-1)).toMatchObject({ messageId, providerMessageId: providerId, text: 'Status', renderedHtml: '<p data-cos-tone="success">Status</p>' });
+      expect(updates().at(-1).docSeq).toBeGreaterThan(updates().at(-2).docSeq);
+      for (const update of updates()) for (const key of ['turnId', 'activeNow', 'final', 'state', 'goalEligible', 'authoredAt']) expect(update).not.toHaveProperty(key);
+      const previousScans = scans;
+      body.setAttribute('class', 'markdown unchanged-presentation');
+      await vi.waitFor(() => expect(scans).toBeGreaterThan(previousScans), { timeout: 1000, interval: 10 });
+      await settle(); await live.hook.flush();
+      expect(updates()).toHaveLength(history.length + 2);
+      const beforeUnowned = scans;
+      exact = false;
+      tone = 'warning';
+      body.setAttribute('data-color', 'warning');
+      await vi.waitFor(() => expect(scans).toBeGreaterThan(beforeUnowned), { timeout: 1000, interval: 10 });
+      await settle(); await live.hook.flush();
+      expect(updates()).toHaveLength(history.length + 2);
+      expect(emitted(live.sent, 'assistant_message')).toHaveLength(0);
+      expect(emitted(live.sent, 'turn_start')).toHaveLength(0);
+      expect(emitted(live.sent, 'turn_end')).toHaveLength(0);
+    } finally { window.removeEventListener('message', onAsk); window.setTimeout = nativeTimeout; }
+  });
+
+  it('reoffers an exact optional native presentation after page queue eviction', async () => {
+    let available = false;
+    const delivered: Array<Record<string, any>> = [];
+    live = await harness(undefined, { events: message => {
+      if (!available) return { ok: false, error: 'disconnected' };
+      delivered.push(...message.entries);
+      return { ok: true, pending: 0, durable: true };
+    } });
+    const section = assistantTurn(live.document, 'idle-evicted-presentation', []);
+    const providerId = '6d83d23a-24b5-474d-b0a6-410f875ac985';
+    const messageId = 'idle-evicted-message';
+    const descriptor = { turnId: 'idle-evicted-presentation', conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', calls: [], activities: [], messages: [{
+      messageId, rawMessageId: providerId, role: 'assistant', stable: true, sectionIndex: 0, presentationExact: true,
+      rawText: 'Status', renderedHtml: '<p data-cos-tone="success">Status</p>'
+    }] };
+    const scan = async () => {
+      section.setAttribute('data-clf-fiber-turn', '0');
+      await replyFiber([], [descriptor], null, true, null, false, new Set(), true);
+      await live!.hook.flush();
+    };
+    await scan();
+    const observed = () => emitted(live!.sent, 'assistant_presentation').filter(row => row.event.messageId === messageId);
+    expect(observed().length).toBeGreaterThan(0);
+    // The transport refused the first snapshot. The bounded page queue drops
+    // optional decoration before it sacrifices canonical observations.
+    for (let index = 0; index < 401; index++) live.hook.emit({ kind: 'progress', text: `pressure-${index}` });
+    available = true;
+    await live.hook.flush();
+    expect(delivered.filter(row => row.event.kind === 'assistant_presentation')).toHaveLength(0);
+    await scan();
+    expect(delivered.filter(row => row.event.kind === 'assistant_presentation')).toHaveLength(1);
+    await scan();
+    expect(delivered.filter(row => row.event.kind === 'assistant_presentation')).toHaveLength(1);
   });
 
   it('does not reconcile a historical Resume marker during presentation-only Fiber refresh', async () => {
@@ -13480,6 +13669,152 @@ describe('how a turn is recorded as having ended', () => {
       expect.objectContaining({ turnId: id, outcome: 'failed', reason: 'thinking_failed' })]);
     expect(emitted(live.sent, 'assistant_message').some(row => row.event.final)).toBe(false);
   });
+  // ChatGPT's notice for a conversation at its maximum length (#2284): a full-width card with a
+  // "Start new chat" button, outside any turn. The chat takes no more messages, so a question sent
+  // into it can never be answered.
+  const FULL_NOTICE = 'You’ve reached the maximum length for this conversation, but you can keep talking by starting a new chat.';
+  function maximumLengthCard(): HTMLElement {
+    const card = live!.document.createElement('div');
+    const copy = live!.document.createElement('p');
+    copy.textContent = FULL_NOTICE;
+    const button = live!.document.createElement('button');
+    button.textContent = 'Start new chat';
+    card.append(copy, button);
+    for (const element of [card, copy, button]) {
+      Object.defineProperty(element, 'getClientRects', { value: () => [{ width: 300, height: 40 }] });
+    }
+    live!.document.body.append(card);
+    return card;
+  }
+  it.each([['already on the page when the question is sent', true], ['shown after the question is sent', false]])(
+    'ends a question sent into a full conversation as failed with the notice, once (#2284): notice %s', async (_name, before) => {
+      live = await harness();
+      let clock = live.window.Date.now();
+      live.window.Date.now = () => clock;
+      live.advance = ms => { clock += ms; };
+      if (before) { maximumLengthCard(); live.hook.observe(); await settle(); }
+      userTurn(live.document, 'full-chat-question', 'one more thing');
+      if (!before) maximumLengthCard();
+      live.hook.observe(); await settle();
+      const [started] = emitted(live.sent, 'turn_start').map(row => row.event);
+      expect(started).toBeDefined();
+      live.advance(live.hook.TURN_SETTLE_MS + 1000); live.hook.observe(); await settle();
+      expect(emitted(live.sent, 'turn_end').map(row => row.event)).toEqual([
+        expect.objectContaining({ turnId: started.turnId, outcome: 'failed', detail: FULL_NOTICE })]);
+      live.advance(330_000); live.hook.observe(); await settle();
+      expect(emitted(live.sent, 'turn_end')).toHaveLength(1);
+    });
+  it('does not fail a question on a maximum-length card that CSS hides (#2284)', async () => {
+    live = await harness();
+    let clock = live.window.Date.now();
+    live.window.Date.now = () => clock;
+    live.advance = ms => { clock += ms; };
+    maximumLengthCard().style.visibility = 'hidden';
+    live.hook.observe(); await settle();
+    userTurn(live.document, 'hidden-card-question', 'one more thing');
+    live.hook.observe(); await settle();
+    live.advance(live.hook.TURN_SETTLE_MS + 1000); live.hook.observe(); await settle();
+    expect(emitted(live.sent, 'chat_error')).toHaveLength(0);
+    expect(emitted(live.sent, 'turn_end').filter(row => row.event.outcome === 'failed')).toHaveLength(0);
+  });
+  it('lets an answer that appears while a full-conversation turn settles end it as completed (#2284)', async () => {
+    live = await harness();
+    (live.window as any).CLF_DOM.visibleModelSelection = () => ({ model: 'GPT-5.6 Sol', reasoningEffort: 'high' });
+    let clock = live.window.Date.now();
+    live.window.Date.now = () => clock;
+    live.advance = ms => { clock += ms; };
+    maximumLengthCard();
+    live.hook.observe(); await settle();
+    userTurn(live.document, 'answered-full-question', 'one more thing');
+    live.hook.observe(); await settle();
+    live.advance(1000); live.hook.observe(); await settle();
+    const section = assistantTurn(live.document, 'answered-after-notice', []);
+    prose(live.document, section, 'answered-final', 'Here is the answer.');
+    live.advance(1000); live.hook.observe(); await settle();
+    live.advance(live.hook.TURN_SETTLE_MS * 2); live.hook.observe(); await settle();
+    expect(emitted(live.sent, 'turn_end').map(row => row.event.outcome)).toEqual(['completed']);
+  });
+  it('does not fail the question of the next chat on a maximum-length card left mounted by the chat before (#2284)', async () => {
+    live = await harness();
+    let clock = live.window.Date.now();
+    live.window.Date.now = () => clock;
+    live.advance = ms => { clock += ms; };
+    live.window.history.pushState({}, '', '/c/aaaaaaaa-1111-2222-3333-444444444444');
+    live.hook.observe(); await settle();
+    maximumLengthCard();
+    live.hook.observe(); await settle();
+    live.window.history.pushState({}, '', '/c/bbbbbbbb-1111-2222-3333-444444444444');
+    live.hook.observe(); await settle();
+    userTurn(live.document, 'next-chat-question', 'hello');
+    live.hook.observe(); await settle();
+    live.advance(live.hook.TURN_SETTLE_MS + 1000); live.hook.observe(); await settle();
+    expect(emitted(live.sent, 'turn_end').filter(row => row.event.outcome === 'failed')).toHaveLength(0);
+  });
+  it('does not turn a steering message sent while ChatGPT still runs into a failure on a standing notice (#2284)', async () => {
+    live = await harness();
+    maximumLengthCard();
+    live.hook.observe(); await settle();
+    startGenerating(live.document);
+    assistantTurn(live.document, 'steered-full', []);
+    live.hook.observe(); await settle();
+    userTurn(live.document, 'steering-message', 'and also this');
+    live.hook.observe(); await settle();
+    const ends = emitted(live.sent, 'turn_end').map(row => row.event);
+    expect(ends.filter(end => end.outcome === 'failed')).toHaveLength(0);
+  });
+  it('reads the answer in a sibling section that lands after an empty one when a full-conversation turn settles (#2284)', async () => {
+    live = await harness();
+    (live.window as any).CLF_DOM.visibleModelSelection = () => ({ model: 'GPT-5.6 Sol', reasoningEffort: 'high' });
+    let clock = live.window.Date.now();
+    live.window.Date.now = () => clock;
+    live.advance = ms => { clock += ms; };
+    maximumLengthCard();
+    live.hook.observe(); await settle();
+    userTurn(live.document, 'sibling-question', 'one more thing');
+    assistantTurn(live.document, 'sibling-turn', []);
+    live.hook.observe(); await settle();
+    const second = assistantTurn(live.document, 'sibling-turn', []);
+    prose(live.document, second, 'sibling-final', 'Here is the answer.');
+    live.advance(1000); live.hook.observe(); await settle();
+    live.advance(live.hook.TURN_SETTLE_MS * 2); live.hook.observe(); await settle();
+    expect(emitted(live.sent, 'turn_end').map(row => row.event.outcome)).toEqual(['completed']);
+  });
+  it('completes a full-conversation turn whose sibling answer first appears on the settle deadline (#2284)', async () => {
+    live = await harness();
+    (live.window as any).CLF_DOM.visibleModelSelection = () => ({ model: 'GPT-5.6 Sol', reasoningEffort: 'high' });
+    let clock = live.window.Date.now();
+    live.window.Date.now = () => clock;
+    live.advance = ms => { clock += ms; };
+    maximumLengthCard();
+    live.hook.observe(); await settle();
+    userTurn(live.document, 'deadline-question', 'one more thing');
+    assistantTurn(live.document, 'deadline-turn', []);
+    live.hook.observe(); await settle();
+    const second = assistantTurn(live.document, 'deadline-turn', []);
+    prose(live.document, second, 'deadline-final', 'Here is the answer.');
+    live.advance(live.hook.TURN_SETTLE_MS); live.hook.observe(); await settle();
+    expect(emitted(live.sent, 'turn_end').map(row => row.event.outcome)).toEqual(['completed']);
+  });
+  it('does not fail a full-conversation turn whose native final is cached without text when it settles (#2284)', async () => {
+    live = await harness();
+    (live.window as any).CLF_DOM.visibleModelSelection = () => ({ model: 'GPT-5.6 Sol', reasoningEffort: 'high' });
+    let clock = live.window.Date.now();
+    live.window.Date.now = () => clock;
+    live.advance = ms => { clock += ms; };
+    maximumLengthCard();
+    live.hook.observe(); await settle();
+    userTurn(live.document, 'native-final-question', 'draw it');
+    const section = assistantTurn(live.document, 'native-final-turn', []);
+    live.hook.observe(); await settle();
+    section.setAttribute('data-clf-fiber-turn', '0');
+    await replyFiber([], [{ index: 0, conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', calls: [], activities: [],
+      turnId: 'native-final-turn', endMessageId: 'native-image-final',
+      messages: [{ role: 'assistant', stable: true, messageId: 'native-image-final', rawMessageId: 'native-image-final', rawText: '' }] }],
+    null, true, null, false, new Set(), true);
+    await settle();
+    live.advance(live.hook.TURN_SETTLE_MS); live.hook.observe(); await settle();
+    expect(emitted(live.sent, 'turn_end').filter(row => row.event.outcome === 'failed')).toHaveLength(0);
+  });
   it('does not publish HTML-only interim hydration as fresh work after Thinking failed', async () => {
     live = await harness();
     startGenerating(live.document);
@@ -15057,6 +15392,30 @@ describe('evidence from the page context', () => {
     ]);
   });
 
+  it('prioritizes new exact request ids within the correlation wire cap without backing off unseen ids', async () => {
+    const conversationId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    live = await harness();
+    live.reply.set('correlate', (message: any) => ({ ok: true, data: {
+      conversationId, confirmed: message.calls.slice(0, 200).map((call: any) => call.requestId), complete: true
+    } }));
+    const turns = [{ turnId: 'old', conversationId, calls: Array.from({ length: 200 }, (_, i) => ({
+      messageId: `old-call-${i}`, requestId: `old-request-${i}`, tool: 'agents', order: i, createTime: i + 1
+    })), messages: [] }, { turnId: 'new', conversationId, calls: [], requests: [
+      { messageId: 'current-request-row', requestId: 'current-request', createTime: 201 }
+    ], messages: [] }];
+    await replyFiber([], turns);
+    await settle();
+    const first = live.sent.filter(message => message.type === 'correlate');
+    expect(first).toHaveLength(1);
+    expect(first[0]!.calls).toHaveLength(200);
+    expect(first[0]!.calls[0]).toMatchObject({ requestId: 'current-request' });
+    await replyFiber([], turns);
+    await settle();
+    const batches = live.sent.filter(message => message.type === 'correlate');
+    expect(batches).toHaveLength(2);
+    expect(batches[1]!.calls).toEqual([expect.objectContaining({ requestId: 'old-request-0' })]);
+  });
+
   it('keeps a per-id confirmation the app could not call complete', async () => {
     const conversationId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
     const confirmedId = 'wfr_partial_ok/0';
@@ -16398,6 +16757,12 @@ describe('the Compact & resume control', () => {
     expect(
       state({ job: { stage: 'waiting-for-browser', busy: true, error: 'could not open your browser', handoffId: 'h1' } })
     ).toMatchObject({ mode: 'waiting', label: 'Waiting…', action: 'cancel' });
+    expect(state({ job: { stage: 'retrying', busy: true, error: null, handoffId: 'h1', nextTryAt: null } })).toMatchObject({
+      mode: 'waiting',
+      label: 'Waiting…',
+      hint: 'ChatGPT did not open the project in time. The handoff is saved; the app tries again soon.',
+      action: 'cancel'
+    });
     expect(state({ job: { stage: 'done', busy: false, error: null, handoffId: 'h1' } })).toMatchObject({
       mode: 'done',
       label: 'Opened'
@@ -17080,6 +17445,39 @@ describe('the Compact & resume control', () => {
     expect(sends()).toBe(1);
     expect(live.sent.filter(message => message.sourceDispatch)).toHaveLength(1);
     expect(live.sent.some(message => message.sourceLost)).toBe(false);
+  });
+
+  it.each(['hydrated-question', 'adopted-turn', 'new-question'] as const)('reconciles compaction source identity while its ticket is being filed (%s)', async change => {
+    let releaseTicket!: (value: unknown) => void;
+    const ticket = new Promise(resolve => { releaseTicket = resolve; });
+    const source = 'g-original-source';
+    const question = 'm-original-question';
+    const activity = (data: Record<string, unknown>) => ({ ok: true, data: { entries: [], stream: [], nextSince: 0, pendingTools: 0, ...data } });
+    const reply = { ok: true, data: { token: 'source-ticket', prompt: 'Write the exact handoff brief.',
+      job: { sessionId: 'source-session', stage: 'handoff-pending', busy: true, automatic: true,
+        handoffId: null, error: null, sourceSend: { state: 'not-attempted', messageId: null } } } };
+    live = await harness(undefined, {
+      activity: () => activity({ activeTurnId: null, recordedTurnId: null, recordedQuestionId: question,
+        userAnchors: [{ seq: 1, time: 1700000000000, messageId: question }] }),
+      compact: message => message.ticket ? ticket : reply
+    }, document => {
+      if (change !== 'hydrated-question') userTurn(document, 'original-question', 'Original work', { sent: false });
+    });
+    const sends = watchSend(live.document);
+    const compacting = live.hook.startCompact(true);
+    await vi.waitFor(() => expect(live!.sent.some(message => message.ticket)).toBe(true));
+    if (change === 'hydrated-question') userTurn(live.document, 'original-question', 'Original work', { sent: false });
+    if (change === 'adopted-turn') {
+      live.reply.set('activity', () => activity({ activeTurnId: source, recordedTurnId: source, recordedQuestionId: question,
+        userAnchors: [{ seq: 1, time: 1700000000000, messageId: question }] }));
+      await live.hook.pullActivity();
+    }
+    if (change === 'new-question') userTurn(live.document, 'new-question', 'New work');
+    releaseTicket(reply);
+    await compacting;
+    expect(sends()).toBe(change === 'new-question' ? 0 : 1);
+    expect(live.sent.filter(message => message.sourceDispatch)).toHaveLength(change === 'new-question' ? 0 : 1);
+    if (change !== 'new-question') expect(live.sent.some(message => message.sourceLost)).toBe(false);
   });
 
   it.each(['question', 'send', 'navigation'] as const)('does not compact after a real %s change during source hydration', async change => {
@@ -17889,6 +18287,11 @@ describe('the field above the composer', () => {
     });
     expect(view({ job: { stage: 'opening', busy: true } })).toMatchObject({ stage: 'Opening a fresh chat' });
     expect(view({ job: { stage: 'waiting-for-browser', busy: true } })).toMatchObject({ stage: 'Waiting for Chrome' });
+    expect(view({ job: { stage: 'retrying', busy: true, nextTryAt: null } })).toMatchObject({
+      stage: 'Trying again to open the fresh chat',
+      detail: 'ChatGPT did not open the project in time. The handoff is saved; the app tries again soon.'
+    });
+    expect(view({ job: { stage: 'retrying', busy: true, nextTryAt: Date.now() + 600_000 } })?.detail).toMatch(/the app tries again at \S+/);
   });
 
   it('stacks above the composer rather than inside it, and leaves when it is done', async () => {
@@ -19778,6 +20181,49 @@ describe('the fresh chat the app opened', () => {
     ]);
   });
 
+  it('sends the first wake when local tools settle through activity without a DOM mutation or timer', async () => {
+    const chat = '23232323-3434-4545-8686-797979797978';
+    let pending = 1;
+    live = await harness(`https://chatgpt.com/c/${chat}`, {
+      activity: () => ({ ok: true, data: { entries: [], stream: [], nextSince: 0, pendingTools: pending } }),
+      redeem: () => ({ ok: true, command: { id: 'cmd-activity-ready', type: 'revive', text: 'Continue.', agent: 'worker-1', conversationId: chat } }),
+      ack: () => ({ ok: true })
+    });
+    const sends = watchSend(live.document);
+    await live.hook.pullActivity();
+    const wake = live.runtimeMessage({ type: 'clf-run-command', id: 'cmd-activity-ready', conversationId: chat });
+    await settle(100);
+    expect(sends()).toBe(0);
+    expect(live.sent.some(message => message.type === 'redeem')).toBe(false);
+    pending = 0;
+    await live.hook.pullActivity();
+    await settle(100);
+    expect(await wake).toEqual({ ok: true, claimed: true });
+    expect(sends()).toBe(1);
+    expect(live.sent.filter(message => message.type === 'redeem')).toHaveLength(1);
+  });
+
+  it('holds a revival until the reloaded conversation has an authoritative activity answer', async () => {
+    const chat = '23232323-3434-4545-8686-797979797977';
+    let reachable = false;
+    live = await harness(`https://chatgpt.com/c/${chat}`, {
+      activity: () => reachable ? { ok: true, data: { entries: [], stream: [], nextSince: 0, pendingTools: 0 } }
+        : { ok: false, error: 'app_not_found' },
+      redeem: () => ({ ok: true, command: { id: 'cmd-reload-proof', type: 'revive', text: 'Continue.', agent: 'worker-1', conversationId: chat } }),
+      ack: () => ({ ok: true })
+    });
+    const sends = watchSend(live.document);
+    const wake = live.runtimeMessage({ type: 'clf-run-command', id: 'cmd-reload-proof', conversationId: chat });
+    await settle(100);
+    expect(sends()).toBe(0);
+    expect(live.sent.some(message => message.type === 'redeem')).toBe(false);
+    reachable = true;
+    await live.hook.pullActivity();
+    await settle(100);
+    expect(await wake).toEqual({ ok: true, claimed: true });
+    expect(sends()).toBe(1);
+  });
+
   it('defers finish -> revive until the worker final answer is genuinely settled, then sends and ACKs exactly once', async () => {
     const chat = '23232323-3434-4545-8686-797979797979';
     let redeemCalls = 0;
@@ -21050,7 +21496,7 @@ describe('the context meter and automatic compaction', () => {
     expect(stop.isConnected).toBe(true);
   });
 
-  it('does not let a duplicate press revoke the first compaction awaiting its ticket', async () => {
+  it.each([false, true])('does not let a duplicate press revoke the first compaction awaiting its ticket (stale activity=%s)', async staleActivity => {
     let releaseTicket!: (value: unknown) => void;
     const ticket = new Promise(resolve => { releaseTicket = resolve; });
     live = await harness(undefined, {
@@ -21062,6 +21508,9 @@ describe('the context meter and automatic compaction', () => {
     const sends = watchSend(live.document);
     const first = live.hook.startCompact();
     await settle();
+    // The activity response predates the durable ticket. It has no authority
+    // to release the native run and let a second press replace its owner.
+    if (staleActivity) await live.hook.pullActivity();
     await live.hook.startCompact();
     releaseTicket({ ok: true, data: { sourceSend: { state: 'not-attempted' }, ...automaticTicket('not-attempted') } });
     await first;
@@ -21092,7 +21541,7 @@ describe('the context meter and automatic compaction', () => {
     expect(startedCompactions(live)).toEqual([]);
   });
 
-  it('resumes an automatic ticket the app filed: raises the tab, stops the turn, sends once', async () => {
+  it.each([false, true])('resumes an automatic ticket the app filed: raises the tab, stops the turn, sends once (editor disabled during generation=%s)', async disabledEditor => {
     let sendState = 'not-attempted';
     let filed = false;
     live = await harness(undefined, {
@@ -21119,6 +21568,7 @@ describe('the context meter and automatic compaction', () => {
     });
     live.hook.injectControl();
     startGenerating(live.document);
+    if (disabledEditor) live.document.querySelector('#prompt-textarea')!.setAttribute('contenteditable', 'false');
     compactionFiber(assistantTurn(live.document, 'automatic-source', []), () => [compactionCall(true)]);
     filed = true;
     const stop = live.document.querySelector('[data-testid="stop-button"]') as HTMLButtonElement;
@@ -21126,6 +21576,7 @@ describe('the context meter and automatic compaction', () => {
     stop.addEventListener('click', () => {
       stopped = true;
       stopGenerating(live!.document);
+      if (disabledEditor) live!.document.querySelector('#prompt-textarea')!.setAttribute('contenteditable', 'true');
     });
 
     await live.hook.pullActivity();
@@ -21462,6 +21913,34 @@ describe('reconciling durable continuation markers', () => {
     expect(live.window.sessionStorage.getItem('clf-compact-capture')).toBeNull();
   });
 
+  it.each([
+    { ended: true, stored: true, accepted: true },
+    { ended: true, stored: false, accepted: false },
+    { ended: false, stored: false, accepted: false }
+  ])('collects the sent handoff on its own writing pickup: %j', async ({ ended, stored, accepted }) => {
+    live = await harness(`https://chatgpt.com/c/${CHAT}`, {
+      activity: () => ({ ok: true, data: { ...activityReply().data,
+        job: { token: TOKEN, stage: 'handoff-pending', busy: true, automatic: true,
+          sourceSend: { state: 'sent', messageId: 'user-source-raw' } } } }),
+      compact: message => {
+        if (message.sourceMessageId) return { ok: true, data: { bound: true } };
+        if (typeof message.summary === 'string') return { ok: true, data: { stored } };
+        return { ok: false };
+      }
+    });
+    await live.hook.pullActivity();
+    const section = assistantTurn(live.document, 'turn-source', []);
+    section.setAttribute('data-clf-fiber-turn', '0');
+    let result: unknown;
+    await replyFiber([], [{ ...markedTurn('source', ended), conversationId: CHAT }], null, true, null, false, new Set(), false,
+      async () => { result = await live!.runtimeMessage({ type: 'clf-resume-compaction', conversationId: CHAT }); });
+    expect(result).toEqual({ accepted });
+    const checkpoints = live.sent.filter(message => message.type === 'compact');
+    expect(checkpoints.filter(message => message.sourceMessageId)).toHaveLength(1);
+    expect(checkpoints.filter(message => typeof message.summary === 'string')).toHaveLength(ended ? 1 : 0);
+    expect(checkpoints.some(message => message.ticket || message.sourceAttempt || message.sourceDispatch)).toBe(false);
+  });
+
   it('requires a stored handoff receipt instead of retiring the source on a handled but incomplete capture', async () => {
     let summaries = 0;
     live = await harness(`https://chatgpt.com/c/${CHAT}`, {
@@ -21593,6 +22072,25 @@ app-owned prompt`,
 
     expect(live.sent.some((message) => message.type === 'compact' && message.sourceMessageId === 'user-source-raw')).toBe(true);
     expect(live.sent.some((message) => message.type === 'compact' && typeof message.summary === 'string')).toBe(false);
+  });
+
+  it('reports only answer growth when a marked handoff changes from a grouped to a split turn', async () => {
+    live = await harness(`https://chatgpt.com/c/${CHAT}`, {
+      activity: activityReply,
+      compact: () => ({ ok: true, data: { bound: true } })
+    });
+    const grouped = markedTurn('source', false);
+    const section = assistantTurn(live.document, 'turn-source', []);
+    await bindFiberTurns([{ section, turn: grouped }]);
+    const before = live.sent.filter(message => message.type === 'compact' && message.sourceMessageId).at(-1)!;
+    const [prompt, answer] = splitMarkedTurns(false);
+    await bindFiberTurns([
+      { section: assistantTurn(live.document, 'turn-prompt', []), turn: prompt },
+      { section: assistantTurn(live.document, 'turn-answer', []), turn: answer }
+    ]);
+    const after = live.sent.filter(message => message.type === 'compact' && message.sourceMessageId).at(-1)!;
+    expect(before.sourceProgress).toBe('TASK — continue the work.\nNEXT — run verification.'.length);
+    expect(after.sourceProgress).toBe(before.sourceProgress);
   });
 
   /**
@@ -25396,6 +25894,54 @@ describe('the goal loop', () => {
    * on again behind the control that had just turned it off. The typed sentence is kept
    * throughout — Off makes Save inert, it does not throw the writing away.
    */
+  it.each([false, true])('ignores a named save reply from a previous visit (failure=%s)', async failed => {
+    const other = 'bbbbbbbb-cccc-dddd-eeee-ffffffffffff';
+    const replies: Array<(value: unknown) => void> = [];
+    live = await harness(`https://chatgpt.com/c/${CHAT}`, {
+      ...goalReplies(),
+      activity: message => ({ ok: true, data: { entries: [], stream: [], nextSince: 0, pendingTools: 0, job: null,
+        goal: { enabled: false, own: true, mode: 'goal', hasKey: true, model: MODEL,
+          objective: message.conversationId === CHAT ? 'Task A' : 'Task B', blocked: '', objectiveSavePending: true } } }),
+      goal_objective: () => new Promise(resolve => replies.push(resolve))
+    });
+    const save = () => live!.document.querySelector('.clf-menu-goal-save') as HTMLButtonElement;
+    const edit = async (text: string) => {
+      await live!.hook.pullActivity();
+      live!.hook.injectControl();
+      if (!(live!.document.querySelector('[data-clf-goal-input]'))) {
+        const link = live!.document.querySelector('.clf-menu-goal-link') as HTMLButtonElement;
+        link.click();
+      }
+      const box = live!.document.querySelector('[data-clf-goal-input]') as HTMLTextAreaElement;
+      box.value = text;
+      box.dispatchEvent(new live!.window.Event('input', { bubbles: true }));
+      expect(save().disabled).toBe(false);
+      save().click();
+      await settle();
+    };
+    await live.hook.pullActivity();
+    live.hook.injectControl();
+    live.hook.toggleMenu();
+    await edit('New task A');
+    expect(replies).toHaveLength(1);
+    live.dom.reconfigure({ url: `https://chatgpt.com/c/${other}` });
+    live.hook.observe();
+    await settle();
+    await edit('New task B');
+    expect(replies).toHaveLength(2);
+    replies[0]!(failed ? { ok: false, error: 'old save failed' } : { ok: true, data: { enabled: true, mode: 'goal', objective: 'New task A' } });
+    await settle();
+    const currentEditor = live.document.querySelector('[data-clf-goal-input]') as HTMLTextAreaElement | null;
+    expect(currentEditor, 'the old save must not close the new chat editor').not.toBeNull();
+    expect(currentEditor?.value).toBe('New task B');
+    expect(save().disabled).toBe(true);
+    expect(live.document.body.textContent).not.toContain('old save failed');
+    expect(live.sent.filter(message => message.type === 'goal_draft' && message.conversationId === other)).toHaveLength(0);
+    replies[1]!({ ok: false, error: 'current save failed' });
+    await settle();
+    expect(save().disabled).toBe(false);
+  });
+
   it('follows the mode slider with an open editor, and will not save into Off', async () => {
     let enabled = true;
     let mode = 'goal';
@@ -27804,7 +28350,7 @@ describe('clf-activity-wake runtime push handler', () => {
     live.close();
   });
 
-  it('cancels an armed idle timer and pulls at 0 ms when clf-activity-wake arrives during a direct pull', async () => {
+  it('cancels an armed idle timer and pulls without a page timer when clf-activity-wake arrives during a direct pull', async () => {
     const convA = 'aaaaaaaa-1111-4111-8111-111111111111';
     let activityCalls = 0;
     let deferNext = false;
@@ -27831,7 +28377,7 @@ describe('clf-activity-wake runtime push handler', () => {
       }
       if (delay === 0) {
         zeroScheduled.push(delay);
-        return globalThis.setTimeout(fn, 0) as unknown as number;
+        return 991;
       }
       return prevSetTimeout(fn, ms);
     }) as unknown as typeof live.window.setTimeout;
@@ -27860,7 +28406,7 @@ describe('clf-activity-wake runtime push handler', () => {
       pendingReply!({ ok: true, data: { stream: [], userAnchors: [] } });
       await inflight;
 
-      expect(zeroScheduled).toContain(0);
+      expect(zeroScheduled).toHaveLength(0);
       await vi.waitFor(() => expect(activityCalls).toBe(callsBeforeInflight + 2), { timeout: 5_000 });
 
       // Stale idle timer callbacks must have been cancelled via cancelLater and must not fire again.
@@ -27902,7 +28448,7 @@ describe('clf-activity-wake runtime push handler', () => {
       }
       if (delay === 0) {
         zeroScheduled.push(delay);
-        return globalThis.setTimeout(fn, 0) as unknown as number;
+        return 991;
       }
       return prevSetTimeout(fn, ms);
     }) as unknown as typeof live.window.setTimeout;
@@ -27924,8 +28470,9 @@ describe('clf-activity-wake runtime push handler', () => {
       await failedNoWake;
       expect(idleCallbacks.length).toBeGreaterThan(0);
 
-      // Case 1: unsuccessful { ok: false } early-return still schedules pending wake at 0 ms.
+      // Case 1: unsuccessful { ok: false } early-return still drains the pending wake without a timer.
       const callsBeforeFail = activityCalls;
+      const idleBeforeWake = idleCallbacks.length;
       pendingReply = null;
       deferNext = true;
       const failedPull = live.hook.pullActivity();
@@ -27934,10 +28481,11 @@ describe('clf-activity-wake runtime push handler', () => {
       zeroScheduled.length = 0;
       pendingReply!({ ok: false, error: 'temporary_failure' });
       await failedPull;
-      expect(zeroScheduled).toContain(0);
+      expect(zeroScheduled).toHaveLength(0);
       await vi.waitFor(() => expect(activityCalls).toBe(callsBeforeFail + 2), { timeout: 5_000 });
+      await vi.waitFor(() => expect(idleCallbacks.length).toBeGreaterThan(idleBeforeWake));
 
-      // Case 2: exception thrown inside pullActivity also drains pending wake at 0 ms via finally.
+      // Case 2: exception thrown inside pullActivity also drains the pending wake via finally.
       const callsBeforeThrow = activityCalls;
       pendingReply = null;
       deferNext = true;
@@ -27952,7 +28500,7 @@ describe('clf-activity-wake runtime push handler', () => {
       };
       pendingReply!({ ok: true, data: { stream: [], userAnchors: [] } });
       await expect(throwingPull).rejects.toThrow('dom read failed');
-      expect(zeroScheduled).toContain(0);
+      expect(zeroScheduled).toHaveLength(0);
       await vi.waitFor(() => expect(activityCalls).toBe(callsBeforeThrow + 2), { timeout: 5_000 });
     } finally {
       live.hook.setActivityWakeForTest(false);

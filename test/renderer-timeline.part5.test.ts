@@ -83,6 +83,139 @@ it('anchors the worked line to your message when the page reports an empty turn 
   expect(lines[0]!.nextElementSibling?.textContent).toContain('quinto arquivo');
 });
 
+it('indexes exchange boundaries by question time, including a rotated steer and equal-time questions', async () => {
+  await boot([]);
+  const { exchangeSegments } = await import('../src/renderer/chat.js');
+  const ask = (seq: number, seconds: number): SessionEvent => ({ kind: 'user_message', seq, time: T0 + seconds * 1000,
+    source: 'extension', messageId: `ask-${seq}`, message: text('Question') });
+  const rows: SessionEvent[] = [
+    ask(1, 0),
+    { seq: 2, time: T0 + 1000, source: 'extension', kind: 'turn_start', turnId: 'old' },
+    ask(3, 10), ask(4, 10), ask(5, 20),
+    { seq: 6, time: T0 + 15000, source: 'extension', kind: 'turn_end', turnId: 'old', outcome: 'completed', continued: true },
+    { seq: 7, time: T0 + 12000, finalObservedAt: T0 + 26000, source: 'extension', kind: 'assistant_message', message: text('Late final'), final: true },
+    { seq: 8, time: T0 + 29000, source: 'extension', kind: 'turn_end', turnId: 'other', outcome: 'stopped' }
+  ];
+  // Chronology is not append order; a final may settle in a later exchange.
+  expect([...exchangeSegments(rows.slice().reverse(), new Set([3, 5]))]).toEqual([
+    [T0, { seconds: 10, steered: true }],
+    [T0 + 10000, { seconds: 5, steered: true }],
+    [T0 + 20000, { seconds: 6, steered: false }]
+  ]);
+});
+
+it('does not reread the whole event history for each worked line', async () => {
+  await boot([]);
+  const { exchangeSegments } = await import('../src/renderer/chat.js');
+  const rows: SessionEvent[] = [];
+  let kindReads = 0;
+  for (let i = 0; i < 100; i++) {
+    const time = T0 + i * 10000, seq = i * 10 + 1, turnId = `turn-${i}`;
+    rows.push({ kind: 'user_message', seq, time, source: 'extension', message: text('Question') });
+    for (let j = 1; j < 9; j++) rows.push({ ...toolCall(seq + j, `call-${seq + j}`), turnId, time: time + j * 100 });
+    rows.push({ kind: 'turn_end', seq: seq + 9, time: time + 9000, source: 'extension', turnId, outcome: 'completed' });
+  }
+  for (const row of rows) {
+    const kind = row.kind;
+    Object.defineProperty(row, 'kind', { get: () => { kindReads++; return kind; } });
+  }
+  const segments = exchangeSegments(rows, new Set());
+  expect(segments.size).toBe(100);
+  expect([...segments.values()].every(segment => segment.seconds === 9 && !segment.steered)).toBe(true);
+  // Before: >=100,000 kind reads just in the nested scan; now bounded by
+  // a handful of linear passes, independent of the number of questions.
+  expect(kindReads).toBeLessThan(rows.length * 6);
+});
+
+it('reuses an unchanged round layout across fresh outline snapshots and queue repaints', async () => {
+  const turnId = 'cached-round', asked = Date.now() - 60000;
+  const prompt: SessionEvent = { kind: 'user_message', seq: 2, time: asked, source: 'extension', turnId,
+    messageId: 'cached-prompt', message: text('Read each file. '.repeat(1000)) };
+  const calls = Array.from({ length: 20 }, (_, i) => ({ ...toolCall(i + 3, `cached-${i}`), turnId, time: asked + 1000 + i }));
+  const { w, append } = await boot([{ kind: 'turn_start', seq: 1, time: asked - 1, source: 'extension', turnId }, prompt, ...calls]);
+  const api = (w as any).api;
+  let recap = 'Read all twenty files';
+  const trace = vi.fn(async () => ({ ok: true, data: { [turnId]: [
+    ...calls.map((call, i) => ({ kind: 'call', id: `native-${i}`, done: true, at: call.time })),
+    { kind: 'recap', text: recap }
+  ] } }));
+  api.turnTraces = trace;
+  await append([]); await append([]);
+  const group = w.document.querySelector<HTMLDetailsElement>('#timeline .tool-group')!;
+  expect(group.querySelectorAll('.ev-tool_call')).toHaveLength(20);
+  group.open = true;
+  const row = group.querySelector('.ev-tool_call');
+  let historicalSelectors = 0, questionSerializations = 0;
+  const query = w.Element.prototype.querySelector;
+  const selectors = vi.spyOn(w.Element.prototype, 'querySelector').mockImplementation(function (this: Element, selector: string) {
+    if (selector === '.tool[data-outcome="ok"] > summary') historicalSelectors++;
+    return query.call(this, selector);
+  } as typeof query);
+  const stringify = JSON.stringify;
+  const serializations = vi.spyOn(JSON, 'stringify').mockImplementation(((value: any, ...args: any[]) => {
+    if (value?.kind === 'user_message' && value.messageId === 'cached-prompt' && !('seq' in value)) questionSerializations++;
+    return (stringify as any)(value, ...args);
+  }) as typeof stringify);
+  try {
+    trace.mockClear();
+    for (let i = 0; i < 3; i++) await append([]);
+    expect(trace).toHaveBeenCalled(); // A fresh structured outline was actually read.
+    expect(historicalSelectors).toBe(0); // Previously >=20 per paint, including queue-only paints.
+    expect(questionSerializations).toBe(0);
+    expect(w.document.querySelector('#timeline .tool-group')).toBe(group);
+    expect(group.open).toBe(true);
+    expect(group.querySelector('.ev-tool_call')).toBe(row);
+
+    recap = 'Scan all twenty files'; // same length is not a proof of an unchanged outline
+    await append([]);
+    expect(historicalSelectors).toBeGreaterThanOrEqual(20);
+    expect(group.querySelector('.activity-title')?.textContent).toContain(recap);
+
+    await append([{ ...toolCall(23, 'cached-new'), turnId, time: asked + 2000 }]);
+    expect(w.document.querySelectorAll('#timeline .ev-tool_call')).toHaveLength(21);
+    expect(group.open).toBe(true);
+    expect(row?.isConnected).toBe(true);
+  } finally { serializations.mockRestore(); selectors.mockRestore(); }
+});
+
+it('does not rebuild settled round disclosures when the next turn gains work', async () => {
+  const time = Date.now() - 60000;
+  const past = Array.from({ length: 10 }, (_, i) => ({ ...toolCall(i + 3, `past-${i}`), turnId: 'past', time: time + i + 2 }));
+  const { w, append } = await boot([
+    { kind: 'turn_start', seq: 1, time, source: 'extension', turnId: 'past' },
+    { kind: 'user_message', seq: 2, time: time + 1, source: 'extension', turnId: 'past', message: text('First task') },
+    ...past,
+    { kind: 'assistant_message', seq: 13, time: time + 20, source: 'extension', turnId: 'past', message: text('Finished first task.'), final: true },
+    { kind: 'turn_end', seq: 14, time: time + 21, source: 'extension', turnId: 'past', outcome: 'completed' },
+    { kind: 'turn_start', seq: 15, time: time + 30, source: 'extension', turnId: 'next' },
+    { kind: 'user_message', seq: 16, time: time + 31, source: 'extension', turnId: 'next', message: text('Second task') },
+    { ...toolCall(17, 'next-1'), turnId: 'next', time: time + 32 },
+    { ...toolCall(18, 'next-2'), turnId: 'next', time: time + 33 }
+  ]);
+  const [first, second] = [...w.document.querySelectorAll<HTMLDetailsElement>('#timeline .tool-group')];
+  expect(first?.querySelectorAll('.ev-tool_call')).toHaveLength(10);
+  expect(second?.querySelectorAll('.ev-tool_call')).toHaveLength(2);
+  first!.open = true;
+  let oldSelectors = 0, newSelectors = 0;
+  const query = w.Element.prototype.querySelector;
+  const selectors = vi.spyOn(w.Element.prototype, 'querySelector').mockImplementation(function (this: Element, selector: string) {
+    if (selector === '.tool[data-outcome="ok"] > summary') {
+      if (first!.contains(this)) oldSelectors++;
+      else newSelectors++;
+    }
+    return query.call(this, selector);
+  } as typeof query);
+  try {
+    await append([{ ...toolCall(19, 'next-3'), turnId: 'next', time: time + 34 }]);
+    expect(oldSelectors).toBe(0); // ten historic title queries per previous paint
+    expect(newSelectors).toBeGreaterThanOrEqual(3);
+    expect(w.document.querySelector('#timeline .tool-group')).toBe(first);
+    expect(first!.open).toBe(true);
+    expect(first!.querySelectorAll('.ev-tool_call')).toHaveLength(10);
+    expect(second!.querySelectorAll('.ev-tool_call')).toHaveLength(3);
+  } finally { selectors.mockRestore(); }
+});
+
 it('titles a finished round with the native step that ends it, by position and in any language', async () => {
   // ChatGPT closes a round of work with a recap and titles the block with it. It is picked by where
   // it sits, never by its wording: the step that ends the round, once prose follows. Spanish labels.

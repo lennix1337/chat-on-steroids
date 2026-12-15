@@ -801,6 +801,11 @@ code {
   font-size: calc(15px * var(--text-scale, 1)); outline: none; }
 .search-dialog-field input::placeholder { color: var(--faint); }
 .search-dialog-field input::-webkit-search-cancel-button { display: none; }
+/* #1985: a pill toggle. `.btn` comes later in this file, so the selectors carry two classes. */
+.btn.search-dialog-prime { flex: none; box-sizing: border-box; height: 26px; padding: 0 10px; border: 1px solid var(--faint); border-radius: 999px; background: transparent; color: var(--soft); font-size: calc(12px * var(--text-scale, 1)); }
+.btn.search-dialog-prime:hover:not(:disabled) { color: var(--ink); background: var(--hover); }
+.btn.search-dialog-prime[aria-pressed="true"] { color: var(--ink); border-color: var(--ink); background: var(--hover); }
+.btn.search-dialog-prime:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .search-dialog-clear { display: grid; place-items: center; flex: none; box-sizing: border-box; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--faint); }
 .search-dialog-clear[hidden] { display: grid; visibility: hidden; }
 .search-dialog-clear:hover { color: var(--ink); background: var(--hover); }
@@ -1388,6 +1393,10 @@ main {
 #desktopAccessNotice { flex-wrap: wrap; row-gap: 4px; }
 #desktopAccessNotice span { flex: 1 1 260px; }
 #desktopAccessNotice .btn { flex: none; }
+#localReinstallNotice { flex-wrap: wrap; row-gap: 4px; }
+#localReinstallNotice span { flex: 1 1 220px; overflow-wrap: anywhere; }
+#localReinstallNotice .btn { flex: none; }
+#localReinstallSettings .setting-text { overflow-wrap: anywhere; }
 
 /* A one-time offer, not a warning: the What's New dialog's icon tile and buttons, in a notice row. */
 /* In a narrow window the buttons take their own line, right-aligned, instead of squeezing the explanation
@@ -2779,7 +2788,7 @@ input[readonly] {
 /* While a chat is being named, its field takes the actions' place (#1107). */
 .sess:has(.sess-rename) .sess-actions { display: none; }
 /* Pinned chats (#1133) and chats holding an unsent draft: a quiet mark that stays visible; it hides with the status while actions show. */
-.sess-pin-mark, .sess-draft-mark { flex: none; margin-left: 4px; font-size: 12px; color: var(--faint); }
+.sess-pin-mark, .sess-draft-mark, .sess-tab-mark { flex: none; margin-left: 4px; font-size: 12px; color: var(--faint); }
 .session-diagnostics { margin-top: 20px; color: var(--faint); }
 .session-diagnostics > summary { padding: 8px 10px; cursor: pointer; font-size: calc(12px * var(--text-scale, 1)); }
 .session-diagnostics .sess-top b { font-size: calc(13px * var(--text-scale, 1)); }
@@ -3200,15 +3209,49 @@ input[readonly] {
   background: var(--green-wash);
   color: var(--green);
 }
+/* Captured semantic presentation is mapped to our theme, never to provider CSS. */
+.msg.rich .markdown-presentation-tone-success { color: var(--green); }
+.msg.rich .markdown-presentation-tone-warning { color: var(--warn-ink); }
+.msg.rich .markdown-presentation-tone-danger { color: var(--red); }
+.msg.rich .markdown-presentation-tone-info,
+.msg.rich .markdown-presentation-tone-accent { color: var(--accent); }
+.msg.rich .markdown-presentation-tone-muted { color: var(--soft); }
+.msg.rich .markdown-presentation-weight-medium { font-weight: 500; }
+.msg.rich .markdown-presentation-weight-semibold { font-weight: 600; }
+.msg.rich .markdown-presentation-weight-bold { font-weight: 700; }
+.msg.rich .markdown-presentation-align-left { text-align: left; }
+.msg.rich .markdown-presentation-align-center { text-align: center; }
+.msg.rich .markdown-presentation-align-right { text-align: right; }
+.msg.rich .markdown-presentation-size-xs { font-size: calc(11px * var(--text-scale, 1)); }
+.msg.rich .markdown-presentation-size-sm { font-size: calc(13px * var(--text-scale, 1)); }
+.msg.rich .markdown-presentation-size-lg { font-size: calc(17px * var(--text-scale, 1)); }
+.msg.rich .markdown-presentation-size-xl { font-size: calc(20px * var(--text-scale, 1)); }
+.msg.rich .markdown-dil-badge.markdown-presentation-tone-success { background: var(--green-wash); border-color: var(--green-line); }
+.msg.rich .markdown-dil-badge.markdown-presentation-tone-warning { background: var(--warn-wash); border-color: var(--warn-line); }
+.msg.rich .markdown-dil-badge.markdown-presentation-tone-danger { background: var(--red-wash); border-color: var(--red-line); }
+.msg.rich .markdown-dil-badge:is(.markdown-presentation-tone-info, .markdown-presentation-tone-accent) { background: var(--accent-wash); border-color: var(--accent-edge); }
 .msg.rich .markdown-dil-grid {
   display: grid;
   grid-template-columns: repeat(var(--markdown-dil-columns, 2), minmax(0, 1fr));
-  column-gap: 18px;
-  row-gap: 14px;
+  column-gap: var(--markdown-dil-grid-gap, 18px);
+  row-gap: var(--markdown-dil-grid-gap, 14px);
 }
 .msg.rich .markdown-dil-grid-item { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.msg.rich .markdown-dil-grid-columns-1 { --markdown-dil-columns: 1; }
+.msg.rich .markdown-dil-grid-columns-2 { --markdown-dil-columns: 2; }
 .msg.rich .markdown-dil-grid-columns-3 { --markdown-dil-columns: 3; }
 .msg.rich .markdown-dil-grid-columns-4 { --markdown-dil-columns: 4; }
+.msg.rich .markdown-dil-grid-columns-5 { --markdown-dil-columns: 5; }
+.msg.rich .markdown-dil-grid-columns-6 { --markdown-dil-columns: 6; }
+.msg.rich .markdown-dil-grid-gap-0 { --markdown-dil-grid-gap: 0px; }
+.msg.rich .markdown-dil-grid-gap-4 { --markdown-dil-grid-gap: 4px; }
+.msg.rich .markdown-dil-grid-gap-8 { --markdown-dil-grid-gap: 8px; }
+.msg.rich .markdown-dil-grid-gap-12 { --markdown-dil-grid-gap: 12px; }
+.msg.rich .markdown-dil-grid-gap-16 { --markdown-dil-grid-gap: 16px; }
+.msg.rich .markdown-dil-grid-gap-20 { --markdown-dil-grid-gap: 20px; }
+.msg.rich .markdown-dil-grid-gap-24 { --markdown-dil-grid-gap: 24px; }
+.msg.rich .markdown-dil-grid-gap-28 { --markdown-dil-grid-gap: 28px; }
+.msg.rich .markdown-dil-grid-gap-32 { --markdown-dil-grid-gap: 32px; }
 .msg.rich .markdown-dil-grid-standalone > .markdown-dil-grid-item > .markdown-dil-bordered {
   display: flex;
   flex: 1;
@@ -3216,17 +3259,45 @@ input[readonly] {
   min-width: 0;
   overflow-wrap: anywhere;
 }
-.msg.rich .markdown-dil-grid-item > .markdown-dil-text:first-child {
+.msg.rich :where(.markdown-dil-grid-item > .markdown-dil-text:first-child) {
   color: var(--soft);
   font-size: calc(12px * var(--text-scale, 1));
 }
-.msg.rich .markdown-dil-grid-item > .markdown-dil-title {
+.msg.rich :where(.markdown-dil-grid-item > .markdown-dil-title) {
   font-size: calc(22px * var(--text-scale, 1));
   font-weight: 650;
   line-height: 1.15;
   font-variant-numeric: tabular-nums;
 }
 .msg.rich .markdown-dil-divider { height: 1px; background: var(--line); }
+.msg.rich .markdown-native-icon {
+  display: inline-block;
+  vertical-align: -0.15em;
+  flex: 0 0 auto;
+  width: 1em;
+  height: 1em;
+  overflow: hidden;
+  pointer-events: none;
+  margin-inline: 0.18em;
+}
+.msg.rich .markdown-native-icon-xs { width: .75em; height: .75em; }
+.msg.rich .markdown-native-icon-sm { width: .875em; height: .875em; }
+.msg.rich .markdown-native-icon-lg { width: 1.25em; height: 1.25em; }
+.msg.rich .markdown-native-icon-xl { width: 1.5em; height: 1.5em; }
+.msg.rich .markdown-native-icon-2xl { width: 2em; height: 2em; }
+.msg.rich .markdown-native-icon-3xl { width: 2.5em; height: 2.5em; }
+.msg.rich .markdown-native-layout { min-width: 0; }
+.msg.rich :is(.markdown-native-layout-box, .markdown-native-layout-col) { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.msg.rich .markdown-native-layout-row { align-items: flex-start; gap: 10px; }
+.msg.rich .markdown-native-layout-row.markdown-native-layout-center { align-items: center; }
+.msg.rich .markdown-native-layout-spacer { flex: 1 1 auto; min-width: 4px; }
+.msg.rich .markdown-native-layout :is(p, h1, h2, h3, h4, h5, h6) { margin: 0; min-width: 0; }
+.msg.rich .markdown-native-layout-caption { color: var(--soft); font-size: calc(12px * var(--text-scale, 1)); }
+.msg.rich .markdown-native-layout-badge { align-self: flex-start; width: fit-content; max-width: 100%; }
+.msg.rich .markdown-native-layout-divider { margin: 0; }
+.msg.rich .markdown-native-layout-list { margin: 0; padding-inline-start: 1.5em; }
+.msg.rich .markdown-native-layout-list > li + li { margin-top: 0.65em; }
+.msg.rich .markdown-native-layout-bordered { border: 1px solid var(--line); border-radius: var(--r-md); padding: 12px; }
 .msg.rich .markdown-dil-success-icon {
   display: inline-grid;
   place-items: center;
@@ -3244,9 +3315,11 @@ input[readonly] {
 .msg.rich .markdown-dil-panel {
   border: 1px solid var(--line);
   border-radius: var(--r-md);
+  padding: 12px;
+}
+.msg.rich :where(.markdown-dil-grid-standalone > .markdown-dil-grid-item > .markdown-dil-bordered, .markdown-dil-panel) {
   background: var(--card);
   color: var(--ink);
-  padding: 12px;
 }
 .msg.rich .markdown-dil-panel {
   max-width: 100%;
@@ -3257,7 +3330,7 @@ input[readonly] {
   container-type: inline-size;
 }
 .msg.rich .markdown-dil-panel .markdown-dil-grid {
-  gap: 12px;
+  gap: var(--markdown-dil-grid-gap, 12px);
 }
 .msg.rich .markdown-dil-panel .markdown-dil-grid-item { gap: 7px; }
 .msg.rich .markdown-dil-panel .markdown-dil-grid-item .markdown-table { margin: 0; }
@@ -3270,8 +3343,8 @@ input[readonly] {
   padding: 12px;
   border: 1px solid var(--accent-edge);
   border-radius: var(--r-sm);
-  background: var(--accent-wash);
 }
+.msg.rich :where(.markdown-dil-panel .markdown-dil-bordered) { background: var(--accent-wash); }
 .msg.rich .markdown-dil-panel .markdown-dil-row { justify-content: center; }
 .msg.rich .markdown-dil-down-icon { display: block; text-align: center; color: var(--soft); }
 .msg.rich .markdown-dil-steps { display: flex; flex-direction: column; gap: 14px; }
@@ -3338,6 +3411,16 @@ input[readonly] {
   overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
 }
 .msg.rich .markdown-dil-chart-note { color: var(--soft); font-size: calc(11px * var(--text-scale, 1)); margin: 8px 0 0; }
+/* The explicitly captured surface tone wins over the generic panel surface. */
+.msg.rich .markdown-presentation-bg-tone-success { background-color: var(--green-wash); }
+.msg.rich .markdown-presentation-bg-tone-warning { background-color: var(--warn-wash); }
+.msg.rich .markdown-presentation-bg-tone-danger { background-color: var(--red-wash); }
+.msg.rich .markdown-presentation-bg-tone-info,
+.msg.rich .markdown-presentation-bg-tone-accent { background-color: var(--accent-wash); }
+.msg.rich .markdown-presentation-bg-tone-muted { background-color: var(--wash); }
+@container (max-width: 560px) {
+  .msg.rich :is(.markdown-dil-grid-columns-5, .markdown-dil-grid-columns-6) { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
 @container (max-width: 330px) {
   .msg.rich .markdown-dil-grid { grid-template-columns: 1fr; }
 }
@@ -3448,7 +3531,7 @@ input[readonly] {
 
 .msg.rich table {
   width: 100%;
-  table-layout: fixed;
+  table-layout: auto;
   border-collapse: collapse;
 }
 
@@ -3456,12 +3539,18 @@ input[readonly] {
 .msg.rich td {
   white-space: normal;
   overflow-wrap: anywhere;
-  padding: 4px 7px;
-  border: 1px solid var(--line);
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
   /* `start`, not `left`: a table inside a right-to-left answer aligns with its own text. */
   text-align: start;
   vertical-align: top;
 }
+.msg.rich th { font-weight: 600; }
+.msg.rich :is(th, td):first-child { padding-inline-start: 0; }
+.msg.rich :is(th, td):last-child { padding-inline-end: 0; }
+.msg.rich tbody tr:last-child > td { border-bottom: 0; }
+.msg.rich :is(th, td) > :first-child { margin-top: 0; }
+.msg.rich :is(th, td) > :last-child { margin-bottom: 0; }
 
 .cut {
   color: var(--faint);
@@ -4176,6 +4265,13 @@ nav button:hover, nav button.is-sel { background: var(--hover); color: var(--ink
 .pending-message .dock-action .ico { --ico: 15px; }
 .pending-message .dock-action:hover { color: var(--ink); background: var(--hover); }
 .pending-message-status .ico { --ico: 13px; --glyph: 15px; }
+/* #2437: not delivered yet: the bubble and the attachments are outlined (dashed) and the row carries a state badge, unlike a
+   delivered turn. The outline uses --faint, not --line: --line is nearly invisible on the page. */
+.pending-message.is-undelivered .pending-message-text { background: transparent; border: 1px dashed var(--faint); }
+.pending-message.is-undelivered .message-attachments { padding: 6px; border: 1px dashed var(--faint); border-radius: 16px; }
+.pending-message.is-not-taken .pending-message-text, .pending-message.is-not-taken .message-attachments { border-color: var(--red); }
+.pending-message-badge { margin: 0 4px -4px; padding: 1px 8px; border: 1px solid var(--faint); border-radius: 999px; font-size: calc(11px * var(--text-scale, 1)); line-height: 1.45; color: var(--soft); }
+.pending-message.is-not-taken .pending-message-badge { border-color: var(--red); color: var(--red); }
 .pending-message.is-delivered .pending-message-status { right: 2px; width: 22px; }
 .pending-message .dock-action.delivery-retry { right: 28px; }
 .said.is-user.has-input-receipt { position: relative; margin-bottom: 22px; }

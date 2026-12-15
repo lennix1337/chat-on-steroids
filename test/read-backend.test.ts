@@ -5,6 +5,7 @@ import { BinaryReadError, listDirectoryLevel, readTextFile, walkFiles } from '..
 import { MAX_READ_FILE_BYTES, MAX_WALK_DEPTH } from '../src/main/codex/filesystem.js';
 import { FsOpError } from '../src/main/fsops.js';
 import { rawPromises } from '../src/main/rawfs.js';
+import { localFs } from '../src/main/remote/project-fs.js';
 import { DIR_LINK, makeTempDir, removeTempDir, writeTree } from './helpers.js';
 
 /*
@@ -114,6 +115,31 @@ describe('readTextFile', () => {
     expect(result.truncated).toBe(true);
     expect(result.hasMore).toBe(true);
     expect(result.bytesReturned).toBeLessThanOrEqual(64);
+  });
+
+  it('counts discarded lines across chunks without changing the range, UTF-8 bytes or CRLF handling', async () => {
+    const bytes = Buffer.from('ignored\r\n\r\n😀\r\nkept\r\nignored\nlast\r');
+    const target = at('chunked-range.txt');
+    await fs.writeFile(target, bytes);
+    const chunked = { ...localFs, async *readFileStream() {
+      // Split CRLF and the UTF-8 surrogate pair across distinct reads.
+      yield bytes.subarray(0, 8);
+      yield bytes.subarray(8, 13);
+      yield bytes.subarray(13, 16);
+      yield bytes.subarray(16);
+    } };
+    const opts = { fs: chunked, startLine: 2, endLine: 4 };
+    expect(await readTextFile(target, opts)).toEqual({
+      text: '\n😀\nkept', firstLine: 2, lastLine: 4, totalLines: 6,
+      bytesReturned: 11, fileBytes: bytes.length, truncated: false, hasMore: true
+    });
+    expect(await readTextFile(target, { ...opts, maxBytes: 6 })).toEqual({
+      text: '\n😀', firstLine: 2, lastLine: 3, totalLines: 6,
+      bytesReturned: 6, fileBytes: bytes.length, truncated: true, hasMore: true
+    });
+    expect(await readTextFile(target, { fs: chunked, startLine: 6 })).toMatchObject({
+      text: 'last', firstLine: 6, lastLine: 6, totalLines: 6, hasMore: false
+    });
   });
 
   it('does not scan a file to EOF for an advisory line count after it grows past the count budget', async () => {

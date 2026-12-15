@@ -162,12 +162,13 @@ function tunnelAuthRejected(message: string, error: string, statusCode?: unknown
 /** How long a 5xx answer from OpenAI's control plane still explains an outage. */
 const SERVICE_ERROR_FRESH_MS = 3 * 60_000;
 const CONTROL_PLANE_POLL = /\bpoll (?:failed|timed out(?:;\s*backing off)?)\b/i;
+const CONTROL_PLANE_DNS = /^(?:(?:WARN|ERROR|FATAL)\s+)?control-plane DNS resolution failed\s*:?\s*$/i;
 const UNREACHABLE_NETWORK =
-  /no such host|dial tcp|i\/o timeout|timed out|context deadline exceeded|connection (was )?(aborted|refused|reset)|network is (unreachable|down)|no route to host|tls handshake timeout|temporary failure in name resolution|forcibly closed/i;
+  /no such host|dial tcp|i\/o timeout|timed out|context deadline exceeded|connection (was )?(aborted|refused|reset)|network is (unreachable|down)|no route to host|tls handshake timeout|temporary failure in name resolution|forcibly closed|\bpoll transport failed \(network_error\)/i;
 
 /** Turns a Go network error into something worth showing a person. */
 export function describeNetworkError(raw: string): string {
-  if (/no such host|name resolution/i.test(raw)) return 'no internet connection';
+  if (/no such host|name resolution|DNS resolution failed/i.test(raw)) return 'DNS resolution failed';
   if (/connection (was )?(aborted|reset)|forcibly closed/i.test(raw)) return 'the connection dropped';
   if (/refused/i.test(raw)) return 'the connection was refused';
   if (/timeout|timed out|context deadline exceeded/i.test(raw)) return 'the connection timed out';
@@ -192,7 +193,7 @@ export function isUnreachableError(raw: string): boolean {
   const text = String(raw || '');
   // A bare Go timeout can come from the local MCP startup probe too. Only the tunnel
   // client's control-plane poll context is allowed to classify OpenAI as unreachable.
-  return CONTROL_PLANE_POLL.test(text) && UNREACHABLE_NETWORK.test(text);
+  return CONTROL_PLANE_DNS.test(text) || (CONTROL_PLANE_POLL.test(text) && UNREACHABLE_NETWORK.test(text));
 }
 
 /** Filter the optional channel's exact diagnostic, never an unrelated substring in a log. */
@@ -474,7 +475,10 @@ async function startOpenAiTunnel(opts: TunnelStartOptions): Promise<TunnelHandle
   const noteUnreachable = (run: ClientRun, raw: string): void => {
     if (stopped || current !== run) return;
     const complainedAt = Date.now();
-    run.unreachableReason = describeNetworkError(raw);
+    const reason = describeNetworkError(raw);
+    // Newer clients redact repeated transport failures to network_error. Retain
+    // a more specific explanation supplied by this same outage.
+    if (!run.unreachableReason || reason !== 'a network error') run.unreachableReason = reason;
     if (run.outage.since === 0) {
       run.outage = { since: complainedAt, handshakeBefore: run.lastHandshake };
       logInfo(`${tag}: ${run.unreachableReason}; the client is retrying`);

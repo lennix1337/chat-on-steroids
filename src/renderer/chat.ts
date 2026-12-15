@@ -15,6 +15,7 @@ import { createWorkspaceTerminal } from './workspace-terminal.js';
 import { sendTerminalSelection } from './terminal-selection.js';
 import { createWorkspaceDocks } from './workspace-docks.js';
 import { currentLanguage, ui, t, tn } from './i18n.js';
+import { isAppNoteKey } from '../shared/app-notes.js';
 import { APP_COMMANDS, initSkills } from './skills.js';
 import { imageStorageButton } from './image-storage.js';
 import { applyChatModels, applyComposerSessionModel, initChatModels, confirmedComposerModel, composerSendModel, ensureComposerModel, chatModelName } from './chat-models.js';
@@ -56,6 +57,9 @@ import type { TurnTrace } from '../shared/turn-trace.js';
 import { initContextMeter, paintContextMeter } from './context-meter.js';
 import { installComposerDockMotion, installComposerHeightMotion } from './composer-motion.js';
 import { sanitizeHtmlTree } from './sanitize-html.js';
+import { recordedNativeIcon, restoreRecordedEdgeIcons } from './recorded-native-icon.js';
+import { restoreRecordedNativeLayouts } from './recorded-native-layout.js';
+import { renderNativeChart } from './native-chart.js';
 import { drawMath, mathExtensions, separateDisplayMath, type MathSlots } from './math.js';
 import { installFormulaMenu } from './formula-menu.js';
 import { DEFAULT_HELPER_CHAT_MODEL, isAstraModel } from '../shared/chat-models.js';
@@ -114,7 +118,7 @@ import {
   DEFAULT_GOAL_SYSTEM_PROMPT,
   MAX_GOAL_SYSTEM_PROMPT_CHARS
 } from '../shared/goal.js';
-import { DEFAULT_HANDOFF_LENGTH, DEFAULT_HANDOFF_PROMPT, HANDOFF_LENGTHS, MAX_HANDOFF_PROMPT_CHARS, type HandoffLength } from '../shared/handoff.js';
+import { DEFAULT_HANDOFF_LENGTH, DEFAULT_HANDOFF_PROMPT, HANDOFF_LENGTHS, MAX_COMPACT_FOCUS_CHARS, MAX_HANDOFF_PROMPT_CHARS, type HandoffLength } from '../shared/handoff.js';
 import { browserExtensionRequired, type AppState, type Config } from '../shared/types.js';
 import { $, ago, clockTime, compactAgeText, compactNumber, disclosureChevron, el, elapsedDurationText, icon, rowTime, run, setIcon, toast } from './dom.js';
 import { APPROVAL_ANSWERED_TEXT, APPROVAL_PROGRESS_PREFIX, APPROVAL_REPAIR_DEFERRED_TEXT, APPROVAL_WAITING_TEXT, type ApprovalCardView } from '../shared/approval-wait.js';
@@ -1274,9 +1278,29 @@ function removeSessionTooltip(): void {
 /** Unsent text waits in this chat's composer. The open chat shows its draft itself, so it never counts. */
 function draftedChat(summary: SessionSummary): boolean { return summary.id !== selectedId && inputDrafts.has(summary.id); }
 
+/**
+ * Chats a browser that is still polling has open (#1975), as the app's main process last reported them. A row marks
+ * its chat with it, and the row's Open in browser item then says it shows that tab: the item already focuses an
+ * open tab and opens the chat otherwise. Display only; an older main process sends none and nothing is marked.
+ */
+let chatsOpenInBrowser: ReadonlySet<string> = new Set();
+function openInTab(summary: SessionSummary): boolean {
+  return !!summary.conversationId && chatsOpenInBrowser.has(summary.conversationId);
+}
+/**
+ * Whether the row's Open in browser item can promise to show the tab. The report merges every browser, but the
+ * action follows the selected one: with the CoS browser it opens the chat there, so a tab only another browser
+ * holds would not be shown. The mark still says the chat is open somewhere; the item keeps its generic text.
+ * An unset choice is Chrome, as in the main process.
+ */
+function showsOpenTab(summary: SessionSummary): boolean {
+  return openInTab(summary) && (deps.state()?.config.ui.chatBrowser ?? 'chrome') !== 'cos';
+}
+
 /** A row's tooltip: its name, then `state` when a card says more than its badges, then the badges and its age. */
 function sessionRowTitle(summary: SessionSummary, pinned: boolean, badges: Badge[], state: string[] = []): string {
   return [shownSessionTitle(summary), ...state, ...(pinned ? [t("Pinned")] : []), ...(draftedChat(summary) ? [t('Draft')] : []),
+    ...(openInTab(summary) ? [t('Open in a browser tab')] : []),
     ...badges.map((badge) => t(badge.text)), ago(summary.updatedAt)].join(' · ');
 }
 
@@ -1311,6 +1335,13 @@ function sessionRow(summary: SessionSummary): HTMLElement {
     const mark = icon('i-pencil', 'ico sess-draft-mark');
     mark.removeAttribute('aria-hidden'); mark.setAttribute('role', 'img');
     ui(mark, 'aria-label', () => t('Draft'));
+    top.append(mark);
+  }
+  if (openInTab(summary)) {
+    // Like the draft mark: the row's tooltip says it to a pointer; the mark says it to a screen reader.
+    const mark = icon('i-globe', 'ico sess-tab-mark');
+    mark.removeAttribute('aria-hidden'); mark.setAttribute('role', 'img');
+    ui(mark, 'aria-label', () => t('Open in a browser tab'));
     top.append(mark);
   }
   ui(row, 'title', () => sessionRowTitle(summary, pinned, badges));
@@ -1414,7 +1445,8 @@ function sessionRow(summary: SessionSummary): HTMLElement {
       { action: 'rename', icon: 'i-pencil', label: () => t('Rename'), title: () => deps.state()?.config.sessions.renameWebChatTitles
         ? t('When you rename a personal chat here, also rename it in its open ChatGPT tab if the previous title still matches.')
         : t("Rename this chat in the app. Its title in ChatGPT stays the same."), run: () => startRename(summary) },
-      { action: 'open', icon: 'i-out', label: () => t('Open in browser'), title: () => t("Open this chat in your browser"), run: () => void run(api.openSessionChat(summary.id)) },
+      { action: 'open', icon: 'i-out', label: () => showsOpenTab(summary) ? t('Show browser tab') : t('Open in browser'),
+        title: () => showsOpenTab(summary) ? t("Show this chat's browser tab") : t("Open this chat in your browser"), run: () => void run(api.openSessionChat(summary.id)) },
       // ChatGPT opens /c/<id> wherever the chat lives, a project included (#1107).
       { action: 'copy-link', icon: 'i-copy', label: () => t('Copy link'), title: () => t("Copy this chat's ChatGPT link"),
         run: async () => { if (await run(api.writeClipboard(`https://chatgpt.com/c/${summary.conversationId}`))) toast(t('Link copied')); } },
@@ -1466,9 +1498,9 @@ function sessionRow(summary: SessionSummary): HTMLElement {
           paintSessions();
           // The row moved: keep the keyboard on the same chat's menu button. Its button shows only
           // while the row has focus, so the row takes focus first.
-          const rebuilt = $('sessionList').querySelector<HTMLElement>(`.sess[data-id="${CSS.escape(summary.id)}"]`);
-          rebuilt?.querySelector<HTMLElement>('.sess-top')?.focus({ preventScroll: true });
-          rowMenuButton(owner)?.focus({ preventScroll: true });
+          const button = rowMenuButton(owner);
+          button?.closest('.sess')?.querySelector<HTMLElement>('.sess-top')?.focus({ preventScroll: true });
+          button?.focus({ preventScroll: true });
         }
       });
     }
@@ -1526,6 +1558,19 @@ const MODE_COMMANDS = new Set(['plan', 'goal', 'loop']);
 /** The draft a typed /image is being sent from (#1701): that one message asks for a picture. */
 let pictureRequestFor: string | null = null;
 
+async function triggerCompaction(focus?: string): Promise<boolean> {
+  const id = selectedId; if (!id) return false;
+  const button = $<HTMLButtonElement>('compactSession');
+  if (button.disabled) return false;
+  button.disabled = true;
+  try {
+    const result = await run(api.compactSession(id, focus));
+    return result !== null;
+  } finally {
+    if (selectedId === id) { button.disabled = false; void refreshSessionControls(); }
+  }
+}
+
 /** What a slash command does, picked from the composer menu or typed at the start of a message. */
 function runComposerCommand(name: string): void {
   if (name === 'plan') { $('createPlan').click(); return; }
@@ -1567,6 +1612,33 @@ async function sendTypedCommand(controlAction: boolean, delivery?: 'auto' | 'aft
     if (!rest.trim()) { input.value = '/image '; input.dispatchEvent(new Event('input', { bubbles: true })); return; }
     pictureRequestFor = draftKey();
     void sendComposer(delivery, undefined, undefined, controlAction);
+    return;
+  }
+  if (name === 'compact') {
+    const focus = rest.trim();
+    if (focus.length > MAX_COMPACT_FOCUS_CHARS) {
+      input.value = draft;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      toast(t('Compaction focus can be at most {0} characters.', [String(MAX_COMPACT_FOCUS_CHARS)]));
+      return;
+    }
+    if (focus) {
+      const button = $<HTMLButtonElement>('compactSession');
+      if (!selectedId || button.disabled) {
+        input.value = draft;
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        return;
+      }
+      input.value = '';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      const accepted = await triggerCompaction(focus);
+      if (!accepted && selection === selectionGeneration && input.value === '') {
+        input.value = draft;
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      return;
+    }
+    runComposerCommand(name);
     return;
   }
   if (name !== 'plan' || !taskPlans.has(draftKey())) runComposerCommand(name);
@@ -4006,6 +4078,31 @@ async function refreshSessionControls(): Promise<void> {
     : controls.job?.busy ? t("Compaction is running in ChatGPT.") : '');
 }
 
+/** Compare the validated, flat outline records without allocating serialized
+ * copies of their possibly large prose. Key order matters to the projection. */
+function sameOutlineSnapshot(left: Readonly<Record<string, TurnTrace>>, right: Readonly<Record<string, TurnTrace>>): boolean {
+  if (left === right) return true;
+  const keys = Object.keys(left), other = Object.keys(right);
+  if (keys.length !== other.length) return false;
+  return keys.every((key, index) => {
+    if (key !== other[index]) return false;
+    const a = left[key]!, b = right[key]!;
+    if (a === b) return true;
+    return a.length === b.length && a.every((item, at) => {
+      const next = b[at]!;
+      if (item === next) return true;
+      if (item.kind !== next.kind) return false;
+      switch (item.kind) {
+        case 'say': return next.kind === 'say' && item.id === next.id && item.text === next.text && item.done === next.done;
+        case 'call': return next.kind === 'call' && item.id === next.id && item.tool === next.tool && item.done === next.done && item.at === next.at;
+        case 'exec': return next.kind === 'exec' && item.id === next.id && item.done === next.done;
+        case 'answer': return next.kind === 'answer' && item.id === next.id;
+        case 'recap': case 'now': return next.kind === item.kind && item.text === next.text;
+      }
+    });
+  });
+}
+
 async function loadDetail(navigate = false, olderBefore?: number, newerFrom?: number): Promise<boolean> {
   const prepend = olderBefore !== undefined;
   const wanted = selectedId;
@@ -4094,7 +4191,13 @@ async function loadDetail(navigate = false, olderBefore?: number, newerFrom?: nu
     // chat: rounds fall back to recorded order, nothing is lost.
     const outlined = await api.turnTraces(wanted, traceTurnIds(events)).catch(() => null);
     if (generation !== detailLoadGeneration || selection !== selectionGeneration || selectedId !== wanted) return false;
-    if (outlined?.ok) traces = outlined.data ?? {};
+    if (outlined?.ok) {
+      const next = outlined.data ?? {};
+      // IPC returns a fresh object even when no outline changed. Preserve the
+      // immutable snapshot only when its complete ordered contents agree.
+      // A different owner never shares a snapshot.
+      if (tracesFor !== wanted || !sameOutlineSnapshot(next, traces)) traces = next;
+    }
     else if (tracesFor !== wanted) traces = {};
     tracesFor = wanted;
     if (opening) $('timelineContent').style.removeProperty('--timeline-scroll-reserve');
@@ -4214,6 +4317,156 @@ const DROP_RENDERED_TAGS = new Set([
   'SCRIPT', 'STYLE', 'IFRAME', 'OBJECT', 'EMBED', 'SVG', 'MATH', 'FORM', 'INPUT', 'BUTTON',
   'TEXTAREA', 'SELECT', 'OPTION', 'META', 'LINK'
 ]);
+
+const PRESENTATION_ATTRIBUTES = {
+  tone: new Set(['success', 'warning', 'danger', 'info', 'muted', 'accent']),
+  'bg-tone': new Set(['success', 'warning', 'danger', 'info', 'muted', 'accent']),
+  weight: new Set(['medium', 'semibold', 'bold']),
+  align: new Set(['left', 'center', 'right']),
+  size: new Set(['xs', 'sm', 'lg', 'xl'])
+};
+const PRESENTATION_SELECTOR = '[data-cos-tone], [data-cos-bg-tone], [data-cos-weight], [data-cos-align], [data-cos-size]';
+const TABLE_SCOPES = new Set(['row', 'col', 'rowgroup', 'colgroup']);
+
+/** Presentation is a finite vocabulary; no provider classes or CSS values reach the DOM. */
+function presentationClasses(node: Element): string[] {
+  if (!RENDERED_TAGS.has(node.tagName) || node.matches('pre, code, kbd')) return [];
+  const classes: string[] = [];
+  for (const [kind, values] of Object.entries(PRESENTATION_ATTRIBUTES)) {
+    const value = node.getAttribute('data-cos-' + kind) ??
+      (kind === 'align' && node.matches('td, th') ? node.getAttribute('align') : null);
+    if (value && values.has(value)) classes.push('markdown-presentation-' + kind + '-' + value);
+  }
+  return classes;
+}
+
+function presentationText(node: Element): string {
+  return (node.textContent ?? '').replace(/\s+/g, ' ').trim();
+}
+
+/** A captured decoration may style an already-authored block but never supply its content. */
+function restorePresentationWithin(target: Element, source: Element): void {
+  const content = presentationText(target);
+  if (!content || content !== presentationText(source)) return;
+  // Ignore interactive and hidden provider content, even if its words happen to match.
+  if (source.closest('[hidden], [aria-hidden="true"], script, style, template') ||
+      [...source.querySelectorAll('[hidden], [aria-hidden="true"], script, style, template, button, input, select, textarea')]
+        .some(node => presentationText(node))) return;
+  for (const recorded of [source, ...source.querySelectorAll(PRESENTATION_SELECTOR)].slice(0, 256)) {
+    const classes = presentationClasses(recorded);
+    const words = presentationText(recorded);
+    if (!classes.length || !words || recorded.closest('[hidden], [aria-hidden="true"], pre, code, script, style, template')) continue;
+    if (words === content) {
+      target.classList.add(...classes);
+      continue;
+    }
+    // Only a unique, exact inline text run can acquire a decoration. Do not split code,
+    // math, links or app-owned controls, or replace any canonical text.
+    const walker = document.createTreeWalker(target, 4);
+    let match: { node: Text; start: number } | undefined;
+    let ambiguous = false;
+    for (let next = walker.nextNode(); next; next = walker.nextNode()) {
+      const node = next as Text;
+      if (node.parentElement?.closest('pre, code, kbd, a, button, .katex, .citation')) continue;
+      const at = node.data.indexOf(words);
+      if (at < 0) continue;
+      if (match || node.data.indexOf(words, at + words.length) >= 0) { ambiguous = true; break; }
+      match = { node, start: at };
+    }
+    if (!match || ambiguous) continue;
+    const span = document.createElement('span');
+    span.classList.add(...classes.filter(name => !name.startsWith('markdown-presentation-align-')));
+    if (!span.className) continue;
+    const word = match.node.splitText(match.start);
+    word.splitText(words.length);
+    word.replaceWith(span);
+    span.append(word);
+  }
+}
+
+/** Exact cell boundaries and case-sensitive text identify the drawing of a canonical table. */
+function tablePresentationKey(table: HTMLTableElement): string {
+  if (table.querySelector('table')) return '';
+  return JSON.stringify([...table.rows].map(row => [...row.cells].map(cell =>
+    [cell.colSpan, cell.rowSpan, presentationText(cell)])));
+}
+
+const RECORDED_PRESENTATION_SELECTOR = PRESENTATION_SELECTOR + ', th[scope], svg[data-d-component="icon"]';
+
+/** One exact pairing rule for paint and streaming invalidation; no raw capture is a cache key. */
+function matchedRecordedPresentation(box: HTMLElement, drawing: ParentNode, visit: (target: Element, source: Element, key: string) => void): void {
+  if (!drawing.querySelector(RECORDED_PRESENTATION_SELECTOR)) return;
+  const unique = <T extends Element>(nodes: Iterable<T>, key: (node: T) => string): Map<string, T | null> => {
+    const result = new Map<string, T | null>();
+    for (const node of nodes) {
+      const identity = key(node);
+      if (identity) result.set(identity, result.has(identity) ? null : node);
+    }
+    return result;
+  };
+  const canonicalTables = [...box.querySelectorAll('table')];
+  const tables = unique(canonicalTables, tablePresentationKey);
+  for (const [key, source] of unique(drawing.querySelectorAll('table'), tablePresentationKey)) {
+    const target = tables.get(key);
+    if (!target || !source) continue;
+    for (const [rowIndex, row] of [...target.rows].entries()) {
+      for (const [cellIndex, cell] of [...row.cells].entries()) {
+        const recorded = source.rows[rowIndex]!.cells[cellIndex]!;
+        visit(cell, recorded, `t:${canonicalTables.indexOf(target)}:${rowIndex}:${cellIndex}`);
+      }
+    }
+  }
+  const blocks = 'p, h1, h2, h3, h4, h5, h6, li, blockquote';
+  const recordedBlocks = blocks + ', [data-d-component="text"], [data-d-component="title"], [data-d-component="caption"]';
+  const leaves = (root: ParentNode, selector: string): Element[] => [...root.querySelectorAll(selector)]
+    .filter(node => !node.closest('table, pre, code, .markdown-code, .katex') && !node.querySelector(selector))
+    .map(node => {
+      const parent = node.parentElement;
+      return parent?.matches('[data-d-component="text"], [data-d-component="title"], [data-d-component="caption"]') &&
+        presentationText(parent) === presentationText(node) ? parent : node;
+    });
+  const canonicalLeaves = leaves(box, blocks);
+  const targets = unique(canonicalLeaves, presentationText);
+  for (const [key, source] of unique(new Set(leaves(drawing, recordedBlocks)), presentationText)) {
+    const target = targets.get(key);
+    if (source && target) {
+      visit(target, source, `b:${canonicalLeaves.indexOf(target)}`);
+    }
+  }
+}
+
+function applyRecordedPresentation(target: Element, source: Element): void {
+  if (!source.matches(RECORDED_PRESENTATION_SELECTOR) && !source.querySelector(RECORDED_PRESENTATION_SELECTOR)) return;
+  restorePresentationWithin(target, source);
+  restoreRecordedEdgeIcons(target, source);
+  const scope = source.getAttribute('scope');
+  if (target.tagName === 'TH' && source.tagName === 'TH' && scope && TABLE_SCOPES.has(scope) && !source.closest('[hidden], [aria-hidden="true"]')) target.setAttribute('scope', scope);
+}
+
+function restoreRecordedPresentation(box: HTMLElement, drawing: ParentNode): void {
+  matchedRecordedPresentation(box, drawing, applyRecordedPresentation);
+}
+
+/** Only a bounded equal-track count and a small, fixed set of gaps can be replayed. */
+function recordedGridClasses(node: Element): string[] {
+  const style = node.getAttribute('data-cos-style') ?? node.getAttribute('style') ?? '';
+  const columns = [...style.matchAll(/(?:^|;)\s*grid-template-columns\s*:\s*([^;]*)/gi)];
+  const match = columns.length === 1 && /^repeat\(\s*([1-6])\s*,\s*(?:minmax\(\s*0(?:px)?\s*,\s*1fr\s*\)|1fr)\s*\)$/i.exec(columns[0]![1]!.trim());
+  const gap = [...style.matchAll(/(?:^|;)\s*gap\s*:\s*(0|4|8|12|16|20|24|28|32)px\s*(?=;|$)/gi)];
+  return [
+    ...(match && Number(match[1]) === node.children.length ? [`markdown-dil-grid-columns-${match[1]}`] : []),
+    ...(gap.length === 1 ? [`markdown-dil-grid-gap-${gap[0]![1]}`] : [])
+  ];
+}
+
+function recordedDilIcon(node: Element): 'success' | 'down' | null {
+  if (node.localName !== 'svg' || node.getAttribute('data-d-component') !== 'icon') return null;
+  // Only legacy captures with missing geometry need the historical symbol fallback.
+  if (node.hasAttribute('viewBox') || [...node.attributes].some(attr => /^on/i.test(attr.name) || /(?:^|:)href$/i.test(attr.name))) return null;
+  if (node.getAttribute('data-cos-tone') === 'success' || node.getAttribute('style')?.includes('--color-text-success')) return 'success';
+  if (node.querySelector('path[d^="M12.707 18.707"]')) return 'down';
+  return null;
+}
 
 function safeRenderedHref(value: string): string | null {
   const trimmed = value.trim();
@@ -4738,7 +4991,7 @@ export function renderedMarkdown(source: string, capture?: StoredText, reference
   text = text.replace(/\uE200genui\uE202([^\uE200\uE201]{1,16000})\uE201/g, (match, raw: string, at: number) => {
     // Fenced and inline code examples must remain literal, never a chart placeholder.
     if (codeExamples.some(range => at < range.end && at + match.length > range.start)) return match;
-    const chart = staticBarChart(raw);
+    const chart = staticBarChart(raw) ?? renderNativeChart(raw, currentLanguage());
     if (!chart) return match;
     return `\n\n\uE030${charts.push(chart) - 1}\uE031\n\n`;
   });
@@ -4808,9 +5061,12 @@ export function renderedMarkdown(source: string, capture?: StoredText, reference
     const index = paragraph.textContent?.match(/^\uE030(\d+)\uE031$/)?.[1];
     if (index !== undefined && charts[Number(index)]) paragraph.replaceWith(charts[Number(index)]!);
   }
+  let drawing: DocumentFragment | undefined;
   if (capture?.text && !capture.truncated && capture.text.length <= MAX_RENDERED_HTML_CHARS) {
     const template = document.createElement('template');
     template.innerHTML = capture.text;
+    drawing = template.content;
+    restoreRecordedPresentation(box, drawing);
     const current = promptMatchText(box.textContent ?? '');
     for (const prompt of nativePromptCards(template.content)) {
       // An independently recorded question anchors the captured choices to this revision.
@@ -4830,7 +5086,10 @@ export function renderedMarkdown(source: string, capture?: StoredText, reference
       if (pill) anchor.replaceWith(citationPill(pill));
     }
   }
-  restoreRecordedDilLayouts(box, capture);
+  if (drawing && capture?.text.includes('data-d-component=')) {
+    restoreRecordedDilLayouts(box, drawing);
+    restoreRecordedNativeLayouts(box, drawing, presentationClasses);
+  }
   return box;
 }
 
@@ -4852,14 +5111,17 @@ function staticBarChart(raw: string): HTMLElement | null {
   try { parsed = JSON.parse(raw); } catch { return null; }
   const top = (parsed as { charts_widget_v2?: { content?: unknown } })?.charts_widget_v2?.content;
   if (!top || typeof top !== 'object') return null;
-  const chart = top as { chartType?: unknown; xKey?: unknown; data?: unknown; series?: unknown; yAxisMin?: unknown; yAxisMax?: unknown; meta?: { footer?: unknown } };
+  const chart = top as { chartType?: unknown; xKey?: unknown; data?: unknown; series?: unknown; yAxisMin?: unknown; yAxisMax?: unknown; layout?: unknown; xAxisScale?: unknown; xAxisLabel?: unknown; axisLabel?: unknown; meta?: { footer?: unknown } };
   if (chart.chartType !== 'bar' || typeof chart.xKey !== 'string' || !Array.isArray(chart.data) ||
-      !Array.isArray(chart.series) || chart.data.length < 1 || chart.data.length > 12 || chart.series.length !== 1) return null;
+      !Array.isArray(chart.series) || chart.data.length < 1 || chart.data.length > 12 || chart.series.length !== 1 ||
+      chart.layout !== undefined || chart.xAxisScale !== undefined || chart.xAxisLabel !== undefined || chart.axisLabel !== undefined) return null;
   if (!chart.series[0] || typeof chart.series[0] !== 'object') return null;
-  const series = chart.series[0] as { dataKey?: unknown; label?: unknown; valueSuffix?: unknown };
+  const series = chart.series[0] as { dataKey?: unknown; label?: unknown; valueSuffix?: unknown; valuePrefix?: unknown; valueFormat?: unknown; band?: unknown };
   if (typeof series.dataKey !== 'string' || !/^[\w-]{1,48}$/.test(series.dataKey) ||
       !/^[\w-]{1,48}$/.test(chart.xKey) ||
-      (chart.yAxisMin !== undefined && chart.yAxisMin !== 0)) return null;
+      (chart.yAxisMin !== undefined && chart.yAxisMin !== 0) || series.valuePrefix !== undefined ||
+      series.valueFormat !== undefined || series.band !== undefined ||
+      (series.valueSuffix !== undefined && (typeof series.valueSuffix !== 'string' || series.valueSuffix.length > 8))) return null;
   const items: Array<{ label: string; value: number }> = [];
   for (const row of chart.data) {
     if (!row || typeof row !== 'object') return null;
@@ -5004,7 +5266,7 @@ const DIL_METRIC_ICON = '[data-d-component="row"] > :is(svg, span[data-cos-icon]
 /** A complete row of typed, bordered metric cards with a recorded equal-width layout. */
 function recordedMetricGridColumns(node: Element): number | null {
   const cells = [...node.children];
-  if (cells.length < 2 || cells.length > 4) return null;
+  if (cells.length < 2 || cells.length > 6) return null;
   const hasLooseText = (element: Element): boolean =>
     [...element.childNodes].some(child => child.nodeType === 3 && child.textContent?.trim());
   if (hasLooseText(node)) return null;
@@ -5019,7 +5281,7 @@ function recordedMetricGridColumns(node: Element): number | null {
   const style = node.getAttribute('style') ?? node.getAttribute('data-cos-style') ?? '';
   const columns = [...style.matchAll(/(?:^|;)\s*grid-template-columns\s*:\s*([^;]*)/gi)];
   if (columns.length !== 1) return null;
-  const match = /^repeat\(\s*([2-4])\s*,\s*(?:minmax\(\s*0(?:px)?\s*,\s*1fr\s*\)|1fr)\s*\)$/i.exec(columns[0]![1]!.trim());
+  const match = /^repeat\(\s*([2-6])\s*,\s*(?:minmax\(\s*0(?:px)?\s*,\s*1fr\s*\)|1fr)\s*\)$/i.exec(columns[0]![1]!.trim());
   return Number(match?.[1]) === cells.length ? cells.length : null;
 }
 
@@ -5084,11 +5346,7 @@ function metricFieldsMatch(canonical: Element[], panel: Element): boolean {
     fields.every((field, index) => metricFieldMatches(field, recorded[index]!));
 }
 
-function restoreRecordedDilLayouts(box: HTMLElement, capture?: StoredText): void {
-  if (!capture?.text || capture.truncated || capture.text.length > MAX_RENDERED_HTML_CHARS ||
-      !capture.text.includes('data-d-component=')) return;
-  const template = document.createElement('template');
-  template.innerHTML = capture.text;
+function restoreRecordedDilLayouts(box: HTMLElement, drawing: ParentNode, skipImages = false): void {
   const candidate = (node: Element): 'card' | 'panel' | 'steps' | 'photo' | null => {
     const component = node.getAttribute('data-d-component');
     if (component === 'card') return node.querySelector('[data-d-component="grid"]') ? 'card' : null;
@@ -5105,7 +5363,7 @@ function restoreRecordedDilLayouts(box: HTMLElement, capture?: StoredText): void
   const candidates: Array<{ node: Element; kind: NonNullable<ReturnType<typeof candidate>>; columns?: never } |
     { node: Element; kind: 'grid'; columns: number }> = [];
   let metricGrid: Element | undefined;
-  for (const node of template.content.querySelectorAll('[data-d-component]')) {
+  for (const node of drawing.querySelectorAll('[data-d-component]')) {
     if (metricGrid?.contains(node) || node.parentElement?.closest('[data-d-component="card"]')) continue;
     if (node.matches(DIL_GRID) && !node.parentElement?.closest(`${DIL_GRID}, ${DIL_BORDERED_BOX}`) &&
         node.querySelector(`:scope > ${DIL_GRID_ITEM} > ${DIL_BORDERED_BOX} ${DIL_TITLE}`)) {
@@ -5129,7 +5387,9 @@ function restoreRecordedDilLayouts(box: HTMLElement, capture?: StoredText): void
     const copy = node.cloneNode(true) as Element;
     if (kind === 'grid') {
       // A decorative recorded drawing can carry aria-hidden; the typed layout keeps no glyph.
-      for (const symbol of copy.querySelectorAll(`:scope > ${DIL_GRID_ITEM} > ${DIL_BORDERED_BOX} > ${DIL_METRIC_ICON}`)) symbol.remove();
+      for (const symbol of copy.querySelectorAll(`:scope > ${DIL_GRID_ITEM} > ${DIL_BORDERED_BOX} > ${DIL_METRIC_ICON}`)) {
+        if (!recordedNativeIcon(symbol)) symbol.remove();
+      }
     }
     if (kind === 'photo') {
       // Search-image overlays include functional controls; inline entity "pressables"
@@ -5138,9 +5398,13 @@ function restoreRecordedDilLayouts(box: HTMLElement, capture?: StoredText): void
       for (const button of copy.querySelectorAll('button')) button.remove();
       for (const hidden of copy.querySelectorAll('[hidden], [aria-hidden="true"]')) hidden.remove();
     }
+    for (const symbol of copy.querySelectorAll('svg[aria-hidden="true"]')) {
+      if ((recordedNativeIcon(symbol) || recordedDilIcon(symbol)) && !symbol.textContent?.trim()) symbol.removeAttribute('aria-hidden');
+    }
     if (copy.querySelector('a, button, input, select, textarea, form, iframe, video, canvas, [contenteditable]') ||
         copy.querySelector('[hidden], [aria-hidden="true"]')) continue;
     const images = [...copy.querySelectorAll('img')];
+    if (skipImages && images.length) continue;
     // A metric grid draws values as text; any recorded image is not this supported layout.
     if (kind === 'grid' && images.length) continue;
     if (images.length > 1 || images.some(img =>
@@ -5218,6 +5482,16 @@ export function renderedMessage(html: StoredText | null | undefined, fallback: s
   template.innerHTML = html.text.slice(0, MAX_RENDERED_HTML_CHARS);
   const dilLayout = new Map<Element, string[]>();
   const staticImages = new Map<Element, string>();
+  const nativeIcons = new Map<Element, SVGSVGElement>();
+  const tableScopes = new Map<Element, string>();
+  for (const node of template.content.querySelectorAll('th[scope]')) {
+    const scope = node.getAttribute('scope');
+    if (scope && TABLE_SCOPES.has(scope)) tableScopes.set(node, scope);
+  }
+  for (const node of template.content.querySelectorAll(PRESENTATION_SELECTOR + ', td[align], th[align]')) {
+    const classes = presentationClasses(node);
+    if (classes.length) dilLayout.set(node, classes);
+  }
   if (dilCard) {
     const components = new Set(['card', 'box', 'grid', 'grid-item', 'row', 'col', 'badge', 'divider', 'title', 'text', 'caption']);
     for (const img of template.content.querySelectorAll('img')) {
@@ -5231,14 +5505,22 @@ export function renderedMessage(html: StoredText | null | undefined, fallback: s
     for (const node of template.content.querySelectorAll('[data-d-component]')) {
       const component = node.getAttribute('data-d-component') ?? '';
       if (component === 'icon' && node.tagName.toLowerCase() === 'svg') {
-        // Only the recorded success icon has an app-owned, inert checkmark replacement.
-        if (node.getAttribute('style')?.includes('--color-text-success')) {
+        // Rebuild the validated geometry after sanitization; retain older fallback captures.
+        const icon = recordedNativeIcon(node);
+        if (icon) {
+          const slot = document.createElement('span');
+          node.replaceWith(slot);
+          nativeIcons.set(slot, icon);
+          continue;
+        }
+        const symbol = recordedDilIcon(node);
+        if (symbol === 'success') {
           const check = document.createElement('span');
           check.textContent = '✓';
           node.replaceWith(check);
           dilLayout.set(check, ['markdown-dil-success-icon']);
         }
-        else if (node.querySelector('path[d^="M12.707 18.707"]')) {
+        else if (symbol === 'down') {
           const arrow = document.createElement('span');
           arrow.textContent = '↓';
           node.replaceWith(arrow);
@@ -5247,13 +5529,14 @@ export function renderedMessage(html: StoredText | null | undefined, fallback: s
         continue;
       }
       if (!components.has(component)) continue;
-      const classes = [`markdown-dil-${component}`];
+      const classes = [`markdown-dil-${component}`, ...(dilLayout.get(node) ?? [])];
+      if (component === 'grid') classes.push(...recordedGridClasses(node));
       if (node.hasAttribute('data-d-default-strong')) classes.push('markdown-dil-strong');
       if (component === 'row' && node.getAttribute('data-d-justify') === 'between') classes.push('markdown-dil-row-between');
       if (component === 'badge' && node.getAttribute('data-color') === 'success') classes.push('markdown-dil-success');
       if (component === 'box' && node.hasAttribute('data-d-has-border')) classes.push('markdown-dil-bordered');
       if (component === 'box' && node.getAttribute('data-d-align') === 'center') classes.push('markdown-dil-centered');
-      if (component === 'text' && node.hasAttribute('data-d-text-align')) classes.push('markdown-dil-centered');
+      if (component === 'text' && node.getAttribute('data-d-text-align') === 'center') classes.push('markdown-dil-centered');
       dilLayout.set(node, classes);
     }
   }
@@ -5275,6 +5558,12 @@ export function renderedMessage(html: StoredText | null | undefined, fallback: s
   });
   for (const [node, classes] of dilLayout) {
     if (template.content.contains(node)) node.classList.add(...classes);
+  }
+  for (const [node, scope] of tableScopes) {
+    if (template.content.contains(node)) node.setAttribute('scope', scope);
+  }
+  for (const [slot, icon] of nativeIcons) {
+    if (template.content.contains(slot)) slot.replaceWith(icon);
   }
   if (dilCard) for (const img of staticImages) {
     const [slot, src] = img;
@@ -5709,6 +5998,9 @@ function roundWorkers(ids: string[], button = el('button', 'activity-workers') a
 function forgetTimelineRows(): void {
   openTools.clear();
   rowCache.clear();
+  heldCanonical = undefined;
+  detailProjection = undefined;
+  detailRounds = undefined;
 }
 
 /** Line deltas split so removed lines read in red; any other metric stays one text node. */
@@ -5817,14 +6109,19 @@ function toolBody(event: Extract<SessionEvent, { kind: 'tool_call' }>, context?:
 
   // Collapsed calls only need their headline. Large recorded results must not
   // consume layout/DOM work, or evict surrounding prose, before they are opened.
-  let populated = false;
-  const populate = () => {
-    if (populated || !box.open) return;
-    populated = true;
-    appendToolOutput(box, event, context);
+  let output: HTMLElement | undefined;
+  const syncOutput = () => {
+    if (box.open) {
+      output ??= appendToolOutput(box, event, context);
+    } else {
+      // The recording remains available on reopen; hidden result DOM and decoded
+      // image previews need not stay resident for the rest of the timeline page.
+      output?.remove();
+      output = undefined;
+    }
   };
-  box.addEventListener('toggle', populate);
-  populate();
+  box.addEventListener('toggle', syncOutput);
+  syncOutput();
   return box;
 }
 
@@ -5895,7 +6192,7 @@ async function fillTimelineHistory(): Promise<void> {
 }
 
 function appendToolOutput(box: HTMLDetailsElement, { call }: Extract<SessionEvent, { kind: 'tool_call' }>,
-  context?: { id: string; current: () => boolean }): void {
+  context?: { id: string; current: () => boolean }): HTMLElement {
   const raw = el('div', 'raw');
   const appendText = (label: () => string, value: string, truncated: boolean, chars: number) => {
     const panel = el('div', 'tool-output');
@@ -5917,7 +6214,8 @@ function appendToolOutput(box: HTMLDetailsElement, { call }: Extract<SessionEven
   raw.append(facts);
 
   const ownerId = context?.id ?? selectedId, generation = selectionGeneration;
-  const current = () => context ? context.current() : ownerId === selectedId && generation === selectionGeneration;
+  const current = () => box.isConnected && raw.parentElement === box &&
+    (context ? context.current() : ownerId === selectedId && generation === selectionGeneration);
   if (call.outcome === 'ok' && call.changes?.length && ownerId) {
     raw.append(renderEditCards(call, ownerId, current));
   } else if (call.changes && call.changes.length > 0) {
@@ -5943,15 +6241,13 @@ function appendToolOutput(box: HTMLDetailsElement, { call }: Extract<SessionEven
     raw.append(el('p', 'meta', () => t("No image preview was retained in this recording.")));
   }
   if (images.length && (context?.id || selectedId)) {
-    const id = context?.id ?? selectedId!, generation = selectionGeneration;
+    const id = context?.id ?? selectedId!;
     const attachments = el('div', 'tool-images');
-    let loaded = false;
     const load = async () => {
-      if (!box.open || loaded) return;
-      loaded = true;
       for (const asset of images) {
+        if (!current()) return;
         const data = await run(api.getSessionImage(id, asset.id));
-        if (context ? !context.current() : id !== selectedId || generation !== selectionGeneration) return;
+        if (!current()) return;
         if (!data) { attachments.append(el('p', 'meta', () => t("Image unavailable"))); continue; }
         const image = document.createElement('img');
         image.src = data; image.alt = t("{0} result", [call.tool]); image.loading = 'lazy';
@@ -5959,9 +6255,9 @@ function appendToolOutput(box: HTMLDetailsElement, { call }: Extract<SessionEven
         attachments.append(image);
       }
     };
-    box.addEventListener('toggle', () => void load());
     raw.append(attachments);
-    void load();
+    // Publish the panel before starting its owner-checked image reads.
+    queueMicrotask(() => void load());
   }
   if (call.result.assetId) raw.append(el('p', 'raw-facts', () => t("Full recorded response: {0}", [call.result.assetId])));
 
@@ -5970,6 +6266,7 @@ function appendToolOutput(box: HTMLDetailsElement, { call }: Extract<SessionEven
   }
 
   box.append(raw);
+  return raw;
 }
 
 function hasLaterModelActivity(time: number): boolean {
@@ -6233,7 +6530,8 @@ function eventBody(event: SessionEvent, context?: { id: string; current: () => b
     case 'tool_call':
       return toolBody(event, context);
     case 'note':
-      return el('p', 'meta', event.message.text);
+      // The recorded sentence is English; a note that names one the app can translate is shown in the person's language.
+      return el('p', 'meta', () => noteText(event));
     /**
      * Rendered rather than left to fall through to "Unknown event".
      *
@@ -6854,6 +7152,10 @@ function earlierVersionsRow(fold: EarlierVersions, key: string): HTMLElement {
   return group;
 }
 
+// A canonical row is replaced, not mutated, when its revision arrives. Its
+// potentially large recorded prompt/HTML must not be serialized on every paint.
+const questionBodySignatures = new WeakMap<SessionEvent, string>();
+
 /** What a row was drawn from; a different signature is a different row. */
 function itemSignature(item: TimelineItem): string {
   if (item.kind === 'earlier') return `earlier|${item.fold.versions}|${item.fold.events.map(event => `${event.seq}:${'message' in event ? event.message.chars : ''}`).join(',')}`;
@@ -6875,8 +7177,13 @@ function itemSignature(item: TimelineItem): string {
     case 'user_message': {
       // A badge-only revision patches the existing bubble, preserving loaded images
       // and selection. Every other recorded field still invalidates its body.
-      const { seq: _seq, reaction: _reaction, ...body } = event;
-      parts.push(JSON.stringify(body));
+      let signature = questionBodySignatures.get(event);
+      if (signature === undefined) {
+        const { seq: _seq, reaction: _reaction, ...body } = event;
+        signature = JSON.stringify(body);
+        questionBodySignatures.set(event, signature);
+      }
+      parts.push(signature);
       // Bytes are immutable for an accepted input. Queue arrival must repaint a
       // canonical row even if its recorded revision did not change.
       parts.push(...retainedInputImages(event, selectedId).map(image => `${image.name}:${image.dataUrl.length}`));
@@ -7006,15 +7313,20 @@ function drawBlocks(row: Element): void {
   }
 }
 
-/** Keeps the leading blocks a revision drew as they were and replaces the rest; those it adds fade in. */
+/** Keeps unchanged leading and trailing blocks, replacing only the revised middle. */
 function reviseChildren(parent: Element, next: Node[]): void {
   const old = [...parent.childNodes];
+  const unchanged = (a: Node, b: Node): boolean => drawnBlocks.has(a) && drawnBlocks.get(a) === drawnBlocks.get(b);
   let same = 0;
-  while (same < old.length && same < next.length && drawnBlocks.has(old[same]!) && drawnBlocks.get(old[same]!) === drawnBlocks.get(next[same]!)) same++;
-  for (const node of old.slice(same)) node.remove();
-  for (let index = same; index < next.length; index++) {
+  while (same < old.length && same < next.length && unchanged(old[same]!, next[same]!)) same++;
+  let tail = 0;
+  while (same + tail < old.length && same + tail < next.length &&
+      unchanged(old[old.length - 1 - tail]!, next[next.length - 1 - tail]!)) tail++;
+  const anchor = tail ? old[old.length - tail]! : null;
+  for (const node of old.slice(same, old.length - tail)) node.remove();
+  for (let index = same; index < next.length - tail; index++) {
     const node = next[index]!;
-    parent.append(node);
+    parent.insertBefore(node, anchor);
     if (index >= old.length && node instanceof HTMLElement) enter(node);
   }
 }
@@ -7082,6 +7394,11 @@ function recapLine(part: Extract<RoundPart, { kind: 'work' }>, scope: string | n
   return line;
 }
 
+// Group-local receipts keep already painted history cheap when a different
+// round receives another action. Weak keys do not keep evicted disclosures.
+const paintedRoundGroups = new WeakMap<HTMLElement, { selection: number; language: string; recap: string | null; live: boolean;
+  members: HTMLElement[]; events: (SessionEvent | undefined)[]; memberships: string[] }>();
+
 /**
  * One round's activity as a disclosure: titled with ChatGPT's recap once the round is done, else
  * with its latest action. Keyed by the round, so arriving rows, a late recap and paging never
@@ -7102,6 +7419,12 @@ function roundGroup(part: Extract<RoundPart, { kind: 'work' }>, members: HTMLEle
     groups.set(key, group);
     enter(group);
   }
+  const language = currentLanguage();
+  const previous = workerBadges ? paintedRoundGroups.get(group) : undefined;
+  if (previous && previous.selection === selectionGeneration && previous.language === language &&
+      previous.recap === part.recap && previous.live === part.live && previous.members.length === members.length &&
+      members.every((member, index) => member === previous.members[index] && rowEvents.get(member) === previous.events[index] &&
+        (member.dataset.workerSessions ?? '') === previous.memberships[index] && group!.contains(member))) return group;
   // A native step after this app's calls in its round is about that work and is done, unless the
   // round is still running; one before any call (a web search between paragraphs) keeps the globe.
   let afterCall = false;
@@ -7139,6 +7462,8 @@ function roundGroup(part: Extract<RoundPart, { kind: 'work' }>, members: HTMLEle
     } else links?.remove();
   }
   reconcileChildren(group.lastElementChild!, foldRoutineActivity(members));
+  if (workerBadges) paintedRoundGroups.set(group, { selection: selectionGeneration, language, recap: part.recap, live: part.live,
+    members, events: members.map(member => rowEvents.get(member)), memberships: members.map(member => member.dataset.workerSessions ?? '') });
   return group;
 }
 
@@ -7254,6 +7579,101 @@ function messageBeingWritten(): { seq: number; shown: string } | null {
   return { seq: tail.seq, shown: finishedBlocks(tail.message.text) };
 }
 
+const heldDrawingKeys = new WeakMap<StoredText, { shown: string; key: string }>();
+let heldCanonical: { session: string | null; text: string; box: HTMLElement } | undefined;
+
+/** Ignore the provider's still-growing tail when it cannot decorate a completed block. */
+function heldDrawingKey(shown: string, capture?: StoredText): string {
+  if (!shown || !capture?.text || capture.truncated || capture.text.length > MAX_RENDERED_HTML_CHARS ||
+      !/<table\b|data-cos-(?:tone|bg-tone|weight|align|size)=|data-d-component="(?:card|grid|box|row|icon|button)"/.test(capture.text)) return '';
+  const cached = heldDrawingKeys.get(capture);
+  if (cached?.shown === shown) return cached.key;
+  const template = document.createElement('template');
+  template.innerHTML = capture.text;
+  const completed = completedDilText(withoutMessageReaction(shown), capture).slice(0, MAX_RENDERED_HTML_CHARS);
+  if (heldCanonical?.session !== selectedId || heldCanonical.text !== completed) {
+    heldCanonical = { session: selectedId, text: completed, box: renderedMarkdown(completed) };
+  }
+  const canonical = heldCanonical.box;
+  const authored = '\u0000' + visibleWords(canonical).join('\u0000') + '\u0000';
+  const matches = (node: Node): boolean => {
+    const words = visibleWords(node);
+    return words.length > 0 && authored.includes('\u0000' + words.join('\u0000') + '\u0000');
+  };
+  const parts: string[] = completed === shown ? [] : [completed];
+  matchedRecordedPresentation(canonical, template.content, (target, source, identity) => {
+    if (!source.matches(RECORDED_PRESENTATION_SELECTOR) && !source.querySelector(RECORDED_PRESENTATION_SELECTOR)) return;
+    const probe = target.cloneNode(true) as Element;
+    const before = probe.outerHTML;
+    applyRecordedPresentation(probe, source);
+    if (probe.outerHTML !== before) parts.push(`${identity}:${probe.outerHTML}`);
+  });
+  const layouts = '[data-d-component="card"], [data-d-component="grid"], [data-d-component="box"], [data-d-component="row"]';
+  if (template.content.querySelector(layouts)) {
+    const probe = canonical.cloneNode(true) as HTMLElement;
+    restoreRecordedDilLayouts(probe, template.content, true);
+    restoreRecordedNativeLayouts(probe, template.content, presentationClasses);
+    for (const [index, node] of [...probe.children].entries()) {
+      if (node.matches('.markdown-native-layout, .markdown-dil-card, .markdown-dil-panel, .markdown-dil-grid-standalone, .markdown-dil-steps, .markdown-dil-photo-row')) parts.push(`layout:${index}:${node.outerHTML}`);
+    }
+    // Legacy complex drawings (including photos) still need their full matching span.
+    // Don't instantiate remote media merely to compute a streaming cache key.
+    for (const node of template.content.querySelectorAll(layouts)) {
+      if (node.closest('table') || !matches(node) ||
+          !node.querySelector('img')) continue;
+      const parent = node.parentElement?.closest(layouts);
+      if (parent && matches(parent)) continue;
+      parts.push(node.outerHTML);
+    }
+  }
+  const key = parts.join('\u0000');
+  heldDrawingKeys.set(capture, { shown, key });
+  return key;
+}
+
+/** Pure presentation of the current resident event snapshot. A delta, paging,
+ * retraction or selection replaces the array; filtering changes its view.
+ * Never memoize controls, queue receipts, live status or viewport geometry here. */
+function projectDetail() {
+  const filtered = visibleEvents();
+  const shown = foldAgentCommunication(filtered);
+  const items = timelineItems(shown);
+  const steeredAsks = steeredUserMessages(events);
+  return {
+    source: events, filter: agentFilter, filtered, shown, items, steeredAsks,
+    oldest: shown.length ? Math.min(...shown.map(event => event.time)) : 0,
+    newest: shown.length ? Math.max(...shown.map(event => event.time)) : 0,
+    duplicateErrors: duplicateChatErrors(events), anchors: answerAnchors(events), looseAnchors: messageAnswerAnchors(events),
+    workedSegments: exchangeSegments(events, steeredAsks), laterMessages: laterMessageCounts(items),
+    latestCompaction: items.findLast(item => item.kind === 'compaction' &&
+      (item.block.handoff || item.block.resume || !item.block.notes.some(note => ABANDONED_NOTE.test(note.message.text))))
+  };
+}
+
+let detailProjection: ReturnType<typeof projectDetail> | undefined;
+
+// A single current layout, not a cache of historical pages. Reusing the
+// arranged nodes eliminates repeated outline alignment and nested disclosure
+// reconstruction; dynamic row/receipt/turn-line updates still run above it.
+let detailRounds: { source: SessionEvent[]; selection: number; language: string; outline: Readonly<Record<string, TurnTrace>>;
+  working: boolean; liveTurn: string | null; rows: HTMLElement[]; memberships: string[]; arranged: HTMLElement[] } | undefined;
+const NO_OUTLINES: Readonly<Record<string, TurnTrace>> = {};
+
+function arrangeDetailRows(rows: HTMLElement[]): HTMLElement[] {
+  const outline = tracesFor === selectedId ? traces : NO_OUTLINES;
+  const liveTurn = turnWorking ? openTurnId(events) : null;
+  const language = currentLanguage();
+  const previous = detailRounds;
+  if (previous && previous.source === events && previous.selection === selectionGeneration && previous.language === language &&
+      previous.outline === outline && previous.working === turnWorking && previous.liveTurn === liveTurn &&
+      previous.rows.length === rows.length && rows.every((row, index) => row === previous.rows[index] &&
+        (row.dataset.workerSessions ?? '') === previous.memberships[index])) return previous.arranged;
+  const arranged = groupImageRows(renderRounds(rows, outline, turnWorking, liveTurn, selectedId, toolGroups, sayRows, true));
+  detailRounds = { source: events, selection: selectionGeneration, language, outline, working: turnWorking, liveTurn,
+    rows, memberships: rows.map(row => row.dataset.workerSessions ?? ''), arranged };
+  return arranged;
+}
+
 function paintDetail(followBottom = historyBefore === null): void {
   paintStateLine();
   paintBackgroundProcesses();
@@ -7280,10 +7700,11 @@ function paintDetail(followBottom = historyBefore === null): void {
   $('timeline').removeAttribute('inert');
   $('timeline').removeAttribute('aria-busy');
   $('inputQueue').removeAttribute('inert');
-  const filtered = visibleEvents();
   // Residency has already preserved the reader. Do not truncate that retained
   // page again by hidden tool-output bytes or a second count-only limit.
-  const shown = foldAgentCommunication(filtered);
+  if (detailProjection?.source !== events || detailProjection.filter !== agentFilter) detailProjection = projectDetail();
+  const { filtered, shown, oldest, newest, duplicateErrors, anchors, looseAnchors, steeredAsks,
+    workedSegments, items, latestCompaction, laterMessages } = detailProjection;
 
   // Preserve the visible logical row when late transcript revisions change the
   // height above it; retaining absolute scrollTop would move the reader's content.
@@ -7295,8 +7716,6 @@ function paintDetail(followBottom = historyBefore === null): void {
   const timelineRows: HTMLElement[] = [];
   const keep = new Set<string>();
   paintRecoveryStatus();
-  const oldest = shown.length ? Math.min(...shown.map(event => event.time)) : 0;
-  const newest = shown.length ? Math.max(...shown.map(event => event.time)) : 0;
   const retiredInputs = pendingComposerInputs.filter(entry => historicalAutomaticInput(entry) &&
     (entry.sessionId ?? entry.deliveredSessionId) === selectedId && !dismissedInputNotices.has(entry.id) &&
     agentFilter === null && entry.createdAt >= oldest && (historyBefore === null || entry.createdAt <= newest))
@@ -7319,19 +7738,10 @@ function paintDetail(followBottom = historyBefore === null): void {
       timelineRows.push(row);
     }
   };
-  const duplicateErrors = duplicateChatErrors(events);
-  // Completed turns and the answer message that carries their copy/export actions.
-  const anchors = answerAnchors(events);
-  const looseAnchors = messageAnswerAnchors(events);
-  const steeredAsks = steeredUserMessages(events);
-  const workedSegments = exchangeSegments(events, steeredAsks);
   const workers = sessions.filter(entry => entry.origin?.kind === 'worker' && entry.origin.fromSessionId === selectedId && selectedId !== null);
-  const items = timelineItems(shown);
-  const latestCompaction = items.findLast(item => item.kind === 'compaction' &&
-    (item.block.handoff || item.block.resume || !item.block.notes.some(note => ABANDONED_NOTE.test(note.message.text))));
   const writing = messageBeingWritten();
+  if (!writing) heldCanonical = undefined;
   heldAtPaint = writing?.seq ?? null;
-  const laterMessages = laterMessageCounts(items);
   for (const item of items) {
     if (item.kind === 'event' && duplicateErrors.has(item.event.seq)) continue;
     appendRetiredInputs(item.kind === 'event' ? item.event.time : item.kind === 'earlier' ? item.fold.time : item.block.time);
@@ -7355,8 +7765,10 @@ function paintDetail(followBottom = historyBefore === null): void {
     // A held message is drawn again only when a block finishes or its sources change: each chunk
     // advances its seq and grows the page's capture, and the store can move its time to when the
     // page authored it; none of these changes what it shows (its clock waits for the next block).
-    // Its final text is not held. The shown text itself is compared: a revision can rewrite it to the same length.
-    const sig = (held ? `${itemSignature({ kind: 'event', event: { ...held, seq: 0, time: 0, renderedHtml: undefined } })}\u0000held${JSON.stringify(held.references ?? [])}\u0000${held.message.text}`
+    // A late DIL drawing can add rows or color to an already completed block; repaint it
+    // even while the next paragraph is held. Ordinary prose chunks still avoid reparsing.
+    const heldDrawing = held ? heldDrawingKey(held.message.text, held.renderedHtml) : '';
+    const sig = (held ? `${itemSignature({ kind: 'event', event: { ...held, seq: 0, time: 0, renderedHtml: undefined } })}\u0000held${JSON.stringify(held.references ?? [])}\u0000${held.message.text}\u0000${heldDrawing}`
       : itemSignature(item)) + (item.kind === 'event' && item.event.kind === 'chat_error'
       ? JSON.stringify(chatErrorPresentation(item.event, events)) : '') + (answerTurn || looseAnswer ? '\u0000answer' : '') + (changedFiles ? `\u0000changes:${loadedEdits}:${project?.id ?? ''}` : '') +
       (item.kind === 'event' && stoppedTurnEnd(item.event, events) ? '\u0000stopped' : '') +
@@ -7422,8 +7834,7 @@ function paintDetail(followBottom = historyBefore === null): void {
   appendRetiredInputs(Infinity);
   for (const key of rowCache.keys()) if (!keep.has(key)) rowCache.delete(key);
   placeTurnLines(timelineRows, workedSegments);
-  reconcileChildren($('timeline'), groupImageRows(renderRounds(timelineRows, tracesFor === selectedId ? traces : {}, turnWorking,
-    turnWorking ? openTurnId(events) : null, selectedId, toolGroups, sayRows, true)));
+  reconcileChildren($('timeline'), arrangeDetailRows(timelineRows));
   paintedTimelineFor = detailFor;
   paintedTimelineEvents = shown;
   paintedDetailEvents = events;
@@ -7511,6 +7922,8 @@ const expandedRecoveryEpisodes = new Set<string>();
 function episodeItemText(item: EpisodeItem): string {
   if (item.kind === 'continue') return item.text === 'fresh-turn' ? t('Fresh turn started') : t('Automatic Continue sent');
   if (item.kind === 'turn') return t('The turn failed');
+  // A note is translated by its key; one recorded without a key (an older build) stays as recorded, as in the banner.
+  if (item.kind === 'note') return isAppNoteKey(item.noteKey) ? t(item.noteKey, item.noteArgs ?? []) : item.text;
   return item.kind === 'reload' ? repairRowText(t(item.text)) : t(item.text);
 }
 
@@ -7683,6 +8096,10 @@ function paintRecoveryRows(): boolean {
  * note) stays here until a newer question or turn supersedes it, or it is dismissed.
  */
 /** Per shown stop note: how long the chat's newest answer was when the note first showed. */
+/** A note's sentence: in the person's language when it names one the app can translate, as recorded otherwise (#2343). */
+function noteText(event: Extract<SessionEvent, { kind: 'note' }>): string {
+  return isAppNoteKey(event.key) ? t(event.key, event.args ?? []) : event.message.text;
+}
 const verdictAnswerChars = new Map<string, number>();
 function paintRecoveryVerdict(host: HTMLElement, sessionId: string | null): boolean {
   const verdict = detailFor === selectedId ? [...events].reverse().find(event => event.source === 'app' && event.kind === 'note' && !event.continuation) : undefined;
@@ -7702,7 +8119,7 @@ function paintRecoveryVerdict(host: HTMLElement, sessionId: string | null): bool
       (event.kind === 'assistant_message' && event.source === 'extension')));
   if (superseded || grew || (!!sessionId && dismissedRecoveryNotices.get(sessionId) === revision)) return false;
   const row = el('div', 'recovery-notice');
-  row.append(icon('i-pulse'), el('span', 'queue-label', verdict.message.text),
+  row.append(icon('i-pulse'), el('span', 'queue-label', () => noteText(verdict)),
     dockAction(() => t('Dismiss recovery notice'), 'i-x', () => {
       if (sessionId) dismissedRecoveryNotices.set(sessionId, revision);
       host.hidden = true; host.replaceChildren();
@@ -8039,20 +8456,10 @@ function proseMoving(event: Extract<SessionEvent, { kind: 'assistant_message' }>
   return Date.now() - proseSeen.changedAt < PROSE_QUIET_MS;
 }
 /**
- * ChatGPT names its own steps in the progressive ("Searching…", "Reading…"); a finished one does not
- * describe now. This reads English wording only: on a ChatGPT page in another language no label
- * matches and the row says "Thinking", which is always true. The page reports no
- * language-independent "in progress" for a step, and taking the newest step by position would
- * show a finished one ("Searched 3 websites") as if it were running. Calls this app runs do not
- * depend on it.
- */
-const NATIVE_STEP_NOW = /^\S+ing\b/i;
-
-/**
  * What the turn is doing now. ChatGPT's own words for it come first, as its page shows them ("Reading
  * the notes to finish the comparison…", in the page's language): the open thought the turn's outline
  * carries. A call of this app that runs meanwhile lends them its icon and clock; without ChatGPT's
- * words it names itself. A ChatGPT step wears the globe its rows use. Thinking is not a step and does
+ * words it names itself. Historical step labels never establish current activity. Thinking is not a step and does
  * not look like one: it shows ChatGPT's own sign for it, a white dot that breathes.
  */
 function liveActivity(): { text: string; icon: string; working: boolean; since?: number } | null {
@@ -8080,7 +8487,6 @@ function liveActivity(): { text: string; icon: string; working: boolean; since?:
     const writing = messageBeingWritten();
     if (writing?.seq !== newest.seq || (writing.shown.trim() && !newest.message.text.slice(writing.shown.length).trim())) return null;
   }
-  if (newest?.kind === 'page_tool' && NATIVE_STEP_NOW.test(newest.label)) return { text: newest.label, icon: 'i-globe', working: true, since: newest.time };
   return thinking;
 }
 
@@ -8228,7 +8634,7 @@ function steeredUserMessages(list: readonly SessionEvent[]): Set<number> {
  * or ChatGPT's final answer, whichever came later). Anchored to your messages rather than ChatGPT's
  * turn ids, which a page can report empty or leave off the rows that did the work.
  */
-function exchangeSegments(list: readonly SessionEvent[], steeredAsks: ReadonlySet<number>): Map<number, ExchangeSegment> {
+export function exchangeSegments(list: readonly SessionEvent[], steeredAsks: ReadonlySet<number>): Map<number, ExchangeSegment> {
   const asks = list
     .filter((event): event is Extract<SessionEvent, { kind: 'user_message' }> => event.kind === 'user_message')
     .sort((a, b) => a.time - b.time || a.seq - b.seq);
@@ -8240,34 +8646,47 @@ function exchangeSegments(list: readonly SessionEvent[], steeredAsks: ReadonlySe
       turnStartTimes.set(event.turnId, event.time);
     }
   }
+  // Question windows are disjoint half-open intervals in authored time. Locate
+  // each actual boundary once rather than reading every tool/message row for
+  // every question on each paint. The last question at an equal timestamp owns
+  // that window; earlier equal-timestamp questions have empty windows.
+  const windowAt = (time: number): number => {
+    let low = 0, high = asks.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (asks[mid]!.time <= time) low = mid + 1;
+      else high = mid;
+    }
+    return low - 1;
+  };
+  const completed = new Array<number>(asks.length).fill(-1);
+  const continued = new Array<number>(asks.length).fill(-1);
+  for (const event of list) {
+    if (event.kind === 'assistant_message' && event.final) {
+      const at = event.finalObservedAt ?? event.time;
+      const index = windowAt(at);
+      if (index >= 0) completed[index] = Math.max(completed[index]!, at);
+    } else if (event.kind === 'turn_end') {
+      const index = windowAt(event.time);
+      if (event.continued === true) {
+        if (index >= 0) continued[index] = Math.max(continued[index]!, event.time);
+        // A continued boundary reported after the next question can also close
+        // its original turn's earlier window, clipped to that next question.
+        const startAt = event.turnId ? turnStartTimes.get(event.turnId) : undefined;
+        const original = startAt === undefined ? -1 : windowAt(startAt);
+        const next = original >= 0 ? asks[original + 1]?.time : undefined;
+        if (next !== undefined && event.time >= next) continued[original] = Math.max(continued[original]!, next);
+      } else if (event.outcome === 'completed' && index >= 0) {
+        completed[index] = Math.max(completed[index]!, event.time);
+      }
+    }
+  }
   const segments = new Map<number, ExchangeSegment>();
   asks.forEach((ask, index) => {
     const asked = ask.time;
     const nextAsk = asks[index + 1];
-    const next = nextAsk?.time ?? Number.POSITIVE_INFINITY;
-    let endedCompletedOrFinal = -1;
-    let endedContinued = -1;
-    for (const event of list) {
-      if (event.kind === 'assistant_message' && event.final) {
-        const at = event.finalObservedAt ?? event.time;
-        if (at >= asked && at < next) endedCompletedOrFinal = Math.max(endedCompletedOrFinal, at);
-        continue;
-      }
-      if (event.kind !== 'turn_end') continue;
-      if (event.continued === true) {
-        const startAt = event.turnId ? turnStartTimes.get(event.turnId) : undefined;
-        const inWindow = event.time >= asked && event.time < next;
-        const rotatedRightAfterNext = !inWindow && event.time >= next && next < Number.POSITIVE_INFINITY &&
-          startAt !== undefined && startAt >= asked && startAt < next;
-        if (inWindow || rotatedRightAfterNext) {
-          endedContinued = Math.max(endedContinued, inWindow ? event.time : next);
-        }
-        continue;
-      }
-      if (event.outcome === 'completed' && event.time >= asked && event.time < next) {
-        endedCompletedOrFinal = Math.max(endedCompletedOrFinal, event.time);
-      }
-    }
+    const endedCompletedOrFinal = completed[index]!;
+    const endedContinued = continued[index]!;
     const ended = Math.max(endedCompletedOrFinal, endedContinued);
     if (ended >= asked) {
       segments.set(asked, {
@@ -9360,6 +9779,13 @@ export function chatApply(state: AppState, previous?: Config): void {
   if (previous && JSON.stringify(previous.roots) !== JSON.stringify(config.roots)) reviewPanel?.invalidateChatEdits();
   applyRouteSettling(state.status.routeSettlingUntil ?? 0);
   if (bridgePresent !== bridge.present) { bridgePresent = bridge.present; paintPendingInputs(); }
+  const openChats = bridge.openChats ?? [];
+  if (openChats.length !== chatsOpenInBrowser.size || openChats.some(id => !chatsOpenInBrowser.has(id))) {
+    chatsOpenInBrowser = new Set(openChats);
+    paintSessions();
+    // An open row menu says what its Open in browser item does now (no-op when none is open).
+    refreshRowMenu();
+  }
   selectedTabFollow?.observe(sessions.find(row => row.id === selectedId));
   if (sendCheckConfigured !== !!config.ui.sendCheckUrl) { sendCheckConfigured = !!config.ui.sendCheckUrl; paintPendingInputs(); }
   if (visible && selectedId) void refreshSessionControls();
@@ -9635,6 +10061,13 @@ function inputMessageRow(entry: InputEntry, notice: boolean): HTMLElement {
   row.classList.toggle('is-delivery-error', !!entry.error || entry.state === 'failed');
   const held = routeHeld(entry);
   row.classList.toggle('is-route-held', held);
+  // #2437: a message ChatGPT has not taken must not read as part of the conversation: its own row says so.
+  // A receipt (deliveredAt) is proof of delivery, even on a row that was cancelled before it arrived.
+  const undelivered = ['queued', 'browser', 'failed', 'cancelled'].includes(entry.state) && entry.deliveredAt === undefined;
+  // One flag drives the badge word and every red part of the look, so they cannot disagree.
+  const notTaken = entry.state === 'failed' || entry.state === 'cancelled';
+  row.classList.toggle('is-undelivered', undelivered);
+  row.classList.toggle('is-not-taken', undelivered && notTaken);
   const waiting = queuedWaitReason(entry);
   row.classList.toggle('is-waiting', !!waiting && !held);
   row.dataset.inputId = entry.id;
@@ -9643,6 +10076,12 @@ function inputMessageRow(entry: InputEntry, notice: boolean): HTMLElement {
   visibleInputIds.add(entry.id);
   if (visibleInputIds.size > 100) visibleInputIds.delete(visibleInputIds.values().next().value!);
   const status = () => entry.error ? t(entry.error) : held ? t("Sending in a moment…") : waiting === 'send-check' ? sendCheckHold(entry)! : waiting === 'slots' ? t("Waiting for a free slot (Chats working at once)") : waiting === 'paused' ? t("ChatGPT asked to slow down · waits until it says") : waiting === 'extension' ? t("Waiting for the browser extension to connect") : waiting === 'tool-call' ? t("Waiting for the running tool call to finish") : waiting === 'chatgpt-answering' ? t("Waiting for ChatGPT to finish its answer") : waiting === 'chatgpt-turn' ? t("Waiting for ChatGPT's page to end its turn") : waiting === 'chatgpt-project' ? t("Creating this project in ChatGPT…") : waiting === 'chatgpt-project-failed' ? t("This project's ChatGPT Project isn't available. Retry it from the project's menu.") : waiting === 'project-removed' ? t("This chat's project was removed from the sidebar. Add its folder again to send this message, or cancel it.") : (entry.state === 'failed' ? t("Delivery not confirmed") : entry.state === 'decision' ? t("Preparing follow-up") : entry.state === 'browser' ? t("Delivery confirmation pending") : entry.state === 'tool' ? t("Sent to the active turn · awaiting receipt") : entry.dueAt > Date.now() ? t("Scheduled {0}", [new Date(entry.dueAt).toLocaleString(currentLanguage())]) : entry.delivery === 'tool' ? t("Waiting for the next tool call") : t("Queued"));
+  if (undelivered) {
+    // role="status" on the badge only: a queued row turning failed is announced, the rest of the chat is not.
+    const badge = el('div', 'pending-message-badge', () => notTaken ? t('Failed') : entry.state === 'browser' ? t("Delivery confirmation pending") : t('Queued'));
+    badge.setAttribute('role', 'status');
+    row.append(badge);
+  }
   const files = el('div', 'message-attachments');
   if (entry.attachments?.length) files.append(...entry.attachments.map(file => attachmentCard(file)));
   for (const image of entry.images ?? []) { const preview = document.createElement('img'); preview.src = image.dataUrl; preview.alt = image.name; files.append(preview); }
@@ -10748,9 +11187,10 @@ export function initChat(next: Deps): void {
   });
   for (const [buttonId, cancel] of [['compactSession', false], ['cancelCompaction', true]] as const) {
     $(buttonId).addEventListener('click', async () => {
+      if (!cancel) { await triggerCompaction(); return; }
       const id = selectedId; if (!id) return;
       const button = $<HTMLButtonElement>(buttonId); button.disabled = true;
-      try { await run(cancel ? api.cancelSessionCompaction(id) : api.compactSession(id)); }
+      try { await run(api.cancelSessionCompaction(id)); }
       finally { button.disabled = false; if (selectedId === id) void refreshSessionControls(); }
     });
   }

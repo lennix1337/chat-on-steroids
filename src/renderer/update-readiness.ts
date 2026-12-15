@@ -36,7 +36,7 @@ export function paintUpdateReadiness(next: AppState, operationError: string | nu
   // Compare meaningful owner facts, never translated copy or frequently changing timestamps.
   // A new version/schema/error reopens an incomplete card; identical pushes preserve the choice.
   const signature = JSON.stringify([
-    operationError, busy, next.update.current, next.update.latest, next.update.stage, next.update.error,
+    operationError, busy, next.displayVersion, next.update.current, next.update.latest, next.update.stage, next.update.error,
     next.update.checkedAt != null, next.bridge.extensionVersion, next.bridge.running, next.bridge.paired,
     next.bridge.present, next.bridge.error, next.status.state,
     next.status.state !== 'connected' ? next.status.detail : null,

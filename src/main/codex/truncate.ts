@@ -7,7 +7,8 @@
  * Every length here is a UTF-8 *byte* length, because the Rust original measures `str::len()`.
  * Using JavaScript's UTF-16 `String.length` instead would move the truncation point on any
  * output containing non-ASCII text and change the marker counts, so byte lengths are computed
- * explicitly throughout and code points are walked one at a time.
+ * explicitly throughout. Only the retained edges need Unicode boundary searches
+ * for a token-budget cut; the middle contributes its known byte count.
  */
 
 const APPROX_BYTES_PER_TOKEN = 4;
@@ -72,54 +73,54 @@ interface SplitParts {
  * Byte offsets decide where the cut falls, but the slices must be taken with UTF-16 indices,
  * so both are tracked as the string is walked code point by code point.
  */
-function splitString(text: string, beginningBytes: number, endBytes: number): SplitParts {
-  if (text === '') return { removedChars: 0, before: '', after: '' };
-
-  const len = byteLength(text);
-  const tailStartTarget = Math.max(0, len - endBytes);
-  let byteIndex = 0;
-  let unitIndex = 0;
+function splitString(text: string, len: number, beginningBytes: number, endBytes: number, countRemoved: boolean): SplitParts {
   let prefixEndUnits = 0;
   let suffixStartUnits = text.length;
-  let suffixStarted = false;
-  let removedChars = 0;
-
-  for (const ch of text) {
-    const charBytes = Buffer.byteLength(ch, 'utf8');
-    const charEnd = byteIndex + charBytes;
-    if (charEnd <= beginningBytes) {
-      prefixEndUnits = unitIndex + ch.length;
-    } else if (byteIndex >= tailStartTarget) {
-      if (!suffixStarted) {
-        suffixStartUnits = unitIndex;
-        suffixStarted = true;
-      }
-    } else {
-      removedChars++;
+  if (len === text.length) {
+    // UTF-8 has one byte per UTF-16 unit only for ASCII.
+    if (beginningBytes >= 0) prefixEndUnits = Math.min(text.length, Math.floor(beginningBytes));
+    if (endBytes >= 0) suffixStartUnits = Math.max(prefixEndUnits, text.length - Math.floor(endBytes));
+  } else {
+    let bytes = 0;
+    while (prefixEndUnits < text.length) {
+      const cp = text.codePointAt(prefixEndUnits)!;
+      const width = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+      if (!(bytes + width <= beginningBytes)) break;
+      bytes += width;
+      prefixEndUnits += cp > 0xffff ? 2 : 1;
     }
-    byteIndex = charEnd;
-    unitIndex += ch.length;
+    bytes = 0;
+    while (suffixStartUnits > prefixEndUnits) {
+      let at = suffixStartUnits - 1;
+      const last = text.charCodeAt(at);
+      if (last >= 0xdc00 && last <= 0xdfff && at > prefixEndUnits) {
+        const previous = text.charCodeAt(at - 1);
+        if (previous >= 0xd800 && previous <= 0xdbff) at--;
+      }
+      const cp = text.codePointAt(at)!;
+      const width = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+      if (!(bytes + width <= endBytes)) break;
+      bytes += width;
+      suffixStartUnits = at;
+    }
   }
-
-  if (suffixStartUnits < prefixEndUnits) suffixStartUnits = prefixEndUnits;
   return {
-    removedChars,
+    removedChars: countRemoved ? (len === text.length ? suffixStartUnits - prefixEndUnits : countCodePoints(text.slice(prefixEndUnits, suffixStartUnits))) : 0,
     before: text.slice(0, prefixEndUnits),
     after: text.slice(suffixStartUnits)
   };
 }
 
-function truncateWithByteEstimate(text: string, maxBytes: number, useTokens: boolean): string {
+function truncateWithByteEstimate(text: string, maxBytes: number, useTokens: boolean, totalBytes = byteLength(text)): string {
   if (text === '') return '';
 
-  const totalBytes = byteLength(text);
   if (maxBytes === 0) {
-    return formatTruncationMarker(useTokens, removedUnits(useTokens, totalBytes, countCodePoints(text)));
+    return formatTruncationMarker(useTokens, removedUnits(useTokens, totalBytes, useTokens ? 0 : countCodePoints(text)));
   }
   if (totalBytes <= maxBytes) return text;
 
   const [leftBudget, rightBudget] = splitBudget(maxBytes);
-  const { removedChars, before, after } = splitString(text, leftBudget, rightBudget);
+  const { removedChars, before, after } = splitString(text, totalBytes, leftBudget, rightBudget, !useTokens);
   const marker = formatTruncationMarker(
     useTokens,
     removedUnits(useTokens, Math.max(0, totalBytes - maxBytes), removedChars)
@@ -138,12 +139,13 @@ export function truncateMiddleWithTokenBudget(
   maxTokens: number
 ): { text: string; originalTokenCount: number | null } {
   if (text === '') return { text: '', originalTokenCount: null };
-  if (maxTokens > 0 && byteLength(text) <= approxBytesForTokens(maxTokens)) {
+  const totalBytes = byteLength(text);
+  if (maxTokens > 0 && totalBytes <= approxBytesForTokens(maxTokens)) {
     return { text, originalTokenCount: null };
   }
-  const truncated = truncateWithByteEstimate(text, approxBytesForTokens(maxTokens), true);
+  const truncated = truncateWithByteEstimate(text, approxBytesForTokens(maxTokens), true, totalBytes);
   if (truncated === text) return { text: truncated, originalTokenCount: null };
-  return { text: truncated, originalTokenCount: approxTokenCount(text) };
+  return { text: truncated, originalTokenCount: approxTokensFromByteCount(totalBytes) };
 }
 
 export type TruncationPolicy = { kind: 'bytes'; bytes: number } | { kind: 'tokens'; tokens: number };

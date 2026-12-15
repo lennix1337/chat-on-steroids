@@ -88,7 +88,7 @@ import {
   type RetiredWorkersSnapshot,
   type SwarmSnapshot
 } from './agents.js';
-import { flushDurable, initDurableStore, readDurable, writeDurableNow, writeDurableSoon } from './durable.js';
+import { flushDurable, initDurableStore, readDurable, writeDurableNow, writeDurableSnapshotSoon, writeDurableSoon } from './durable.js';
 import { REINSTALL_CONNECTION_STATE, shouldConnectAtLaunch, type ReinstallConnectionIntent } from './reinstall-connection.js';
 import { performance } from 'node:perf_hooks';
 import { createStartupTiming, installStartupTiming, markStartup, STARTUP_STATE } from './startup-timing.js';
@@ -124,6 +124,9 @@ import {
   type ContinuationSnapshot
 } from './session/continuation.js';
 import { runShutdownSequence } from './shutdown.js';
+import { acknowledgeLocalReinstallStartup, allowLocalReinstallStartup, authorizeLocalReinstall, commitLocalReinstallCheckpoint, initLocalReinstall, localReinstallConnectionAtLaunch, localReinstallPending, localReinstallShutdownPhaseFailed, stopLocalReinstallMonitor } from './local-reinstall.js';
+import { prepareLocalReinstallResume, localReinstallResumeStatus } from './local-reinstall-resume.js';
+import { workspaceTerminalBusy } from './workspace-terminal-ipc.js';
 import { startAgentRuntimeGc, stopAgentRuntimeGc } from './runtime-gc.js';
 import { restoreManagedWorktrees } from './worktrees/index.js';
 import { applyStagedUpdate, ELEVATION_ANSWER_MS, installingVersion, onInstallerTakeover, onUpdateHandoffStep, startUpdateChecks } from './update.js';
@@ -143,7 +146,9 @@ import {
   registerNativeWindowActivation,
   trackNormalWindowBounds,
   shouldBeginAppBootstrap,
-  shouldQuitOnWindowAllClosed
+  shouldQuitOnWindowAllClosed,
+  shouldShowTrayIcon,
+  reconcileTrayState
 } from './window-lifecycle.js';
 import { linuxTrayReachable } from './linux-tray.js';
 import { trayGuidArgsForPlatform, trayImageSpec } from './tray-image.js';
@@ -431,25 +436,26 @@ function trayIcon(running: boolean): Electron.NativeImage {
   return image;
 }
 
-function refreshTray(): void {
-  if (!tray) return;
+function refreshTray(target?: unknown): void {
+  const current = target instanceof Tray ? target : tray;
+  if (!current) return;
   const state = getStatus().state;
   const connected = state === 'connected';
   const offline = state === 'offline';
   // Offline keeps the running icon: the bridge is up, the internet is not.
   const running = connected || offline;
   const label = mainText(connected ? 'Connected' : offline ? (getStatus().offlineCause === 'service' ? 'OpenAI outage' : 'No internet') : 'Not connected');
-  tray.setImage(trayIcon(running));
+  current.setImage(trayIcon(running));
   // Not lowercased: that would break translated nouns ("Keine Internetverbindung").
-  tray.setToolTip(`${mainText(appBrand.displayName)} — ${label}`);
+  current.setToolTip(`${mainText(appBrand.displayName)} — ${label}`);
   const cosBrowser = loadedCosBrowser();
-  tray.setContextMenu(
+  current.setContextMenu(
     Menu.buildFromTemplate([
       { label, enabled: false },
       { type: 'separator' },
       { label: mainText('Open'), click: windowActivation.request },
-      // The CoS browser lives in the tray: its windows never sit in a taskbar or dock. Only once
-      // it is selected and loaded; the default extension path shows exactly the menu it had.
+      // Offer browser recovery here only when the built-in browser is selected and loaded.
+      // The default extension path keeps the same menu.
       ...(cosBrowser && getConfig().ui.chatBrowser === 'cos' ? [{
         label: mainText(cosBrowser.visible() ? 'Hide browser' : 'Show browser'),
         click: () => {
@@ -473,7 +479,37 @@ function refreshTray(): void {
   );
 }
 
+function syncTray(): void {
+  if (quitting) {
+    logInfo('tray icon: skipping visibility sync during shutdown');
+    return;
+  }
+  const visible = shouldShowTrayIcon(process.platform, getConfig().ui.showTrayIcon);
+  tray = reconcileTrayState(
+    tray,
+    visible,
+    () => {
+      const created = new Tray(trayIcon(false), ...trayGuidArgsForPlatform());
+      created.on('click', windowActivation.request);
+      return created;
+    },
+    target => {
+      tray = target;
+      refreshTray(target);
+    },
+    logInfo
+  );
+}
+
 app.on('second-instance', (_event, argv) => {
+  const approvals = argv.filter(arg => arg.startsWith('--local-reinstall-approve='));
+  const [approval] = approvals;
+  if (approvals.length === 1 && approval !== undefined) {
+    if (quitting || windowActivation.isDisabled()) return;
+    const id = approval.slice('--local-reinstall-approve='.length);
+    void authorizeLocalReinstall(id).catch(error => logWarn(`local reinstall approval refused: ${error instanceof Error ? error.message : String(error)}`));
+    return;
+  }
   if (!isBackgroundLaunch(argv)) windowActivation.request();
 });
 
@@ -494,6 +530,8 @@ void app.whenReady().then(async () => {
   app.on('render-process-gone', (_event, _contents, details) => noteRuntimeEvent(`page process gone: ${details.reason}`));
   app.on('child-process-gone', (_event, details) => noteRuntimeEvent(`${details.type} process gone: ${details.reason}`));
   const userData = app.getPath('userData');
+  if (!await allowLocalReinstallStartup(userData, process.argv)) { app.exit(0); return; }
+  if (windowActivation.isDisabled()) return;
   initLogFile(path.join(userData, 'app.log'));
   process.on('uncaughtExceptionMonitor', (error, origin) => {
     snapshotLogOnCrash(`${origin}: ${error.stack ?? error.message}`);
@@ -770,13 +808,15 @@ void app.whenReady().then(async () => {
   // dependency. Multi-agent can be enabled from Settings without restarting the process;
   // keeping both sinks wired from startup guarantees the first spawn can cross its durable
   // acceptance barrier even when this launch began with multi-agent disabled.
-  onSwarmPersist(() => writeDurableSoon(SWARM_STATE, snapshotSwarm()));
+  // Coalesce the expensive committed-only projection itself, not just its disk writes.
+  // Critical acceptance still freezes its exact staged generation synchronously below.
+  onSwarmPersist(() => writeDurableSnapshotSoon(SWARM_STATE, snapshotSwarm));
   onSwarmPersistNow((snapshot) => writeDurableNow(SWARM_STATE, snapshot));
 
   // A multi-agent run outlives this process. Restoring it before the bridge starts
   // means a worker that never joined gets its chat re-requested through the same queue
   // as a fresh one, rather than being stranded with a key nobody has.
-  onRetiredWorkersPersist(() => writeDurableSoon(RETIRED_WORKERS_STATE, snapshotRetiredWorkers()));
+  onRetiredWorkersPersist(() => writeDurableSnapshotSoon(RETIRED_WORKERS_STATE, snapshotRetiredWorkers));
   onRetiredWorkersPersistNow((snapshot) => writeDurableNow(RETIRED_WORKERS_STATE, snapshot));
   const retiredWorkers = await readDurable<RetiredWorkersSnapshot>(RETIRED_WORKERS_STATE);
   if (windowActivation.isDisabled()) return;
@@ -861,7 +901,8 @@ void app.whenReady().then(async () => {
   const launchProfile = getConfig().tunnel.profileId ?? 'default';
   const savedReinstallConnection = await readDurable<ReinstallConnectionIntent>(REINSTALL_CONNECTION_STATE);
   if (windowActivation.isDisabled()) return;
-  const connectAtLaunch = shouldConnectAtLaunch(getConfig().ui.autoConnect, process.argv, launchProfile, savedReinstallConnection);
+  const connectAtLaunch = localReinstallConnectionAtLaunch(launchProfile) ??
+    shouldConnectAtLaunch(getConfig().ui.autoConnect, process.argv, launchProfile, savedReinstallConnection);
   let launchConnectAllowed = connectAtLaunch;
   let lastReinstallIntent: ReinstallConnectionIntent | null = savedReinstallConnection;
   const recordReinstallIntent = (profileId: string, active: boolean): void => {
@@ -877,6 +918,19 @@ void app.whenReady().then(async () => {
   onReinstallConnectionIntent(recordReinstallIntent);
   if (!connectAtLaunch) recordReinstallIntent(launchProfile, false);
 
+  initLocalReinstall(userData, {
+    prepareResume: prepareLocalReinstallResume,
+    companionReady: () => localReinstallResumeStatus().companionReady,
+    resumeReady: id => {
+      const restored = localReinstallResumeStatus();
+      return restored.operationId === id && restored.restoredAt !== null;
+    },
+    uiReady: () => !!window && !window.isDestroyed() && !window.webContents.isDestroyed() &&
+      !window.webContents.isLoadingMainFrame() && !!window.webContents.getURL() && window.webContents.getURL() !== 'about:blank',
+    workspaceBusy: workspaceTerminalBusy,
+    quit: () => { quitting = true; app.quit(); }
+  });
+
   // From here on a second launch may safely focus/recreate the window: renderer security policy
   // is installed and the renderer's fixed IPC methods already have handlers before it can load.
   // The same quit the tray's Quit performs. It has to go through `quitting` for the window's
@@ -887,7 +941,8 @@ void app.whenReady().then(async () => {
     () => {
       quitting = true;
       app.quit();
-    }
+    },
+    syncTray
   );
   // Chats are restored here; the window, once enabled, can ask for its state before the pet overlay is ready.
   markStartup('restored');
@@ -901,7 +956,7 @@ void app.whenReady().then(async () => {
   // Dock activation/re-launch can safely recreate or focus it.
   registerNativeWindowActivation(app, windowActivation.request);
 
-  tray = new Tray(trayIcon(false), ...trayGuidArgsForPlatform());
+  syncTray();
   if (process.platform === 'linux') void linuxTrayReachable().then(reachable => {
     linuxTrayVisible = reachable;
     const recover = trayRecovery.answered({ reachable, windowAlive: !!window && !window.isDestroyed(), quitting });
@@ -910,8 +965,6 @@ void app.whenReady().then(async () => {
       window.show(); window.minimize();
     }
   });
-  tray.on('click', windowActivation.request);
-  refreshTray();
   onStatusChange(refreshTray);
   // The built-in browser's own hooks live in its module, which loads only once it is selected.
   onCosBrowserLoaded(cosBrowser => { cosBrowser.onChange(refreshTray); refreshTray(); });
@@ -940,6 +993,7 @@ void app.whenReady().then(async () => {
     startControlApi().catch((error: Error) => logWarn(`control API did not start: ${error.message}`));
   }
   if (launchConnectAllowed && (getConfig().tunnel.profileId ?? 'default') === launchProfile) void connect();
+  void acknowledgeLocalReinstallStartup().catch(error => logWarn(`local reinstall readiness: ${error instanceof Error ? error.message : String(error)}`));
   void resumeUpdateRefresh().catch((error: Error) => logWarn(`update refresh did not resume: ${error.message}`));
 
   // Never awaited: an unreachable GitHub, a slow download or a broken release must not delay a
@@ -960,6 +1014,7 @@ app.on('before-quit', () => {
   // From this point `will-quit` owns a bounded teardown. A Dock click/relaunch arriving while
   // that sequence drains must not recreate or reveal a window after the tray has disappeared.
   windowActivation.disable();
+  stopLocalReinstallMonitor();
   usageWarmup.abort();
   void stopAgentRuntimeGc();
   // Its long poll would otherwise hold a request open while the app goes.
@@ -1034,12 +1089,15 @@ app.on('will-quit', (event) => {
       // release's published SHA-256, and applying it cannot fail loudly - see update.ts.
       // An install folder that needs an administrator waits here for Windows' permission prompt
       // (#1492); exiting earlier would end that prompt with the app. Other handoffs take moments.
-      { name: 'update handoff', budgetMs: ELEVATION_ANSWER_MS + 5_000, run: () => [applyStagedUpdate()] }
+      { name: 'update handoff', budgetMs: ELEVATION_ANSWER_MS + 5_000, run: () => [
+        localReinstallPending() ? commitLocalReinstallCheckpoint() : applyStagedUpdate()
+      ] }
     ],
     {
       info: logInfo,
       warn: logWarn,
       error: logError,
+      phaseOutcome: (_phase, succeeded) => { if (!succeeded) localReinstallShutdownPhaseFailed(); },
       // Not `app.quit()`. See the note on ShutdownHooks.exit: a quit raised from the
       // continuation that ends this sequence is dropped by Electron, and the app is left
       // running with nothing to click and the single-instance lock still held.

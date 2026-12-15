@@ -42,6 +42,26 @@ function recordingHooks(overrides: Partial<ShutdownHooks> = {}): Recorded {
 }
 
 describe('shutdown sequence', () => {
+  it('reports strict phase outcomes before the reinstall handoff without changing ordinary bounded quit', async () => {
+    const outcomes: Array<[string, boolean]> = [];
+    let checkpointAllowed = true;
+    const hooks = recordingHooks({ phaseOutcome: (name, succeeded) => {
+      outcomes.push([name, succeeded]);
+      if (!succeeded) checkpointAllowed = false;
+    } });
+    await runShutdownSequence([
+      { name: 'rejected', budgetMs: 100, run: () => [Promise.reject(new Error('disk error'))] },
+      { name: 'timed-out', budgetMs: 20, run: () => [new Promise<void>(() => {})] },
+      { name: 'throws', budgetMs: 100, run: () => { throw new Error('failed to start'); } },
+      { name: 'durable flush', budgetMs: 100, run: () => [Promise.resolve()] },
+      { name: 'handoff', budgetMs: 100, run: () => {
+        expect(checkpointAllowed).toBe(false);
+        return [Promise.resolve()];
+      } }
+    ], hooks);
+    expect(outcomes).toEqual([['rejected', false], ['timed-out', false], ['throws', false], ['durable flush', true], ['handoff', true]]);
+    expect(hooks.exits).toEqual(['shutdown sequence complete']);
+  });
   it('runs phases strictly in order and does not start a later phase early', async () => {
     const order: string[] = [];
     let release = (): void => {};

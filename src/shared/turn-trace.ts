@@ -33,9 +33,11 @@ export const MAX_TRACE_TEXT_CHARS = 128 * 1024;
 const ID = /^[A-Za-z0-9_:.-]{1,200}$/;
 const TOOL = /^[A-Za-z0-9_.-]{1,100}$/;
 
-/** Revalidates an outline that crossed from the page: bounded, typed, unknown items dropped. Null when nothing is left. */
+/** Revalidates an outline that crossed from the page. An explicit empty array clears only the
+ * live headline; an absent/invalid outline (including a nonempty array with no valid items) is unknown. */
 export function turnTrace(value: unknown): TurnTrace | null {
   if (!Array.isArray(value)) return null;
+  if (value.length === 0) return [];
   const out: TurnTrace = [];
   let room = MAX_TRACE_TEXT_CHARS;
   for (const raw of value.slice(0, MAX_TRACE_ITEMS)) {

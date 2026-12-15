@@ -41,6 +41,8 @@ export interface ShutdownHooks {
   readonly info: (message: string) => void;
   readonly warn: (message: string) => void;
   readonly error: (message: string) => void;
+  /** Planned replacement must distinguish a bounded exit from a fully settled checkpoint. */
+  readonly phaseOutcome?: (name: string, succeeded: boolean) => void;
   /**
    * Ends the process. Runs once, after the last phase, whatever the phases did.
    *
@@ -107,16 +109,20 @@ async function runPhases(phases: readonly ShutdownPhase[], hooks: ShutdownHooks)
     } catch (error) {
       // A phase that throws while merely starting its work has produced nothing to wait for.
       hooks.error(`shutdown ${phase.name} failed: ${describe(error)}`);
+      hooks.phaseOutcome?.(phase.name, false);
       continue;
     }
     const settled = Promise.allSettled(tasks);
     if (await raceDeadline(settled, phase.budgetMs)) {
       hooks.warn(`shutdown ${phase.name} did not finish within ${phase.budgetMs}ms; continuing to quit`);
+      hooks.phaseOutcome?.(phase.name, false);
       continue;
     }
-    for (const result of await settled) {
+    const results = await settled;
+    for (const result of results) {
       if (result.status === 'rejected') hooks.error(`shutdown ${phase.name} failed: ${describe(result.reason)}`);
     }
+    hooks.phaseOutcome?.(phase.name, results.every(result => result.status === 'fulfilled'));
     hooks.info(`shutdown ${phase.name} done`);
   }
   hooks.info('shutdown sequence complete');

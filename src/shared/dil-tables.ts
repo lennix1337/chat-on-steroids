@@ -17,8 +17,12 @@ const SEPARATOR = /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/;
 /** The rows of each table ChatGPT drew, as cell texts. */
 function drawnTables(html: string): string[][][] {
   const tables: string[][][] = [];
-  for (const marked of html.split(/data-d-component="table"/).slice(1)) {
-    const table = marked.match(/<table\b[\s\S]*?<\/table>/i)?.[0];
+  const markers = [...html.matchAll(/<([a-z][\w-]*)\b[^>]*\bdata-d-component="table"[^>]*>/gi)];
+  for (let index = 0; index < markers.length; index++) {
+    const marker = markers[index]!;
+    // ChatGPT may put the component marker on its wrapper or on the table itself.
+    const start = marker.index! + (marker[1]!.toLowerCase() === 'table' ? 0 : marker[0].length);
+    const table = html.slice(start, markers[index + 1]?.index ?? html.length).match(/<table\b[\s\S]*?<\/table>/i)?.[0];
     if (!table) continue;
     tables.push([...table.matchAll(/<tr\b[\s\S]*?<\/tr>/gi)].map(([row]) =>
       [...row.matchAll(/<t[dh]\b[^>]*>([\s\S]*?)<\/t[dh]>/gi)].map(([, cell]) => cellText(plainTextOfHtml(cell ?? '')))));
@@ -66,10 +70,17 @@ export function completedDilText(text: string, capture?: { text: string; truncat
     tableIndex = matchIndex + 1;
     const match = tables[matchIndex]!;
     if (match.length - 1 <= body) continue;
-    out.push(lines[at + 1]!);
+    // The drawing can lag behind the text. Only extend an exact existing row prefix;
+    // never replace a newer authored value or its original Markdown formatting.
+    const authoredRows = lines.slice(at + 2, at + 2 + body);
+    if (authoredRows.some((line, index) => {
+      const cells = markdownCells(line), recorded = match[index + 1]!;
+      return cells.length !== recorded.length || cells.some((value, column) => value !== recorded[column]);
+    })) continue;
+    out.push(lines[at + 1]!, ...authoredRows);
     // A real table can be inside a list. Its restored rows must stay in that container.
     const indent = line.match(/^[ \t]*/)?.[0] ?? '';
-    for (const row of match.slice(1)) out.push(`${indent}| ${row.map(escapeCell).join(' | ')} |`);
+    for (const row of match.slice(body + 1)) out.push(`${indent}| ${row.map(escapeCell).join(' | ')} |`);
     at += 1 + body;
   }
   return out.join('\n');

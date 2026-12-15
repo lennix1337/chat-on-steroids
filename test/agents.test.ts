@@ -124,7 +124,7 @@ const {
 } = await import('../src/main/agents.js');
 const { startMcpServer } = await import('../src/main/mcp/server.js');
 const { runningToolCalls } = await import('../src/main/mcp/call-context.js');
-const { flushDurable, initDurableStore, readDurable, writeDurableNow, writeDurableSoon } = await import('../src/main/durable.js');
+const { flushDurable, initDurableStore, readDurable, writeDurableNow, writeDurableSnapshotSoon } = await import('../src/main/durable.js');
 const { createSession, getSession, findSessionByConversation, initSessionStore, readRecentEvents, requestTurnOwnershipCutoff, resetSessionStoreForTests } = await import(
   '../src/main/session/store.js'
 );
@@ -2927,6 +2927,20 @@ describe('restart', () => {
     expect(persisted[1]?.agents.find((entry) => entry.info.id === 'worker-1')?.queue).toHaveLength(1);
   });
 
+  it('coalesces a burst of worker telemetry before constructing a committed swarm snapshot', async () => {
+    const stateName = 'swarm-telemetry-coalesced';
+    startSwarm(1);
+    startWorker('worker-1');
+    const project = vi.fn(snapshotSwarm);
+    onSwarmPersist(() => writeDurableSnapshotSoon(stateName, project));
+    for (let tokens = 1; tokens <= 100; tokens++) noteAgentContextTokens('c-worker-1', tokens);
+    expect(project).not.toHaveBeenCalled();
+    await flushDurable();
+    expect(project).toHaveBeenCalledTimes(1);
+    const saved = await readDurable<ReturnType<typeof snapshotSwarm>>(stateName);
+    expect(saved?.activeRuns?.[0]?.agents.find(row => row.info.id === 'worker-1')?.info.contextTokens).toBe(100);
+  });
+
   it('keeps an unpublished message out of a debounced disk write while its immediate acceptance write is held and failing', async () => {
     const stateName = 'message-atomicity-race';
     startSwarm(1);
@@ -2934,10 +2948,9 @@ describe('restart', () => {
     // immediate writer below belongs only to the message being exercised.
     expect(await persistCriticalSwarmNow()).toBe(true);
 
-    // Production wiring snapshots synchronously into the debounced lane whenever the broker
-    // says it changed. The timer may reach disk while an independent immediate acceptance
-    // barrier is still waiting, so this must be a *committed-only* snapshot.
-    onSwarmPersist(() => writeDurableSoon(stateName, snapshotSwarm()));
+    // Production wiring defers the committed-only projection until the debounced write.
+    // That write may run while an independent immediate acceptance barrier is still waiting.
+    onSwarmPersist(() => writeDurableSnapshotSoon(stateName, snapshotSwarm));
 
     let immediateEntered!: () => void;
     const entered = new Promise<void>((resolve) => {
@@ -4051,7 +4064,7 @@ describe('through the MCP endpoint', () => {
 
   it('rolls back a spawn whose durable acceptance barrier fails instead of resurrecting it from the debounce', async () => {
     const stateName = 'spawn-atomicity-failure';
-    onSwarmPersist(() => writeDurableSoon(stateName, snapshotSwarm()));
+    onSwarmPersist(() => writeDurableSnapshotSoon(stateName, snapshotSwarm));
     onSwarmPersistNow(async () => {
       throw new Error('injected spawn durability failure');
     });

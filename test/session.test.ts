@@ -169,6 +169,42 @@ describe('session store', () => {
     expect(getLog().some(entry => entry.message.includes(`session ${session.id}: skipped 1 unreadable event line(s)`))).toBe(true);
   });
 
+  it('retains committed shards when a legacy canonical map has a damaged shape', async () => {
+    const session = await createSession({ title: 'damaged legacy map' });
+    const saved = await upsertMessageEvent(session.id, { kind: 'assistant_message', source: 'extension', time: 100,
+      messageId: 'saved-shard', final: true, message: { text: 'saved', chars: 5, truncated: false } });
+    await flushSessions();
+    await fs.writeFile(path.join(sessionsRoot(), session.id, 'messages.json'), 'null');
+    resetSessionStoreForTests();
+    expect(await readEvents(session.id)).toContainEqual(expect.objectContaining({ seq: saved.event.seq, messageId: 'saved-shard', message: { text: 'saved', chars: 5, truncated: false } }));
+    expect((await getSession(session.id))?.events).toBe(1);
+  });
+
+  it('refuses recovery while an existing canonical shard is temporarily unreadable', async () => {
+    const session = await createSession({ title: 'locked canonical shard' });
+    const saved = await upsertMessageEvent(session.id, { kind: 'assistant_message', source: 'extension', time: 100,
+      messageId: 'locked-shard', final: true, message: { text: 'saved', chars: 5, truncated: false } });
+    await flushSessions();
+    const folder = path.join(sessionsRoot(), session.id);
+    const shard = path.join(folder, 'messages', createHash('sha256').update(`assistant_message\u0000${saved.event.messageId}`).digest('hex') + '.json');
+    const meta = await fs.readFile(path.join(folder, 'meta.json'));
+    const bytes = await fs.readFile(shard);
+    resetSessionStoreForTests();
+    const readFile = fs.readFile.bind(fs);
+    const spy = vi.spyOn(fs, 'readFile').mockImplementation((async (target: Parameters<typeof fs.readFile>[0], ...args: unknown[]) => {
+      if (String(target) === shard) throw Object.assign(new Error('temporarily locked'), { code: 'EBUSY' });
+      return (readFile as (...input: unknown[]) => Promise<unknown>)(target, ...args);
+    }) as unknown as typeof fs.readFile);
+    try {
+      await expect(appendEvent(session.id, { kind: 'note', source: 'app', time: 101, message: { text: 'new', chars: 3, truncated: false } })).rejects.toThrow('temporarily locked');
+      expect(await fs.readFile(path.join(folder, 'meta.json'))).toEqual(meta);
+    } finally { spy.mockRestore(); }
+    expect(await fs.readFile(shard)).toEqual(bytes);
+    const added = await appendEvent(session.id, { kind: 'note', source: 'app', time: 102, message: { text: 'new', chars: 3, truncated: false } });
+    expect(added.seq).toBe(saved.event.seq + 1);
+    expect(await readEvents(session.id)).toContainEqual(expect.objectContaining({ seq: saved.event.seq, messageId: 'locked-shard', message: { text: 'saved', chars: 5, truncated: false } }));
+  });
+
   it('reports the same unreadable recent event only once until the journal recovers or worsens (#1269)', async () => {
     const session = await createSession({ title: 'damaged recent journal', conversationId: 'recent-warning-test' });
     await appendEvent(session.id, { time: 100, source: 'extension', kind: 'turn_start', turnId: 'known-good' });
@@ -199,6 +235,148 @@ describe('session store', () => {
       kind: 'turn_end', turnId: 'known-good', outcome: 'completed' })}\n`);
     expect(await readRecentEvents(session.id, 10)).toHaveLength(2);
     expect(warnings()).toHaveLength(3);
+  });
+
+  it('does not repeatedly warn about the same NUL-filled journal row across full and recent reads', async () => {
+    const session = await createSession({ title: 'damaged full journal', conversationId: 'full-warning-test' });
+    await appendEvent(session.id, { time: 100, source: 'extension', kind: 'turn_start', turnId: 'known-good' });
+    await flushSessions();
+    const file = path.join(sessionsRoot(), session.id, 'events.jsonl');
+    const good = await fs.readFile(file, 'utf8');
+    const warnings = () => getLog().filter(entry => entry.message.includes(`session ${session.id}: skipped`) &&
+      /unreadable (recent )?event line\(s\)/.test(entry.message));
+    await fs.appendFile(file, ' \t \r\n');
+    expect(await readRecentEvents(session.id, 10)).toHaveLength(1);
+    expect(await readEvents(session.id)).toHaveLength(1);
+    expect(await readRecentEvents(session.id, 10)).toHaveLength(1);
+    expect(warnings()).toHaveLength(0);
+    await fs.appendFile(file, '\0'.repeat(3294) + '\n');
+    expect(await readEvents(session.id)).toHaveLength(1);
+    expect(await readEvents(session.id)).toHaveLength(1);
+    expect(await readRecentEvents(session.id, 10)).toHaveLength(1);
+    expect(warnings()).toHaveLength(1);
+    await fs.appendFile(file, '\0'.repeat(123) + '\n');
+    expect(await readEvents(session.id)).toHaveLength(1);
+    expect(warnings()).toHaveLength(2);
+    await fs.writeFile(file, good);
+    expect(await readEvents(session.id)).toHaveLength(1);
+    await fs.appendFile(file, '\0'.repeat(123) + '\n');
+    expect(await readEvents(session.id)).toHaveLength(1);
+    expect(warnings()).toHaveLength(3);
+  });
+
+  it('counts an oversized journal row once and reports renewed damage after a partial repair', async () => {
+    const session = await createSession({ title: 'partially repaired journal', conversationId: 'partial-warning-test' });
+    await appendEvent(session.id, { time: 100, source: 'extension', kind: 'turn_start', turnId: 'known-good' });
+    await flushSessions();
+    const file = path.join(sessionsRoot(), session.id, 'events.jsonl');
+    const good = await fs.readFile(file, 'utf8');
+    const warnings = () => getLog().filter(entry => entry.message.includes('session ' + session.id + ': skipped'));
+    const oversized = 'x'.repeat(1024 * 1024) + '\n';
+    await fs.appendFile(file, oversized);
+    await readRecentEvents(session.id, 10);
+    expect(warnings().map(entry => entry.message)).toEqual([
+      'session ' + session.id + ': skipped 1 unreadable recent event line(s)'
+    ]);
+    await fs.appendFile(file, '{broken}\n');
+    await readEvents(session.id);
+    await fs.writeFile(file, good + oversized);
+    await readEvents(session.id);
+    expect(warnings()).toHaveLength(2);
+    await fs.appendFile(file, '{broken again}\n');
+    await readEvents(session.id);
+    expect(warnings()).toHaveLength(3);
+  });
+
+  it('reports damage in a bounded tail even after a full scan counted damage outside that tail', async () => {
+    const session = await createSession({ title: 'bounded journal warning', conversationId: 'bounded-warning-test' });
+    await appendEvent(session.id, { time: 100, source: 'extension', kind: 'turn_start', turnId: 'known-good' });
+    await flushSessions();
+    const file = path.join(sessionsRoot(), session.id, 'events.jsonl');
+    const good = await fs.readFile(file, 'utf8');
+    const warnings = () => getLog().filter(entry => entry.message.includes('session ' + session.id + ': skipped'));
+    try {
+      const padding = ' '.repeat(96 * 1024) + '\n';
+      await fs.appendFile(file, '{old damage}\n' + padding);
+      await readEvents(session.id);
+      expect(warnings()).toHaveLength(1);
+      await fs.appendFile(file, '{tail damage}\n');
+      await readRecentEvents(session.id, 10, { maxBytes: 64 * 1024 });
+      await readRecentEvents(session.id, 10, { maxBytes: 64 * 1024 });
+      expect(warnings()).toHaveLength(2);
+      await fs.appendFile(file, '{second tail damage}\n');
+      await readRecentEvents(session.id, 10, { maxBytes: 64 * 1024 });
+      await readEvents(session.id);
+      expect(warnings()).toHaveLength(4);
+      await fs.writeFile(file, good + padding + '{tail after repair}\n');
+      await readEvents(session.id);
+      expect(warnings()).toHaveLength(4);
+      await fs.appendFile(file, '{tail damage after repair}\n');
+      await readRecentEvents(session.id, 10, { maxBytes: 64 * 1024 });
+      expect(warnings()).toHaveLength(5);
+    } finally {
+      await fs.writeFile(file, good);
+    }
+  });
+
+  it.each(['repair', 'append'] as const)('reports only verified journal damage across a concurrent %s', async (change) => {
+    const session = await createSession({ title: 'repaired journal', conversationId: 'stale-warning-test' });
+    await appendEvent(session.id, { time: 100, source: 'extension', kind: 'turn_start', turnId: 'known-good' });
+    await flushSessions();
+    const file = path.join(sessionsRoot(), session.id, 'events.jsonl');
+    const good = await fs.readFile(file, 'utf8');
+    await fs.appendFile(file, '{old one}\n{old two}\n');
+    if (change === 'repair') await readEvents(session.id);
+    const warnings = () => getLog().filter(entry => entry.message.includes('session ' + session.id + ': skipped'));
+    expect(warnings()).toHaveLength(change === 'repair' ? 1 : 0);
+
+    let readCaptured!: () => void;
+    let releaseRead!: () => void;
+    const captured = new Promise<void>(resolve => { readCaptured = resolve; });
+    const release = new Promise<void>(resolve => { releaseRead = resolve; });
+    const realOpen = fs.open.bind(fs);
+    let intercepted = false;
+    const open = vi.spyOn(fs, 'open').mockImplementation(async (...args) => {
+      const handle = await realOpen(...args);
+      if (args[0] === file && !intercepted) {
+        intercepted = true;
+        const read = handle.read.bind(handle);
+        vi.spyOn(handle, 'read').mockImplementationOnce(async (...readArgs) => {
+          const response = await Reflect.apply(read, handle, readArgs);
+          readCaptured();
+          await release;
+          return response;
+        });
+      }
+      return handle;
+    });
+    const olderRead = readEvents(session.id);
+    try {
+      await Promise.race([captured, olderRead.then(() => { throw new Error('Journal read was not intercepted'); })]);
+      if (change === 'repair') {
+        await fs.writeFile(file, good);
+        await readEvents(session.id);
+      } else {
+        await fs.appendFile(file, '\n');
+      }
+    } finally {
+      releaseRead();
+      open.mockRestore();
+      await olderRead;
+    }
+    expect(warnings()).toHaveLength(1);
+    if (change === 'append') {
+      expect(warnings()[0]?.message).toContain('journal grew');
+      await readEvents(session.id);
+      expect(warnings()).toHaveLength(2);
+      expect(warnings()[1]?.message).not.toContain('journal grew');
+      await readEvents(session.id);
+      expect(warnings()).toHaveLength(2);
+      return;
+    }
+    await fs.appendFile(file, '{new damage}\n');
+    await readEvents(session.id);
+    expect(warnings()).toHaveLength(2);
   });
 
   it('keeps an exact tool edit review after later edits, but never invents one for failed or oversized calls', async () => {
@@ -1291,6 +1469,31 @@ describe('session store', () => {
     expect(repeated.event.kind === 'assistant_message' && repeated.event.renderedHtml?.text).toBe(
       '<p><strong>Bold</strong> answer</p>'
     );
+    expect(await readEvents(summary.id, { kinds: ['assistant_message'] })).toHaveLength(1);
+  });
+
+  it('keeps the newest same-document visual revision without counting it as new work', async () => {
+    const summary = await createSession({ title: 'visual revisions' });
+    const text = (value: string) => ({ text: value, truncated: false, chars: value.length });
+    const answer = { time: 100, source: 'extension' as const, kind: 'assistant_message' as const,
+      messageId: 'visual-message', message: text('Value'), state: 'streaming' as const, final: false };
+    const oldHtml = text('<p data-cos-tone="muted">Value</p>');
+    const newHtml = text('<p data-cos-tone="success">Value</p>');
+    const first = await upsertMessageEvent(summary.id, { ...answer, renderedHtml: oldHtml },
+      { observation: { time: 100, docId: 'doc-a', docSeq: 1 } });
+    const latest = await upsertMessageEvent(summary.id, { ...answer, renderedHtml: newHtml },
+      { observation: { time: 102, docId: 'doc-a', docSeq: 3 } });
+    expect(latest.changed).toBe(true);
+    expect(latest.contentChanged).toBe(false);
+    expect(latest.event.seq).toBeGreaterThan(first.event.seq);
+    const replay = await upsertMessageEvent(summary.id, { ...answer, renderedHtml: oldHtml },
+      { observation: { time: 103, docId: 'doc-a', docSeq: 2 } });
+    expect(replay.changed).toBe(false);
+    expect(replay.event).toMatchObject({ renderedHtml: newHtml });
+    const next = await upsertMessageEvent(summary.id, { ...answer, renderedHtml: oldHtml },
+      { observation: { time: 104, docId: 'doc-a', docSeq: 4 } });
+    expect(next.changed).toBe(true);
+    expect(next.event).toMatchObject({ renderedHtml: oldHtml });
     expect(await readEvents(summary.id, { kinds: ['assistant_message'] })).toHaveLength(1);
   });
 
@@ -4611,9 +4814,9 @@ it('persists worker presentation independently of broker retention and rejects s
 
 // 2026-11-02, the maintainer's Mac: a queued Continue offered several times a minute made the main process
 // scan a 16 MB journal from end to start on every offer (questions live outside it, so no scan stopped
-// early). Tool calls took up to 86 s. The latest question is read once per revision of the chat.
+// early). Tool calls took up to 86 s. The latest question is read once per relevant revision.
 describe('the latest question of a chat', () => {
-  it('reads the journal once per revision, and again after anything new is recorded', async () => {
+  it('shares the journal scan and only invalidates it for user history and turn changes', async () => {
     const session = await createSession({ conversationId: 'conv-latest-question-cache' });
     await upsertMessageEvent(session.id, { kind: 'user_message', time: 1_000, source: 'extension', messageId: 'q-one', message: { text: 'Build it', chars: 8, truncated: false } });
     for (let n = 0; n < 50; n++) await appendEvent(session.id, { kind: 'progress', time: 2_000 + n, source: 'extension', message: { text: `step ${n}`, chars: 6, truncated: false } });
@@ -4627,20 +4830,33 @@ describe('the latest question of a chat', () => {
       expect((await readLatestUserMessage(session.id))?.messageId).toBe('q-one');
       expect((await readLatestUserMessage(session.id))?.messageId).toBe('q-one');
       expect(journalReads(), 'an unchanged chat was scanned again').toBe(first);
-      // Callers at the same new revision share one scan instead of each reading the journal.
+      // Non-user work cannot change which question is latest.
       await appendEvent(session.id, { kind: 'progress', time: 8_000, source: 'extension', message: { text: 'shared', chars: 6, truncated: false } });
       const beforeShared = journalReads();
       const answers = await Promise.all([readLatestUserMessage(session.id), readLatestUserMessage(session.id), readLatestUserMessage(session.id)]);
       expect(answers.map(answer => answer?.messageId)).toEqual(['q-one', 'q-one', 'q-one']);
-      expect(journalReads() - beforeShared).toBe(1);
+      expect(journalReads()).toBe(beforeShared);
       // A new question is seen at once.
       await upsertMessageEvent(session.id, { kind: 'user_message', time: 9_000, source: 'extension', messageId: 'q-two', message: { text: 'Now test it', chars: 11, truncated: false } });
-      expect((await readLatestUserMessage(session.id))?.messageId).toBe('q-two');
-      // So is anything else recorded: the next read checks the journal again.
+      const beforeQuestion = journalReads();
+      const newAnswers = await Promise.all([readLatestUserMessage(session.id), readLatestUserMessage(session.id), readLatestUserMessage(session.id)]);
+      expect(newAnswers.map(answer => answer?.messageId)).toEqual(['q-two', 'q-two', 'q-two']);
+      expect(journalReads() - beforeQuestion).toBe(1);
       const beforeAppend = journalReads();
       await appendEvent(session.id, { kind: 'progress', time: 9_500, source: 'extension', message: { text: 'more', chars: 4, truncated: false } });
       expect((await readLatestUserMessage(session.id))?.messageId).toBe('q-two');
-      expect(journalReads()).toBeGreaterThan(beforeAppend);
+      expect(journalReads()).toBe(beforeAppend);
+      // A revised canonical question must replace the cached text, even with the same id.
+      await upsertMessageEvent(session.id, { kind: 'user_message', time: 9_000, source: 'extension', messageId: 'q-two', message: { text: 'Now build it', chars: 12, truncated: false } });
+      expect((await readLatestUserMessage(session.id))?.message.text).toBe('Now build it');
+      // Legacy append-only user history is still authoritative and invalidates the cache.
+      await appendEvent(session.id, { kind: 'user_message', time: 10_000, source: 'extension', messageId: 'legacy', message: { text: 'Legacy', chars: 6, truncated: false } });
+      expect((await readLatestUserMessage(session.id))?.messageId).toBe('legacy');
+      // A turn start can make a previously ambiguous input a proven injected correction.
+      await upsertMessageEvent(session.id, { kind: 'user_message', time: 11_000, source: 'extension', messageId: 'native-echo', inputId: 'input-test', turnId: 'known-turn', message: { text: 'Correction', chars: 10, truncated: false } });
+      expect((await readLatestUserMessage(session.id))?.messageId).toBe('native-echo');
+      await appendEvent(session.id, { kind: 'turn_start', time: 11_001, source: 'extension', turnId: 'known-turn' });
+      expect((await readLatestUserMessage(session.id))?.messageId).toBe('legacy');
     } finally { opened.mockRestore(); }
   });
 });

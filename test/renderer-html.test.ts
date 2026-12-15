@@ -493,6 +493,116 @@ describe('captured ChatGPT rendered HTML', () => {
       expect(table.getAttribute('style')).toBeNull();
     }
   });
+  it('preserves the authored alignment of Markdown table columns', () => {
+    const rendered = renderedMarkdown('| Left | Center | Right |\n| :--- | :---: | ---: |\n| A | B | C |');
+    expect([...rendered.querySelectorAll('tbody td')].map(node => node.className)).toEqual([
+      'markdown-presentation-align-left', 'markdown-presentation-align-center', 'markdown-presentation-align-right'
+    ]);
+    expect(rendered.querySelector('[align], [style]')).toBeNull();
+  });
+  it('restores normalized native table colors without replacing canonical cells or links', () => {
+    const markdown = '| Status | Value |\n| --- | --- |\n| Healthy | **99%** |\n| Risk | [Review](https://example.test) |';
+    const capture = whole('<div data-d-component="table"><table><tr><th scope="col">Status</th><th scope="invalid">Value</th></tr>' +
+      '<tr><td data-cos-tone="success" data-cos-bg-tone="success">Healthy</td><td><p data-cos-align="right"><span data-cos-weight="bold">99%</span></p></td></tr>' +
+      '<tr><td data-cos-tone="warning" style="position:fixed" onclick="alert(1)">Risk</td><td><span data-cos-tone="url(javascript:alert(1))">Review</span></td></tr></table></div>');
+    const rendered = renderedMarkdown(markdown, capture);
+    expect(rendered.querySelector('.markdown-presentation-tone-success')?.textContent).toBe('Healthy');
+    expect(rendered.querySelector('.markdown-presentation-bg-tone-success')?.textContent).toBe('Healthy');
+    expect([...rendered.querySelectorAll('th')].map(node => node.getAttribute('scope'))).toEqual(['col', null]);
+    expect(rendered.querySelector('.markdown-presentation-tone-warning')?.textContent).toBe('Risk');
+    expect(rendered.querySelector('.markdown-presentation-align-right')?.textContent).toBe('99%');
+    expect(rendered.querySelector('strong')?.textContent).toBe('99%');
+    expect(rendered.querySelector('a')?.getAttribute('href')).toBe('https://example.test');
+    expect(rendered.querySelector('[style], [onclick], [data-cos-tone]')).toBeNull();
+    const changed = renderedMarkdown(markdown.replace('99%', '98%'), capture);
+    expect(changed.querySelector('.markdown-presentation-tone-success')).toBeNull();
+    expect(changed.querySelector('strong')?.textContent).toBe('98%');
+  });
+  it('keeps safe header scope and merged cells in a direct native drawing', () => {
+    const rendered = renderedMessage(whole('<table><tr><th scope="colgroup" colspan="2">Group</th></tr>' +
+      '<tr><th scope="row" rowspan="2">Row</th><td>One</td></tr><tr><td scope="invalid">Two</td></tr></table>'), '');
+    expect(rendered.querySelector('th[scope="colgroup"]')?.getAttribute('colspan')).toBe('2');
+    expect(rendered.querySelector('th[scope="row"]')?.getAttribute('rowspan')).toBe('2');
+    expect(rendered.querySelector('td[scope]')).toBeNull();
+  });
+  it('styles a unique inline text run while preserving the rest of its canonical paragraph', () => {
+    const capture = whole('<p data-d-component="text">State: <span data-cos-tone="success" data-cos-weight="semibold">Ready</span>. ' +
+      '<span data-cos-tone="invalid" class="evil" style="color:red">Proceed.</span></p>');
+    const rendered = renderedMarkdown('State: Ready. Proceed.', capture);
+    const ready = rendered.querySelector('.markdown-presentation-tone-success');
+    expect(ready?.textContent).toBe('Ready');
+    expect(ready?.classList.contains('markdown-presentation-weight-semibold')).toBe(true);
+    expect(rendered.textContent).toBe('State: Ready. Proceed.\n');
+    expect(rendered.querySelector('.evil, [style], [data-cos-tone]')).toBeNull();
+    expect(renderedMarkdown('State: Ready. Stop.', capture).querySelector('.markdown-presentation-tone-success')).toBeNull();
+  });
+  it('does not guess which repeated canonical table owns a recorded color', () => {
+    const table = '| A | B |\n| --- | --- |\n| Yes | No |';
+    const capture = whole('<table><tr><td>A</td><td>B</td></tr><tr><td data-cos-tone="success">Yes</td><td>No</td></tr></table>');
+    const rendered = renderedMarkdown(table + '\n\n' + table, capture);
+    expect(rendered.querySelectorAll('table')).toHaveLength(2);
+    expect(rendered.querySelector('.markdown-presentation-tone-success')).toBeNull();
+  });
+  it('restores native vector icons at proven paragraph and table-cell edges without changing authored text', () => {
+    const icon = '<svg data-d-component="icon" data-d-size="lg" data-cos-tone="warning" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M12 2L22 20H2Z"/><circle cx="12" cy="16" r="1"/></svg>';
+    const markdown = 'Ready to proceed.\n\n| Item | Status |\n|---|---|\n| CPU | Ready |\n| GPU | |';
+    const capture = whole(`<p>${icon}Ready to proceed.</p><table><tr><th>Item</th><th>Status</th></tr><tr><td>CPU</td><td>Ready${icon}</td></tr><tr><td>GPU</td><td>${icon}</td></tr></table>`);
+    const rendered = renderedMarkdown(markdown, capture);
+    const icons = [...rendered.querySelectorAll('svg.markdown-native-icon')];
+    expect(icons).toHaveLength(3);
+    expect(icons.every(node => node.classList.contains('markdown-presentation-tone-warning') && node.getAttribute('focusable') === 'false')).toBe(true);
+    expect(icons[0]?.parentElement?.firstChild).toBe(icons[0]);
+    expect(icons[1]?.parentElement?.lastChild).toBe(icons[1]);
+    expect(rendered.querySelector('tbody tr:last-child td:last-child')?.textContent).toBe('');
+    expect(rendered.textContent).toBe(renderedMarkdown(markdown).textContent);
+    expect(rendered.querySelector('[style], [data-d-component], [data-cos-tone], [onclick]')).toBeNull();
+  });
+  it('refuses stale, ambiguous, unsafe and unbounded native icons', () => {
+    const icon = '<svg data-d-component="icon" viewBox="0 0 24 24"><path d="M0 0L12 12"/></svg>';
+    const draw = (markup: string, text = 'Ready now.') => renderedMarkdown(text, whole(markup));
+    expect(draw(`<p>${icon}Ready now.</p>`, 'Not ready.').querySelector('.markdown-native-icon')).toBeNull();
+    expect(draw(`<p>${icon}Ready now.</p>`, 'Ready now.\n\nReady now.').querySelector('.markdown-native-icon')).toBeNull();
+    expect(draw(`<p>Ready ${icon}now.</p>`).querySelector('.markdown-native-icon')).toBeNull();
+    for (const unsafe of [
+      icon.replace('<path', '<path onload="alert(1)"'),
+      icon.replace('<path', '<path fill="url(https://example.test/a)"'),
+      icon.replace('M0 0L12 12', 'M0 0L1e999 12'),
+      icon.replace('</svg>', '<foreignObject/></svg>'),
+      icon.replace('</svg>', '<use href="#x"/></svg>'),
+      icon.replace('</svg>', '<circle r="1"/>'.repeat(49) + '</svg>'),
+      `<span aria-hidden="true">${icon}</span>`
+    ]) expect(draw(`<p>${unsafe}Ready now.</p>`).querySelector('.markdown-native-icon')).toBeNull();
+  });
+  it('replays the native status header and simple card from exact canonical fields, including divider and spacer', () => {
+    const icon = '<svg data-d-component="icon" data-cos-tone="success" viewBox="0 0 24 24"><path d="M2 2L20 20"/></svg>';
+    const heading = `<div data-d-component="row" data-d-align="center">${icon}<div data-d-component="box"><h1 data-d-component="title">Build ready</h1><p data-d-component="text" data-cos-tone="success">Verified locally</p></div></div>`;
+    const markup = `<div data-d-component="card">${heading}<div data-d-component="row"><span data-d-component="caption">Windows x64</span><div data-d-component="badge" data-cos-tone="success">Ready</div></div><div data-d-component="divider"></div><div data-d-component="row"><p data-d-component="text">Size</p><div data-d-component="spacer"></div><p data-d-component="text">179 MB</p></div></div>`;
+    const markdown = 'Before.\n\n# Build ready\n\nVerified locally\n\nWindows x64\n\n(Ready)\n\n---\n\nSize\n\n**179 MB**\n\nAfter.';
+    const rendered = renderedMarkdown(markdown, whole(markup));
+    const panel = rendered.querySelector('.markdown-native-layout-card');
+    expect(panel).not.toBeNull();
+    expect(panel!.querySelector('svg.markdown-native-icon')).not.toBeNull();
+    expect(panel!.querySelector('h1')?.textContent).toBe('Build ready');
+    expect(panel!.querySelector('.markdown-native-layout-badge')?.textContent).toBe('(Ready)');
+    expect(panel!.querySelector('.markdown-native-layout-spacer')).not.toBeNull();
+    expect(panel!.querySelector('strong')?.textContent).toBe('179 MB');
+    expect(panel!.querySelector('hr')).not.toBeNull();
+    expect(rendered.firstElementChild?.textContent).toBe('Before.');
+    expect(rendered.lastElementChild?.textContent).toBe('After.');
+    expect(rendered.querySelector('[data-d-component], [style], [onclick]')).toBeNull();
+    expect(renderedMarkdown(markdown.replace('179 MB', '170 MB'), whole(markup)).querySelector('.markdown-native-layout-card')).toBeNull();
+    expect(renderedMarkdown(markdown, whole(markup + markup)).querySelector('.markdown-native-layout-card')).toBeNull();
+    expect(renderedMarkdown(markdown, whole(markup.replace('</div></div>', '<button>Action</button></div></div>'))).querySelector('.markdown-native-layout-card')).toBeNull();
+  });
+  it('preserves a complete ordered list inside its native card without replacing its canonical markup', () => {
+    const markup = '<div data-d-component="card"><ol data-d-component="list"><li data-d-component="list-item"><span aria-hidden="true"></span><div data-d-component="label"><p data-d-component="text"><strong>Prepare</strong></p><span data-d-component="caption">Verify hashes.</span></div></li><li data-d-component="list-item"><div data-d-component="label"><p>Install</p><span data-d-component="caption">Restore the same profile.</span></div></li></ol></div>';
+    const markdown = '1. **Prepare**\n   \n   Verify hashes.\n2. Install\n   \n   Restore the same profile.';
+    const rendered = renderedMarkdown(markdown, whole(markup));
+    expect(rendered.querySelector('.markdown-native-layout-card ol.markdown-native-layout-list')).not.toBeNull();
+    expect(rendered.querySelectorAll('li')).toHaveLength(2);
+    expect(rendered.querySelector('li strong')?.textContent).toBe('Prepare');
+    expect(renderedMarkdown(markdown.replace('hashes', 'files'), whole(markup)).querySelector('.markdown-native-layout-card')).toBeNull();
+  });
   it('renders the complete canonical Markdown revision with formatting and sanitized HTML', () => {
     const rendered = renderedMarkdown('1. Rain begins when **water condenses**.\n\n2. The final paragraph. COS-0606-FINAL-A\n\n```js\nconst rain = true;\n```\n<script>alert(1)</script>');
     expect(rendered.querySelectorAll('li')).toHaveLength(2);
@@ -980,6 +1090,7 @@ describe('a standalone recorded metric grid', () => {
     const panel = rendered.querySelector<HTMLElement>('.markdown-dil-grid.markdown-dil-grid-standalone');
     expect(panel).not.toBeNull();
     expect(panel!.classList.contains('markdown-dil-grid-columns-3')).toBe(true);
+    expect(panel!.classList.contains('markdown-dil-grid-gap-12')).toBe(true);
     const tiles = [...panel!.querySelectorAll<HTMLElement>(':scope > .markdown-dil-grid-item')];
     expect(tiles).toHaveLength(3);
     // The compact recording keeps its header row and value box; only its recorded drawing is gone.
@@ -997,7 +1108,7 @@ describe('a standalone recorded metric grid', () => {
     expect(panel!.querySelector('a, button, input, select, textarea, [tabindex], [contenteditable]')).toBeNull();
   });
 
-  it.each([2, 4])('restores a recorded %i-column grid within the bounded range', columns => {
+  it.each([2, 4, 5, 6])('restores a recorded %i-column grid within the bounded range', columns => {
     const items = Array.from({ length: columns }, (_, index) =>
       cell(`Metric ${index + 1}`, `${index + 1}0%`, `Share ${index + 1}`));
     const body = Array.from({ length: columns }, (_, index) =>

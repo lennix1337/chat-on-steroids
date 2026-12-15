@@ -87,6 +87,9 @@ jobs:
       - name: Fetch ripgrep
         run: npm run rg
 
+      - name: Fetch pinned Axish for Windows x64 runtime tests
+        run: npm run axish
+
       - name: Check that Electron loads
         run: node -e "require('electron')"
 

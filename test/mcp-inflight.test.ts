@@ -13,6 +13,7 @@ import {
   settlingToolCalls
 } from '../src/main/mcp/call-context.js';
 import { startMcpServer, type McpEndpoint } from '../src/main/mcp/server.js';
+import { localReinstallDrainIncomplete, markLocalReinstallDrainIncomplete, setLocalReinstallAdmissionClosed } from '../src/main/local-reinstall-fence.js';
 import { initSessionStore, resetSessionStoreForTests, unsetSessionRootForTests } from '../src/main/session/store.js';
 // @ts-ignore Diagnostic scripts are intentionally plain ESM JavaScript.
 import { benchmarkMcpLatency } from '../scripts/benchmark-mcp-latency.mjs';
@@ -51,6 +52,7 @@ let dir = '';
 let endpoint: McpEndpoint | null = null;
 
 afterEach(async () => {
+  setLocalReinstallAdmissionClosed(false);
   releaseRecord?.();
   releaseRecord = null;
   if (endpoint) await endpoint.stop().catch(() => undefined);
@@ -94,6 +96,22 @@ const readNote = (url: string): Promise<Response> =>
       params: { name: 'read', arguments: { paths: ['/probe/note.txt'] } }
     })
   });
+
+it('refuses a new outer MCP call before dispatch during planned reinstall and reopens on cancellation', async () => {
+  endpoint = await serve();
+  setLocalReinstallAdmissionClosed(true);
+  const response = await readNote(endpoint.url);
+  expect(response.status).toBe(200);
+  const body = await response.text();
+  expect(body).toContain('LOCAL_REINSTALL_PREPARING');
+  expect(body).not.toContain('hello');
+  expect(duringRecord).toBeNull();
+  markLocalReinstallDrainIncomplete();
+  expect(localReinstallDrainIncomplete()).toBe(true);
+  setLocalReinstallAdmissionClosed(false);
+  expect(localReinstallDrainIncomplete()).toBe(false);
+  expect(await (await readNote(endpoint.url)).text()).toContain('hello');
+});
 
 it('the benchmark speaks the real SDK discovery protocol over ephemeral loopback HTTP', async () => {
   endpoint = await serve();

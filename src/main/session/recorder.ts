@@ -67,6 +67,7 @@ import {
   renameSession,
   reopenSession,
   retractTurnStreamingMessages,
+  reviseAssistantPresentation,
   rewriteUnattributedToolCalls,
   setSessionOrigin,
   upsertMessageEvent,
@@ -90,6 +91,7 @@ import { editReplacement, replacedQuestion } from './edits.js';
 import { takeAutomaticReply } from './automatic-replies.js';
 import { noteRouteRequestSighted } from '../tunnel/route-settle.js';
 import { isChatBlocked } from './blocked-chats.js';
+import { APP_NOTES, fillNote } from '../../shared/app-notes.js';
 
 interface LiveConversation {
   /** Recording-only workflow continuity, advanced solely by explicit continued turn ends. */
@@ -815,7 +817,7 @@ const repairBuckets = new Map<string, { toolCalls: number; updatedAt: number; re
  * journal for it (20 such chats of 113 MB: 133 MB read per pass). A pass triggered by other request ids skips a chat
  * whose revision is unchanged and whose unproved ids it does not name.
  */
-const provisionalScans = new Map<string, { revision: string; requestIds: Set<string> }>();
+const provisionalScans = new Map<string, { revision: string; requestIds: Set<string>; skipLogged?: boolean }>();
 const MAX_REPAIR_BUCKETS = 128;
 const MAX_REPAIR_REQUEST_IDS = 50_000;
 let attributionRepairChain: Promise<void> = Promise.resolve();
@@ -1049,7 +1051,10 @@ async function repairAttributionNow(affected?: ReadonlySet<string>): Promise<{ s
       const revision = `${summary.toolCalls}:${summary.updatedAt}:${summary.provisionalToolCalls ?? 0}:${summary.providerSessionToolCalls ?? 0}`;
       const scanned = provisionalScans.get(summary.id);
       if (affected && scanned?.revision === revision && ![...affected].some(id => scanned.requestIds.has(id))) {
-        logInfo(`request attribution: not rereading ${summary.id} for its provisional call(s): unchanged since the last pass and none of its request ids has new evidence`);
+        if (!scanned.skipLogged) {
+          scanned.skipLogged = true;
+          logInfo(`request attribution: not rereading ${summary.id} for its provisional call(s): unchanged since the last pass and none of its request ids has new evidence`);
+        }
       } else {
       provisionalScans.delete(summary.id);
       const events = await readEvents(summary.id, { kinds: ['tool_call'] });
@@ -1558,14 +1563,14 @@ export function recordToolCall(input: ToolCallInput): Promise<ToolCallRecord | n
             return { conversationId: context.conversationId, sessionId: context.sessionId,
               attribution: 'generation' as const, turnId: context.turnId };
           }
-          // Say which request id gave up, not just that something did. `unattributed` is the
-          // one outcome whose cause always lives in the browser half of the join, so the log
-          // has to carry the id that the page never confirmed — it is the only handle anyone
-          // has for matching this against what the extension believed it sent.
+          // A missing exact join is not necessarily a browser fault: the caller may
+          // have no observed page at all. Keep the exact ID and trace outcome so
+          // diagnosis can distinguish observed but untrusted metadata from no trace.
           if (!conversationId) {
+            const trace = requestTraceNote(input.requestId!);
             logWarn(
               `request attribution: no page evidence for ${input.requestId} within ` +
-                `${REQUEST_ID_GRACE_MS}ms; filing ${input.tool} under Unattributed activity${requestTraceNote(input.requestId!)}`
+                `${REQUEST_ID_GRACE_MS}ms; filing ${input.tool} under Unattributed activity${trace || '; no matching stream trace observed'}`
             );
           }
           if (input.bind && conversationId) bindAgentConversation(input.bind, conversationId);
@@ -2320,6 +2325,7 @@ export interface ChatObservation {
     | 'conversation_title'
     | 'user_message'
     | 'assistant_message'
+    | 'assistant_presentation'
     | 'native_image'
     | 'page_tool'
     | 'turn_trace'
@@ -2380,7 +2386,7 @@ export interface ChatObservation {
   trace?: import('../../shared/turn-trace.js').TurnTrace;
   /** On `turn_messages`: complete surviving assistant message ids/provider UUIDs for `turnId`. */
   messageIds?: string[];
-  /** On `assistant_message` and `turn_messages`: document id & monotonic sequence for staleness fencing. */
+  /** On `assistant_message`, `turn_messages`, `turn_trace`: document id & sequence for staleness fencing. */
   docId?: string;
   docSeq?: number;
   /** On `turn_messages`: true when the page turn has already settled (`endMessageId` or `terminalWithoutFinal`). */
@@ -2612,6 +2618,26 @@ export async function recordRequestEvidence(
   return sessionId;
 }
 
+/** Idle native hydration updates a recorded drawing, without reattaching or reviving the chat. */
+export function recordAssistantPresentations(conversationId: string, observations: readonly ChatObservation[]): Promise<{ sessionId: string | null; stored: number }> {
+  return serializeObservations(conversationId, async () => {
+    if (!recordingEnabled()) return { sessionId: null, stored: 0 };
+    const session = await findSessionByConversation(conversationId, { requireUnique: true });
+    if (!session) return { sessionId: null, stored: 0 };
+    let stored = 0;
+    for (const item of observations) {
+      if (item.kind !== 'assistant_presentation' || !item.messageId || !item.providerMessageId ||
+          typeof item.text !== 'string' || !item.renderedHtml || !item.docId || item.docSeq === undefined) continue;
+      if (await reviseAssistantPresentation(session.id, conversationId, {
+        messageId: item.messageId, providerMessageId: item.providerMessageId, text: item.text,
+        renderedHtml: item.renderedHtml, observation: { time: item.time, docId: item.docId, docSeq: item.docSeq }
+      })) stored++;
+    }
+    if (stored) notifyExtensionChanged(session.id);
+    return { sessionId: session.id, stored };
+  });
+}
+
 export function recordChatObservations(
   conversationId: string,
   observations: readonly ChatObservation[],
@@ -2744,6 +2770,30 @@ async function recordSupersededMessages(
   return stored;
 }
 
+/** The questions the record holds before a batch is applied: their ids and the time of the newest one. */
+async function recordedQuestions(sessionId: string): Promise<{ known: Set<string>; lastTime: number }> {
+  const known = new Set<string>();
+  let lastTime = 0;
+  for (const event of await readEvents(sessionId, { kinds: ['user_message'] })) {
+    if (event.kind !== 'user_message') continue;
+    if (event.messageId) known.add(event.messageId);
+    lastTime = Math.max(lastTime, event.time);
+  }
+  return { known, lastTime };
+}
+
+/** One note per chat in ten minutes: a long history arrives in several batches, and each is the same gap. */
+const GAP_NOTE_COOLDOWN_MS = 10 * 60_000;
+const gapNotedAt = new Map<string, number>();
+async function noteRecordGap(sessionId: string, conversationId: string, evidence: { messageId: string; time: number }): Promise<void> {
+  const now = Date.now();
+  const last = gapNotedAt.get(conversationId);
+  if (last !== undefined && now - last < GAP_NOTE_COOLDOWN_MS) return;
+  gapNotedAt.set(conversationId, now);
+  logInfo(`recorder: session ${sessionId} adopted a page whose history holds a newer question the record never had (${evidence.messageId}); noting that the record may be incomplete`);
+  await recordAppNote(sessionId, APP_NOTES.recordGap);
+}
+
 async function recordChatObservationsNow(
   conversationId: string,
   observations: readonly ChatObservation[],
@@ -2797,6 +2847,11 @@ async function recordChatObservationsNow(
   // Only a turn already open before this batch qualifies; apply the end after all
   // observations so a newer turn or an explicit verdict cannot be overwritten.
   const recoverableTurns = new Set(live?.openTurns);
+  // #2436: a page adopted after a gap republishes the chat's history. A question from that history that the
+  // record has never held, and that is newer than every question it holds, is evidence the page was away.
+  const gapBefore = observations.some((item) => item.kind === 'user_message' && item.messageId && item.authoredTime === true && item.authoredNow !== true)
+    ? await recordedQuestions(sessionId) : null;
+  let gapEvidence: { messageId: string; time: number } | null = null;
   let recoveredFinal: { turnId: string; time: number; message: Extract<SessionEvent, { kind: 'assistant_message' }> } | undefined;
   let terminalFinalAt: number | undefined;
 
@@ -2861,6 +2916,10 @@ async function recordChatObservationsNow(
               }
             }
           }
+        }
+        if (written.changed && gapBefore && gapBefore.known.size > 0 && item.authoredTime === true && item.authoredNow !== true &&
+            !gapBefore.known.has(item.messageId) && written.event.time > gapBefore.lastTime && !gapEvidence) {
+          gapEvidence = { messageId: item.messageId, time: written.event.time };
         }
         if (!written.changed) continue;
         if (item.authoredNow === true) {
@@ -3066,7 +3125,8 @@ async function recordChatObservationsNow(
       }
       case 'turn_trace': {
         // Presentation beside the log: no event, no activity, no work or completion evidence.
-        if (item.turnId && item.trace && await writeTurnTrace(sessionId, item.turnId, item.trace, item.question)) notifyExtensionChanged(sessionId);
+        if (item.turnId && item.trace && await writeTurnTrace(sessionId, item.turnId, item.trace, item.question,
+          { time: item.time, docId: item.docId, docSeq: item.docSeq })) notifyExtensionChanged(sessionId);
         continue;
       }
       case 'turn_messages': {
@@ -3286,6 +3346,7 @@ async function recordChatObservationsNow(
     stored++;
   }
   if (pageTitle) await promoteConversationTitle(sessionId, pageTitle.text, conversationId, true);
+  if (gapEvidence) await noteRecordGap(sessionId, conversationId, gapEvidence);
   // Completion and delivery readiness are separate: retain the exact native final
   // while a tool drains. The input owner keeps its in-flight fence until sending is safe.
   // Reload republishes historical request-owned finals as activeNow, including HTML-only
@@ -3342,16 +3403,30 @@ async function recordChatObservationsNow(
 }
 
 /** Records something the app itself decided, e.g. a saved handoff. */
-export async function recordNote(sessionId: string, text: string, continuation?: string): Promise<void> {
+/**
+ * The timeline shows `t(key, args)` instead of the recorded sentence, so the arguments must hold everything the recorded
+ * sentence does (it keeps 4000 characters). A note whose argument is longer than that is recorded without its key and shows
+ * as recorded, in English, rather than shown cut short.
+ */
+const NOTE_ARG_LIMIT = 4000;
+const fitsTranslation = (args: readonly string[] | undefined): boolean => (args ?? []).every(arg => typeof arg === 'string' && arg.length <= NOTE_ARG_LIMIT);
+
+export async function recordNote(sessionId: string, text: string, continuation?: string, translation?: { key: string; args?: string[] }): Promise<void> {
   if (!recordingEnabled()) return;
   await appendEvent(sessionId, {
     time: Date.now(),
     source: 'app',
     kind: 'note',
     message: await storeText(sessionId, text, 4000),
-    ...(continuation ? { continuation } : {})
+    ...(continuation ? { continuation } : {}),
+    ...(translation && fitsTranslation(translation.args) ? { key: translation.key, ...(translation.args?.length ? { args: translation.args } : {}) } : {})
   }).catch(() => undefined);
   notifyChanged(sessionId);
+}
+
+/** A note that can be shown in the person's language: its English sentence is recorded, its key and arguments beside it (#2343). */
+export function recordAppNote(sessionId: string, key: string, args?: string[], continuation?: string): Promise<void> {
+  return recordNote(sessionId, fillNote(key, args), continuation, { key, ...(args ? { args } : {}) });
 }
 
 /**
@@ -3596,6 +3671,7 @@ export function estimate(text: string): number {
 export function resetRecorderForTests(): void {
   resetCorrelationRegistryForTests();
   conversations.clear();
+  gapNotedAt.clear();
   observationChains.clear();
   sessionInitializations.clear();
   pendingOrigins.clear();

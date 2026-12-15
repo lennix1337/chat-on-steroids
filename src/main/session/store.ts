@@ -24,7 +24,7 @@
 import { modelFacingText } from '../../shared/content-reference.js';
 import { createHash, randomInt, randomUUID } from 'node:crypto';
 import { isProModel } from '../../shared/chat-models.js';
-import { constants as fsConstants, promises as fs } from 'node:fs';
+import { constants as fsConstants, promises as fs, type BigIntStats } from 'node:fs';
 import path from 'node:path';
 import type {
   AssetRef,
@@ -43,7 +43,7 @@ import type {
 } from '../../shared/session.js';
 import type { WorkerAssignmentSummary } from '../../shared/session.js';
 import { APPROVAL_PROGRESS_PREFIX, APPROVAL_WAITING_TEXT } from '../../shared/approval-wait.js';
-import { continuationMarkerOf, DEFAULT_RECORDING_STORAGE_GIB, eventTokens, MAX_TOOL_RESULT_TOKENS, normalizedToolOutcome, RECORDING_STORAGE_LIMITS_GIB, storedTextTokens, workSequence, UNATTRIBUTED_SESSION_TITLE } from '../../shared/session.js';
+import { continuationMarkerOf, DEFAULT_RECORDING_STORAGE_GIB, eventTokens, MAX_TOOL_RESULT_TOKENS, normalizedToolOutcome, RECORDING_STORAGE_LIMITS_GIB, storedTextTokens, workSequence, humanQuestionAuthoredAfter, UNATTRIBUTED_SESSION_TITLE } from '../../shared/session.js';
 import { applyTurnIdentity, authoredTimeOf, chronological, continuedRequestTurn, effectiveFinalTurnId, injectedUserMessage, positionOf, projectTimeline, residenceOf, settledPositionOf,
   recordedRequestTurn, responseTurnId, type Chronological, type TimelineTurns } from '../../shared/chronology.js';
 import { automaticTitle, firstTitleMessage, legacyContextTitle, legacyLabelPending, projectPageTitle, providerTitleIgnored, refreshUserTitle, userTitle } from './title.js';
@@ -96,23 +96,47 @@ let root = '';
 const missingCurrentConversations = new Set<string>();
 /** The journal reader can revisit the same malformed row on every timeline refresh.
  * Keep warnings informative without presenting unchanged damage as a fresh incident. */
-const recentUnreadableWarned = new Map<string, number>();
+type JournalWarning = { count: number; pending: number };
+type JournalSnapshotStatus = 'current' | 'grew' | 'stale';
+const recentUnreadableWarned = new Map<string, { full?: JournalWarning; recent?: JournalWarning }>();
 const MAX_RECENT_UNREADABLE_WARNED = 1024;
 
-function reportUnreadableRecentEvents(sessionId: string, damaged: number, fullyScanned: boolean): void {
+function reportUnreadableRecentEvents(
+  sessionId: string, damaged: number, fullyScanned: boolean, status: JournalSnapshotStatus, recent = true
+): void {
+  if (status === 'stale') return;
   if (damaged === 0) {
-    // A bounded page that never reached the beginning does not prove recovery.
-    if (fullyScanned) recentUnreadableWarned.delete(sessionId);
+    // A partial or changing journal scan does not prove recovery.
+    if (fullyScanned && status === 'current') recentUnreadableWarned.delete(sessionId);
     return;
   }
-  if (damaged <= (recentUnreadableWarned.get(sessionId) ?? 0)) return;
+  // A bounded tail count cannot be compared with a count for the entire journal.
+  const scope = fullyScanned ? 'full' : 'recent';
+  const state = recentUnreadableWarned.get(sessionId) ?? {};
+  const previous = state[scope] ?? { count: 0, pending: 0 };
+  const newDamage = damaged > previous.count;
+  if (status === 'grew') {
+    if (!newDamage || damaged <= previous.pending) return;
+    // Report the observed prefix, but leave the confirmed count to a stable scan.
+    state[scope] = { count: previous.count, pending: damaged };
+  } else {
+    const count = fullyScanned ? damaged : Math.max(previous.count, damaged);
+    const bounded = state.recent;
+    const disprovedBoundedCount = fullyScanned && bounded && Math.max(bounded.count, bounded.pending) > count;
+    if (count === previous.count && previous.pending === 0 && !disprovedBoundedCount) return;
+    if (disprovedBoundedCount) state.recent = { count: Math.min(bounded.count, count), pending: 0 };
+    state[scope] = { count, pending: 0 };
+  }
   recentUnreadableWarned.delete(sessionId);
-  recentUnreadableWarned.set(sessionId, damaged);
+  recentUnreadableWarned.set(sessionId, state);
   if (recentUnreadableWarned.size > MAX_RECENT_UNREADABLE_WARNED) {
     const oldest = recentUnreadableWarned.keys().next().value;
     if (oldest) recentUnreadableWarned.delete(oldest);
   }
-  logWarn(`session ${sessionId}: skipped ${damaged} unreadable recent event line(s)`);
+  if (newDamage) {
+    const note = status === 'grew' ? '; journal grew during the scan, count awaits a stable read' : '';
+    logWarn(`session ${sessionId}: skipped ${damaged} unreadable ${recent ? 'recent ' : ''}event line(s)${note}`);
+  }
 }
 
 interface AttachmentCatalog {
@@ -246,10 +270,16 @@ interface OpenSession {
   /** Earliest cursor covered by tail; reopening starts with no journal rows cached. */
   tailFrom: number;
   activityHydrated: boolean;
+  /** Only user-row changes, eviction and replacement of the resident tail invalidate these anchors. */
+  activityAnchors?: { opening: UserMessageEvent | null; resume: UserMessageEvent | null };
+  /** Bounded committed changes after activity hydration, ordered by revision sequence. */
+  activityChanges?: ActivityChanges;
   /** Serialises appends so two events can never interleave inside one line. */
   queue: Promise<void>;
   /** Canonical messages and background calls, replaced by stable message/call identity. */
   messages: Map<string, CanonicalEvent>;
+  /** Changes only when committed user history can change the latest authored question. */
+  questionRevision: symbol;
   /** Latest positive observation watermark per assistant message key, for turn_messages fencing. */
   assistantProvenance?: Map<string, AssistantWatermark>;
   /** Latest retraction watermark per assistant message key, rejecting delayed re-observations. */
@@ -270,6 +300,53 @@ interface DurableSessionSnapshot {
 /** Read-only recovery also shares one durable high-water check/rebuild per session. */
 const reconciling = new Map<string, Promise<DurableSessionSnapshot | null>>();
 const MAX_EVENT_TAIL = 4096;
+type ActivityChange = { seq: number; journal: SessionEvent } | { seq: number; key: string };
+interface ActivityChanges {
+  /** First sequence whose later committed changes are all represented in this ring. */
+  from: number;
+  head: number;
+  rows: ActivityChange[];
+}
+
+function noteActivityChange(entry: OpenSession, change: ActivityChange): void {
+  const changes = entry.activityChanges;
+  if (!changes) return;
+  if (changes.rows.length < MAX_EVENT_TAIL) changes.rows.push(change);
+  else {
+    changes.from = changes.rows[changes.head]!.seq + 1;
+    changes.rows[changes.head] = change;
+    changes.head = (changes.head + 1) % MAX_EVENT_TAIL;
+  }
+}
+
+function setCanonicalActivityMessage(entry: OpenSession, key: string, event: CanonicalEvent): void {
+  entry.messages.set(key, event);
+  // The receipt retains only a key and a revision, never a superseded message body.
+  noteActivityChange(entry, { seq: event.seq, key });
+}
+
+function activityDelta(entry: OpenSession, cursor: number, cap: number): SessionEvent[] | undefined {
+  const changes = entry.activityChanges;
+  if (!changes || cursor < changes.from) return undefined;
+  const { rows, head } = changes;
+  const at = (index: number) => rows[(head + index) % rows.length]!;
+  let low = 0, high = rows.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (at(mid).seq < cursor) low = mid + 1; else high = mid;
+  }
+  const selected: SessionEvent[] = [];
+  for (let i = low; i < rows.length && selected.length < cap; i++) {
+    const change = at(i);
+    const row = 'journal' in change ? change.journal : entry.messages.get(change.key);
+    // Later canonical revisions supersede earlier receipts, including retractions, just as
+    // the full activity view uses the current canonical Map. A retained journal receipt
+    // cannot have been evicted from the tail: both capacities are MAX_EVENT_TAIL, and the
+    // receipt ring includes every journal append AND canonical revision.
+    if (row?.seq === change.seq) selected.push(row);
+  }
+  return selected;
+}
 /** Hard ceiling for a bounded recent-history disk read. */
 const MAX_RECENT_READ_BYTES = 8 * 1024 * 1024;
 const MAX_CANONICAL_MESSAGE_BYTES = 1024 * 1024;
@@ -688,6 +765,7 @@ export async function createSession(options: {
     activityHydrated: true,
     queue: Promise.resolve(),
     messages: new Map(),
+    questionRevision: Symbol(),
     metaDirty: false,
     metaTimer: null
   };
@@ -791,20 +869,27 @@ async function sealTornTail(id: string): Promise<void> {
 /** Canonical message snapshot file. Unknown/legacy shapes are ignored, never guessed. */
 async function readCanonicalMessages(id: string, aliasesCollapsed?: () => void): Promise<Map<string, CanonicalEvent>> {
   const out = new Map<string, CanonicalEvent>();
+  let legacy: string | undefined;
   try {
-    const raw = await fs.readFile(path.join(sessionDir(id), 'messages.json'), 'utf8');
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return out;
-    for (const [key, value] of Object.entries(parsed)) {
-      if (!value || typeof value !== 'object') continue;
-      const event = value as CanonicalEvent;
-      if ((event.kind !== 'user_message' && event.kind !== 'assistant_message' && event.kind !== 'native_image' && event.kind !== 'tool_call') || typeof event.seq !== 'number') continue;
-      const expected = messageKey(event);
-      if (!expected || expected !== key) continue;
-      out.set(key, event);
-    }
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+    legacy = await fs.readFile(path.join(sessionDir(id), 'messages.json'), 'utf8');
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error;
+  }
+  if (legacy !== undefined) {
+    try {
+      const parsed = JSON.parse(legacy) as Record<string, unknown>;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new SyntaxError('Invalid canonical map');
+      for (const [key, value] of Object.entries(parsed)) {
+        if (!value || typeof value !== 'object') continue;
+        const event = value as CanonicalEvent;
+        if (!Number.isSafeInteger(event.seq) || event.seq < 1) continue;
+        const expected = messageKey(event);
+        if (!expected || expected !== key) continue;
+        out.set(key, event);
+      }
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
       logWarn(`session ${id}: canonical message file unreadable; legacy event log remains available`);
     }
   }
@@ -812,32 +897,35 @@ async function readCanonicalMessages(id: string, aliasesCollapsed?: () => void):
   // the first post-upgrade revision writes only its own logical message, while untouched
   // history remains readable from messages.json.
   const shards = path.join(sessionDir(id), 'messages');
+  let names: string[] = [];
   try {
-    const names = (await fs.readdir(shards)).filter(name => /^[0-9a-f]{64}\.json$/.test(name));
-    // Reading thousands of tiny shards serially made the one-time correlation migration spend
-    // tens of seconds in Windows filesystem latency. Eight bounded reads overlap that latency
-    // without opening every shard file at once or changing validation/publication order.
-    for (let offset = 0; offset < names.length; offset += CANONICAL_SHARD_READ_CONCURRENCY) {
-      const batch = await Promise.all(names.slice(offset, offset + CANONICAL_SHARD_READ_CONCURRENCY).map(async name => {
-        try {
-          const raw = await fs.readFile(path.join(shards, name), 'utf8');
-          if (Buffer.byteLength(raw, 'utf8') > MAX_CANONICAL_MESSAGE_BYTES) return null;
-          const event = JSON.parse(raw) as CanonicalEvent;
-          const key = messageKey(event);
-          if (!key) return null;
-          const expectedName = `${createHash('sha256').update(key).digest('hex')}.json`;
-          return expectedName === name ? [key, event] as const : null;
-        } catch {
-          logWarn(`session ${id}: ignored unreadable canonical message shard ${name}`);
-          return null;
-        }
-      }));
-      for (const entry of batch) {
-        if (entry) out.set(entry[0], entry[1]);
+    names = (await fs.readdir(shards)).filter(name => /^[0-9a-f]{64}\.json$/.test(name));
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error;
+  }
+  // A failed read of a listed shard is not evidence that its history is absent. Let the
+  // snapshot fail before it can rebuild metadata or assign sequences from incomplete history.
+  // Read only a bounded batch at a time; retain validation/publication order.
+  for (let offset = 0; offset < names.length; offset += CANONICAL_SHARD_READ_CONCURRENCY) {
+    const batch = await Promise.all(names.slice(offset, offset + CANONICAL_SHARD_READ_CONCURRENCY).map(async name => {
+      const raw = await fs.readFile(path.join(shards, name), 'utf8');
+      try {
+        if (Buffer.byteLength(raw, 'utf8') > MAX_CANONICAL_MESSAGE_BYTES) throw new SyntaxError('Oversized canonical shard');
+        const event = JSON.parse(raw) as CanonicalEvent;
+        if (!event || typeof event !== 'object' || !Number.isSafeInteger(event.seq) || event.seq < 1) throw new SyntaxError('Invalid canonical event');
+        const key = messageKey(event);
+        if (!key || `${createHash('sha256').update(key).digest('hex')}.json` !== name) throw new SyntaxError('Invalid canonical key');
+        return [key, event] as const;
+      } catch (error) {
+        if (!(error instanceof SyntaxError)) throw error;
+        logWarn(`session ${id}: ignored unreadable canonical message shard ${name}`);
+        return null;
       }
+    }));
+    for (const entry of batch) {
+      if (entry) out.set(entry[0], entry[1]);
     }
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') logWarn(`session ${id}: canonical message shards unreadable`);
   }
   // Older builds persisted reload timestamp aliases as separate shards. Project
   // those exact provider UUIDs as one message without deleting forensic history.
@@ -1177,6 +1265,7 @@ async function ensureOpen(id: string): Promise<OpenSession> {
       activityHydrated: false,
       queue: Promise.resolve(),
       messages: snapshot.messages,
+      questionRevision: Symbol(),
       metaDirty: false,
       metaTimer: null
     };
@@ -1456,9 +1545,15 @@ export function appendEvent(sessionId: string, event: NewSessionEvent): Promise<
         logWarn(`session ${sessionId}: append reported an error after sequence ${full.seq} was already durable`);
       }
       entry.nextSeq += 1;
+      if (full.kind === 'user_message') {
+        entry.questionRevision = Symbol();
+        entry.activityAnchors = undefined;
+      }
       entry.tail.push(full);
+      noteActivityChange(entry, { seq: full.seq, journal: full });
       if (entry.tail.length > MAX_EVENT_TAIL) {
         const removed = entry.tail.splice(0, entry.tail.length - MAX_EVENT_TAIL);
+        if (removed.some(event => event.kind === 'user_message')) entry.activityAnchors = undefined;
         entry.tailFrom = removed[removed.length - 1]!.seq + 1;
       }
       applyToSummary(entry.summary, full);
@@ -1487,6 +1582,37 @@ export function appendEvent(sessionId: string, event: NewSessionEvent): Promise<
 function continuesFinalText(previous: StoredText, next: StoredText): boolean {
   return !previous.truncated && !next.truncated && previous.text.length > 0 &&
     next.text.length > previous.text.length && next.text.startsWith(previous.text);
+}
+
+/** Refresh only the drawing of an already recorded, exactly identified assistant message. */
+export async function reviseAssistantPresentation(sessionId: string, conversationId: string, input: {
+  messageId: string; providerMessageId: string; text: string; renderedHtml: string; observation: AssistantWatermark;
+}): Promise<boolean> {
+  const entry = await ensureOpen(sessionId);
+  return enqueueSessionOperation(entry, 'assistant presentation', async () => {
+    if (entry.summary.conversationId !== conversationId || !input.renderedHtml || input.renderedHtml.length > 120_000) return false;
+    const key = canonicalMessageKey(entry, `assistant_message\u0000${input.messageId}`, input.providerMessageId);
+    const previous = entry.messages.get(key);
+    if (previous?.kind !== 'assistant_message' || previous.retracted || previous.message.truncated ||
+        previous.message.text !== input.text ||
+        (previous.providerMessageId ?? previous.messageId) !== input.providerMessageId ||
+        staleObservationReason(input.observation, entry.assistantProvenance?.get(key), true)) return false;
+    const renderedHtml: StoredText = { text: input.renderedHtml, chars: input.renderedHtml.length, truncated: false };
+    const noteObservation = () => {
+      entry.assistantProvenance ??= new Map();
+      entry.assistantProvenance.set(key, input.observation);
+    };
+    if (storedTextEqual(previous.renderedHtml, renderedHtml)) { noteObservation(); return false; }
+    const full = { ...previous, renderedHtml, origin: previous.origin ?? previous.seq,
+      contentSeq: workSequence(previous), seq: entry.nextSeq };
+    await writeCanonicalMessage(sessionId, key, full);
+    entry.nextSeq++;
+    setCanonicalActivityMessage(entry, key, full);
+    entry.historySeq = full.seq;
+    noteObservation();
+    scheduleMeta(entry);
+    return true;
+  });
 }
 
 export function upsertMessageEvent(
@@ -1597,6 +1723,16 @@ export function upsertMessageEvent(
       const sameMessage =
         previous?.kind === normalizedEvent.kind && storedTextEqual(previous.message, normalizedEvent.message);
 
+      // A replay from the same document can arrive after a newer visual revision.
+      // For unchanged prose and completion state, the newer observation owns the drawing.
+      // Authored-time promotion and terminal/content transitions keep their existing rules.
+      if (sameMessage && previous?.kind === 'assistant_message' && normalizedEvent.kind === 'assistant_message' &&
+          previous.state === normalizedEvent.state && previous.final === normalizedEvent.final &&
+          normalizedEvent.renderedHtml !== undefined && !storedTextEqual(previous.renderedHtml, normalizedEvent.renderedHtml) &&
+          options.observation && staleObservationReason(options.observation, entry.assistantProvenance?.get(key), false) === 'docSeq') {
+        normalizedEvent.renderedHtml = previous.renderedHtml;
+      }
+
       const nextEvent: NewMessageEvent =
         previous?.kind === 'assistant_message' && normalizedEvent.kind === 'assistant_message'
           ? {
@@ -1699,6 +1835,11 @@ export function upsertMessageEvent(
           entry.assistantProvenance.set(key, nextObs);
         }
       }
+      // Historical discovery is not authorship, even for a new stable message ID.
+      // A later positive live observation may promote that same identity.
+      const historyOnly = nextEvent.kind === 'user_message' && options.work !== true &&
+        (previous?.kind === 'user_message' ? previous.historyOnly === true
+          : options.work === false || nextEvent.historyOnly === true);
       if (
         previous &&
         previous.kind === nextEvent.kind &&
@@ -1717,7 +1858,7 @@ export function upsertMessageEvent(
             previous.resolvedModel === nextEvent.resolvedModel &&
             JSON.stringify(previous.references) === JSON.stringify(nextEvent.references))) &&
         (nextEvent.kind !== 'user_message' || previous.kind !== 'user_message' ||
-          (nextEvent.reaction === previous.reaction && nextEvent.parentId === previous.parentId && nextEvent.replaces === previous.replaces && nextEvent.replacesConfirmed === previous.replacesConfirmed && nextEvent.automatic === previous.automatic && nextEvent.conversationId === previous.conversationId && nextEvent.inputId === previous.inputId && nextEvent.authoredText === previous.authoredText && nextEvent.wireTokenEstimate === previous.wireTokenEstimate && nextEvent.inputDelivery === previous.inputDelivery && JSON.stringify(nextEvent.assets) === JSON.stringify(previous.assets) && JSON.stringify(nextEvent.retiredImageAssetIds) === JSON.stringify(previous.retiredImageAssetIds) && JSON.stringify(nextEvent.attachments) === JSON.stringify(previous.attachments))) &&
+          (Boolean(previous.historyOnly) === historyOnly && nextEvent.reaction === previous.reaction && nextEvent.parentId === previous.parentId && nextEvent.replaces === previous.replaces && nextEvent.replacesConfirmed === previous.replacesConfirmed && nextEvent.automatic === previous.automatic && nextEvent.conversationId === previous.conversationId && nextEvent.inputId === previous.inputId && nextEvent.authoredText === previous.authoredText && nextEvent.wireTokenEstimate === previous.wireTokenEstimate && nextEvent.inputDelivery === previous.inputDelivery && JSON.stringify(nextEvent.assets) === JSON.stringify(previous.assets) && JSON.stringify(nextEvent.retiredImageAssetIds) === JSON.stringify(previous.retiredImageAssetIds) && JSON.stringify(nextEvent.attachments) === JSON.stringify(previous.attachments))) &&
         (previous.turnId ?? undefined) === settledTurnId &&
         (nextEvent.agent === undefined || previous.agent === nextEvent.agent) &&
         JSON.stringify(nextEvent.retiredTextAssetIds) === JSON.stringify(previous.retiredTextAssetIds) &&
@@ -1727,6 +1868,10 @@ export function upsertMessageEvent(
       }
       const full = {
         ...nextEvent,
+        ...(nextEvent.kind === 'user_message' ? {
+          historyOnly: historyOnly ? true : undefined,
+          ...(preferTime && nextEvent.authoredAt === undefined ? { authoredAt: nextEvent.time } : {})
+        } : {}),
         // Cursor revisions publish richer markup/identity without manufacturing work.
         // A reload may reserialize an existing user bubble. Its updated text belongs
         // in history, but only a just-authored observation may revoke its recovery.
@@ -1767,8 +1912,12 @@ export function upsertMessageEvent(
       await writeCanonicalMessage(sessionId, key, full);
 
       entry.nextSeq += 1;
-      entry.messages.set(key, full);
-      if (full.kind === 'user_message') refreshUserTitle(entry.summary, entry.messages.values());
+      setCanonicalActivityMessage(entry, key, full);
+      if (full.kind === 'user_message') {
+        entry.questionRevision = Symbol();
+        entry.activityAnchors = undefined;
+        refreshUserTitle(entry.summary, entry.messages.values());
+      }
       if (!previous) {
         applyToSummary(entry.summary, full);
       } else {
@@ -1884,7 +2033,7 @@ export async function retractTurnStreamingMessages(
       };
       await writeCanonicalMessage(sessionId, key, retracted);
       entry.nextSeq += 1;
-      entry.messages.set(key, retracted);
+      setCanonicalActivityMessage(entry, key, retracted);
       entry.summary.estimatedTokens = Math.max(0, entry.summary.estimatedTokens - removedTokens);
       entry.summary.contextTokens = Math.max(0, entry.summary.contextTokens - removedTokens);
       entry.historySeq = retracted.seq;
@@ -1980,7 +2129,7 @@ export function upsertNativeImageEvent(
         seq: entry.nextSeq
       };
       await writeCanonicalMessage(sessionId, key, full);
-      entry.messages.set(key, full);
+      setCanonicalActivityMessage(entry, key, full);
       entry.nextSeq += 1;
       entry.historySeq = full.seq;
       if (!previous) applyToSummary(entry.summary, full);
@@ -2023,7 +2172,7 @@ export async function recordProcessCall(sessionId: string, event: Omit<Extract<S
       origin: entry.nextSeq
     };
     await writeCanonicalMessage(sessionId, key, full);
-    entry.messages.set(key, full);
+    setCanonicalActivityMessage(entry, key, full);
     entry.nextSeq += 1;
     entry.historySeq = full.seq;
     applyToSummary(entry.summary, full);
@@ -2045,10 +2194,13 @@ export async function reviseProvisionalCall(sessionId: string, callId: string,
     // Invalidate the checkpoint before changing shards, including when the deleted shard
     // was not the newest. A crash at any following boundary must rebuild the counters.
     await writeSummary(entry.summary, -1);
+    // The repair can remove a resident journal row as well as a canonical revision.
+    // Retire the change index before either operation; older cursors use the full view.
+    entry.activityChanges = undefined;
     if (replacement) {
       const full = { ...replacement, seq: entry.nextSeq, origin: previous.origin ?? previous.seq };
       await writeCanonicalMessage(sessionId, key, full);
-      entry.messages.set(key, full);
+      setCanonicalActivityMessage(entry, key, full);
       entry.nextSeq++;
       entry.historySeq = full.seq;
     } else {
@@ -2085,7 +2237,7 @@ export async function completeProcessCall(sessionId: string, callId: string, com
       } }
     };
     await writeCanonicalMessage(sessionId, key, full);
-    entry.messages.set(key, full);
+    setCanonicalActivityMessage(entry, key, full);
     entry.nextSeq += 1;
     entry.historySeq = full.seq;
     const delta = eventTokens(full) - eventTokens(previous);
@@ -2122,7 +2274,6 @@ export async function readEvents(sessionId: string, options: ReadOptions = {}): 
   // /activity is an incremental feed. Canonical messages use their latest revision seq for
   // the cursor while preserving their first-appearance time/origin for chronology.
   const active = open.get(sessionId);
-  const timeline = active?.summary ?? (await readDurableSnapshot(sessionId))?.summary;
   if (options.from !== undefined && active) {
     if (from >= active.nextSeq) return [];
     const cacheFloor = active.tailFrom;
@@ -2137,12 +2288,13 @@ export async function readEvents(sessionId: string, options: ReadOptions = {}): 
       // presentation chronology inside that bounded page; otherwise chronology may move a later
       // row ahead of an earlier seq at the slice boundary and advancing the cursor would skip it.
       const page = cached.sort((left, right) => left.seq - right.seq).slice(0, limit);
-      return chronological(projectTimeline(page, timeline?.timelineTurns, timeline?.requestTurns, active.messages.values()));
+      return chronological(projectTimeline(page, active.summary.timelineTurns, active.summary.requestTurns, active.messages.values()));
     }
   }
   const journal: SessionEvent[] = [];
   let damaged = 0;
-  const oversized = await scanJournalLines(sessionId, line => {
+  const file = path.join(sessionDir(sessionId), 'events.jsonl');
+  const { oversized, snapshot } = await scanJournalLines(file, line => {
     if (!line.trim()) return;
     let parsed: SessionEvent;
     try {
@@ -2163,12 +2315,17 @@ export async function readEvents(sessionId: string, options: ReadOptions = {}): 
   damaged += oversized;
   // Read the canonical overlay after the asynchronous scan, just as after the old whole-file
   // read. A message revised while the journal is read must still replace its legacy snapshots.
-  const messages = active?.messages ?? (await readCanonicalMessages(sessionId));
-  const canonicalKeys = new Set(messages.keys());
+  // Resolve the cold summary and canonical messages in one snapshot after the journal scan.
+  // Reading the summary before the scan used to load and parse every shard twice.
+  const current = open.get(sessionId) ?? (await opening.get(sessionId));
+  const durable = current ? null : await readDurableSnapshot(sessionId);
+  const timeline = current?.summary ?? durable?.summary;
+  const messages = current?.messages ?? durable?.messages ?? new Map<string, CanonicalEvent>();
   const out = journal.filter(parsed => {
     // Once a message has a canonical record, a pre-1.8 append-only snapshot with the same
     // ChatGPT identity is legacy journal history, not another transcript item.
-    if (messageKey(parsed) && canonicalKeys.has(messageKey(parsed)!)) {
+    const key = messageKey(parsed);
+    if (key && messages.has(key)) {
       return false;
     }
     return true;
@@ -2180,7 +2337,9 @@ export async function readEvents(sessionId: string, options: ReadOptions = {}): 
     if (options.agent && message.agent !== options.agent) continue;
     out.push(message);
   }
-  if (damaged > 0) logWarn(`session ${sessionId}: skipped ${damaged} unreadable event line(s)`);
+  if (damaged > 0 || recentUnreadableWarned.has(sessionId)) {
+    reportUnreadableRecentEvents(sessionId, damaged, true, await journalSnapshotStatus(file, snapshot), false);
+  }
   // `seq` is the immutable cursor domain; logical chronology is only allowed to reorder a
   // bounded turn whose `turn_start` is present in this read window. Global time sorting used
   // to move unrelated/replayed page history across turn boundaries and disagreed with the
@@ -2194,15 +2353,21 @@ export async function readEvents(sessionId: string, options: ReadOptions = {}): 
 }
 
 /** A bounded line scan, including torn/oversized legacy lines and UTF-8 split across blocks. */
-async function scanJournalLines(sessionId: string, accept: (line: string) => void): Promise<number> {
+async function scanJournalLines(file: string, accept: (line: string) => void): Promise<{
+  oversized: number; snapshot: BigIntStats | null;
+}> {
   let handle: Awaited<ReturnType<typeof fs.open>>;
-  try { handle = await fs.open(path.join(sessionDir(sessionId), 'events.jsonl'), 'r'); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0; throw error; }
+  try { handle = await fs.open(file, 'r'); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { oversized: 0, snapshot: null };
+    throw error;
+  }
   const block = Buffer.alloc(256 * 1024);
   const empty = Buffer.alloc(0);
   let carry = empty, skipping = false, damaged = 0, position = 0;
   try {
-    const { size } = await handle.stat();
+    const snapshot = await handle.stat({ bigint: true });
+    const size = Number(snapshot.size);
     // A live recorder may append during the scan. Read the captured journal extent once,
     // rather than chasing a moving EOF or borrowing a later generation's events.
     while (position < size) {
@@ -2227,8 +2392,20 @@ async function scanJournalLines(sessionId: string, accept: (line: string) => voi
     }
     if (skipping) damaged++;
     else if (carry.length) accept(carry.toString('utf8'));
-    return damaged;
+    return { oversized: damaged, snapshot };
   } finally { await handle.close(); }
+}
+
+async function journalSnapshotStatus(file: string, scanned: BigIntStats | null): Promise<JournalSnapshotStatus> {
+  try {
+    const current = await fs.stat(file, { bigint: true });
+    if (!scanned || current.dev !== scanned.dev || current.ino !== scanned.ino) return 'stale';
+    if (current.size > scanned.size) return 'grew';
+    return current.size === scanned.size && current.mtimeNs === scanned.mtimeNs && current.ctimeNs === scanned.ctimeNs
+      ? 'current' : 'stale';
+  } catch (error) {
+    return scanned === null && (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'current' : 'stale';
+  }
 }
 
 /**
@@ -2255,23 +2432,44 @@ export async function readRecentEvents(
   return readRecentEventsFromDisk(sessionId, limit, options);
 }
 
+/** Check a post-Stop question boundary while recorder writes cannot cross the read.
+ * New origins are identity evidence, not necessarily newly authored progress. */
+export function afterStopQuestionState(
+  sessionId: string, conversationId: string, questionOrigin: number, since: number
+): Promise<'current' | 'moved' | 'newer'> {
+  return withSessionMutationFence(sessionId, async session => {
+    if (session.conversationId !== conversationId) return 'moved';
+    // A question may also have been discovered between the watchdog's check and
+    // the retry's filing. Its proven authorship time still outranks that row's origin.
+    const [newer] = await readRecentEventsFromDisk(sessionId, 1, {
+      kinds: ['user_message'], orderByOrigin: true,
+      acceptEvent: event => event.kind === 'user_message' && event.automatic !== true &&
+        (!event.conversationId || event.conversationId === conversationId) &&
+        (humanQuestionAuthoredAfter(event, since) ||
+          (!event.historyOnly && (event.origin ?? event.seq) > questionOrigin))
+    });
+    return newer ? 'newer' : 'current';
+  });
+}
+
 type UserMessageEvent = Extract<SessionEvent, { kind: 'user_message' }>;
 /**
- * The latest authored question of a chat, per revision. Finding it scans the journal without a read budget,
+ * The latest authored question of a chat, per user-history revision. Finding it scans the journal without a read budget,
  * and questions live outside it, so the scan reaches the start every time: on 2026-11-02 a Continue offered
  * several times a minute rescanned a 16 MB journal on each offer, and tool calls took up to 86 s. The answer
- * changes only when the chat records something (`nextSeq`) or its turn map is replaced, so it is kept until then.
+ * changes only when a user row is committed or revised, the journal is rewritten, or the turn map is replaced.
+ * Unrelated tool calls must not invalidate this scan while a long turn keeps working.
  */
-const latestQuestionCache = new Map<string, { revision: number; turns: unknown; message: UserMessageEvent | undefined }>();
+const latestQuestionCache = new Map<string, { revision: symbol; turns: unknown; message: UserMessageEvent | undefined }>();
 
 /** A completion refusal can be read repeatedly by Goal, queue and recovery; log once per journal revision. */
 const rejectedPromotedFinalLogRevision = new Map<string, number>();
 
 /** A scan already running for a revision; callers at that revision share it (CodeRabbit on #2030). */
-const latestQuestionScans = new Map<string, { revision: number; turns: unknown; scan: Promise<SessionEvent[]> }>();
+const latestQuestionScans = new Map<string, { revision: symbol; turns: unknown; scan: Promise<SessionEvent[]> }>();
 
 async function latestAuthoredQuestion(sessionId: string, turns: TimelineTurns | undefined): Promise<UserMessageEvent | undefined> {
-  const revision = open.get(sessionId)?.nextSeq;
+  const revision = open.get(sessionId)?.questionRevision;
   const cached = latestQuestionCache.get(sessionId);
   if (revision !== undefined && cached && cached.revision === revision && cached.turns === turns) return cached.message;
   const running = latestQuestionScans.get(sessionId);
@@ -2285,8 +2483,9 @@ async function latestAuthoredQuestion(sessionId: string, turns: TimelineTurns | 
   }
   const [found] = await scan;
   const message = found?.kind === 'user_message' ? found : undefined;
-  // Only a read no write overtook may be kept.
-  if (revision !== undefined && open.get(sessionId)?.nextSeq === revision) {
+  // Only a read no relevant write overtook may be kept. The symbol also fences reopening.
+  const current = open.get(sessionId);
+  if (revision !== undefined && current?.questionRevision === revision && current.summary.timelineTurns === turns) {
     latestQuestionCache.set(sessionId, { revision, turns, message });
     if (latestQuestionCache.size > 200) latestQuestionCache.delete(latestQuestionCache.keys().next().value!);
   }
@@ -2495,7 +2694,7 @@ export async function readCompletedFinal(sessionId: string, conversationId: stri
  * Anything short of that is `pending`; nothing here picks the newest or the mounted answer.
  */
 export async function readHandoffResponse(sessionId: string, conversationId: string, anchorMessageId: string, token: string): Promise<
-  { status: 'complete'; text: string; messageId: string } | { status: 'pending' | 'ambiguous' | 'incomplete' }
+  ({ status: 'complete'; text: string; messageId: string } | { status: 'pending' | 'ambiguous' | 'incomplete' }) & { ignoredPriorMessages?: number }
 > {
   const pending = { status: 'pending' } as const, ambiguous = { status: 'ambiguous' } as const;
   const entry = await ensureOpen(sessionId);
@@ -2510,17 +2709,40 @@ export async function readHandoffResponse(sessionId: string, conversationId: str
   });
   if (entry.nextSeq !== revision || events.length >= MAX_EVENT_TAIL) return pending;
   const turns = entry.summary.timelineTurns;
-  const next = events.findIndex(event => event.kind === 'user_message' && !injectedUserMessage(event, turns));
+  // Presentation grouping can move a late final across a newer native question.
+  // Handoff intervals belong to durable first appearance, not display order.
+  events.sort((a, b) => positionOf(a) - positionOf(b) || a.seq - b.seq);
+  const next = events.findIndex(event => event.kind === 'user_message' &&
+    (continuationMarkerOf(event.message.text) !== null || !injectedUserMessage(event, turns)));
   // The source turn can end after the handoff was sent: an interrupted or stopped turn whose end
   // the page reports only on its next load. That end belongs to the turn before the request, so a
   // bare `turn_end` of a turn with no start and no answer in this interval is not a second answer.
   // On 2026-10-12 such an end, recorded with the handoff, kept a finished brief from being captured.
-  const bounded = next < 0 ? events : events.slice(0, next);
+  const rawBounded = next < 0 ? events : events.slice(0, next);
   // An exact local final is not proof of a unique answer if the browser explicitly lost
   // another question, response or generation boundary in this interval. Leave capture
   // to the existing exact page-side terminal proof; do not select surviving history.
-  if (bounded.some(event => event.kind === 'chat_error' && event.source === 'extension' &&
+  if (rawBounded.some(event => event.kind === 'chat_error' && event.source === 'extension' &&
       /^⚠ \d+ observation\(s\) \([^)]*\b(?:assistant_message|user_message|turn_start|turn_end)\b[^)]*\) were lost (?:in the browser|before the extension service worker accepted them)/.test(event.message.text))) return { status: 'incomplete' };
+  let ignoredPriorMessages = 0;
+  const bounded = rawBounded.filter(event => {
+    if (event.kind !== 'assistant_message' || !event.turnId) return true;
+    const owner = turns?.[responseTurnId(turns, event.turnId)];
+    if (!owner?.questionId || owner.questionId === anchorMessageId || owner.origin >= positionOf(anchor)) return true;
+    const question = entry.messages.get(`user_message\u0000${owner.questionId}`);
+    // A late final can first appear after the handoff request even though both its response
+    // and its exact opening question precede it. Keep unknown owners and same-question retries
+    // in the ambiguity check.
+    // Legacy unscoped messages are provably from this conversation only when
+    // the session has never been attached to another native chat.
+    const onlyThisChat = entry.summary.chatIds.length === 1 && entry.summary.chatIds[0] === conversationId;
+    if (question?.kind !== 'user_message' ||
+        (question.conversationId === undefined ? !onlyThisChat : question.conversationId !== conversationId) ||
+        positionOf(question) >= positionOf(anchor)) return true;
+    ignoredPriorMessages++;
+    return false;
+  });
+  const decision = ignoredPriorMessages ? { ignoredPriorMessages } : {};
   const responseEvents = bounded.filter(event => event.kind !== 'chat_error');
   const answering = new Set(responseEvents.filter(event => event.kind === 'turn_start' || event.kind === 'assistant_message')
     .flatMap(event => event.turnId ? [responseTurnId(turns, event.turnId)] : []));
@@ -2529,21 +2751,23 @@ export async function readHandoffResponse(sessionId: string, conversationId: str
   for (const event of interval) {
     if (event.kind === 'user_message') continue;
     if (event.turnId) generations.add(responseTurnId(turns, event.turnId));
-    else if (event.kind !== 'assistant_message' || event.final) return ambiguous;
+    else if (event.kind !== 'assistant_message' || event.final) return { ...ambiguous, ...decision };
   }
-  if (generations.size > 1) return ambiguous;
+  if (generations.size > 1) return { ...ambiguous, ...decision };
   const [generation] = generations;
   const boundary = interval.filter(event => event.kind === 'turn_start' || event.kind === 'turn_end').at(-1);
-  if (!generation || boundary?.kind !== 'turn_end' || boundary.outcome !== 'completed') return pending;
+  if (!generation || boundary?.kind !== 'turn_end' || boundary.outcome !== 'completed') return { ...pending, ...decision };
+  const question = turns?.[generation]?.questionId;
+  if (question !== undefined && question !== anchorMessageId) return { ...ambiguous, ...decision };
   const finals = interval.filter((event): event is Extract<SessionEvent, { kind: 'assistant_message' }> =>
     event.kind === 'assistant_message' && event.final === true && !!event.messageId && !!event.message.text.trim());
-  if (finals.length > 1) return ambiguous;
+  if (finals.length > 1) return { ...ambiguous, ...decision };
   const final = finals[0];
-  if (!final) return pending;
+  if (!final) return { ...pending, ...decision };
   const text = final.message.truncated
     ? final.message.assetId ? await readOverflowText(sessionId, final.message.assetId) : null
     : final.message.text;
-  return text?.trim() ? { status: 'complete', text, messageId: final.messageId! } : pending;
+  return text?.trim() ? { status: 'complete', text, messageId: final.messageId!, ...decision } : { ...pending, ...decision };
 }
 
 /** Recorded local execution, not a native tool label or a request-id sighting alone. */
@@ -2684,19 +2908,22 @@ export async function conversationHasMcpCallSince(
   return calls.length > 0;
 }
 
+type RecentReadOptions = Pick<ReadOptions, 'kinds' | 'agent'> & {
+  maxBytes?: number; before?: number; after?: number; acceptEvent?: (event: SessionEvent) => boolean; orderByOrigin?: boolean; byResidence?: boolean;
+};
+
 async function readRecentEventsFromDisk(
   sessionId: string,
   limit: number,
-  options: Pick<ReadOptions, 'kinds' | 'agent'> & {
-    maxBytes?: number; before?: number; after?: number; acceptEvent?: (event: SessionEvent) => boolean; orderByOrigin?: boolean; byResidence?: boolean
-  } = {}
+  options: RecentReadOptions = {}
 ): Promise<SessionEvent[]> {
   const cap = Math.max(1, Math.min(MAX_EVENT_TAIL, Math.floor(limit)));
   const active = open.get(sessionId);
   const needsMessages =
     !options.kinds || options.kinds.includes('user_message') || options.kinds.includes('assistant_message') ||
     options.kinds.includes('native_image') || options.kinds.includes('tool_call');
-  const messages = needsMessages ? active?.messages ?? (await readCanonicalMessages(sessionId)) : new Map<string, CanonicalEvent>();
+  const durable = !active && needsMessages ? await readDurableSnapshot(sessionId) : null;
+  const messages = needsMessages ? active?.messages ?? durable?.messages ?? new Map<string, CanonicalEvent>() : new Map<string, CanonicalEvent>();
   const canonicalKeys = new Set(messages.keys());
   // Pre-canonical sessions could append every streaming revision of one stable website
   // message to events.jsonl. This reader builds a *presentation* tail, so those revisions are
@@ -2721,9 +2948,11 @@ async function readRecentEventsFromDisk(
       damaged += 1;
       return;
     }
+    const text = line.toString('utf8');
+    if (!text.trim()) return;
     let parsed: SessionEvent;
     try {
-      parsed = JSON.parse(line.toString('utf8')) as SessionEvent;
+      parsed = JSON.parse(text) as SessionEvent;
     } catch {
       damaged += 1;
       return;
@@ -2745,12 +2974,10 @@ async function readRecentEventsFromDisk(
     if (options.kinds && !options.kinds.includes(parsed.kind)) return;
     if (options.agent && parsed.agent !== options.agent) return;
     if (options.acceptEvent && !options.acceptEvent(parsed)) return;
-    if (messageKey(parsed)) {
-      const key = messageKey(parsed);
-      if (key) {
-        if (canonicalKeys.has(key) || legacyMessageKeys.has(key)) return;
-        legacyMessageKeys.add(key);
-      }
+    const key = messageKey(parsed);
+    if (key) {
+      if (canonicalKeys.has(key) || legacyMessageKeys.has(key)) return;
+      legacyMessageKeys.add(key);
     }
     if (rawTail.length < cap) rawTail.push(parsed);
     else if (forward) rawTail[replaced++ % cap] = parsed;
@@ -2760,9 +2987,11 @@ async function readRecentEventsFromDisk(
   const file = path.join(sessionDir(sessionId), 'events.jsonl');
   let handle: Awaited<ReturnType<typeof fs.open>> | null = null;
   let cursor = 0;
+  let snapshot: BigIntStats | null = null;
   try {
     handle = await fs.open(file, 'r');
-    cursor = (await handle.stat()).size;
+    snapshot = await handle.stat({ bigint: true });
+    cursor = Number(snapshot.size);
     let bytes = 0;
     let carry = Buffer.alloc(0);
     while (cursor > 0 && scanning() && bytes < readBudget) {
@@ -2777,11 +3006,10 @@ async function readRecentEventsFromDisk(
       if (firstNewline < 0) {
         // A corrupt/no-newline tail used to repeatedly copy the complete 8 MiB budget:
         // 64 KiB + 128 KiB + ... . Retain only one maximum event while seeking a boundary.
-        if (joined.length > MAX_LINE_BYTES + 1) damaged += 1;
         carry = joined.subarray(0, Math.min(joined.length, MAX_LINE_BYTES + 1));
         continue;
       }
-      carry = joined.subarray(0, firstNewline);
+      carry = joined.subarray(0, Math.min(firstNewline, MAX_LINE_BYTES + 1));
       const complete = joined.subarray(firstNewline + 1);
       let endAt = complete.length;
       for (let at = complete.length - 1; at >= 0 && scanning(); at--) {
@@ -2792,7 +3020,7 @@ async function readRecentEventsFromDisk(
       }
       if (scanning() && endAt > 0) accept(complete.subarray(0, endAt));
     }
-    if (cursor === 0 && scanning() && carry.length > 0) accept(carry);
+    if (scanning() && (cursor === 0 || carry.length > MAX_LINE_BYTES)) accept(carry);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   } finally {
@@ -2811,8 +3039,10 @@ async function readRecentEventsFromDisk(
   }
   candidates.sort((left, right) => sequence(left) - sequence(right));
   const selected = forward ? candidates.slice(0, cap) : candidates.slice(Math.max(0, candidates.length - cap));
-  reportUnreadableRecentEvents(sessionId, damaged, cursor === 0 && scanning());
-  const timeline = active?.summary ?? (await readDurableSnapshot(sessionId))?.summary;
+  if (damaged > 0 || recentUnreadableWarned.has(sessionId)) {
+    reportUnreadableRecentEvents(sessionId, damaged, cursor === 0 && scanning(), await journalSnapshotStatus(file, snapshot));
+  }
+  const timeline = active?.summary ?? (needsMessages ? durable?.summary : (await readDurableSnapshot(sessionId))?.summary);
   return chronological(projectTimeline(selected, timeline?.timelineTurns, timeline?.requestTurns, messages.values()));
 }
 
@@ -2833,26 +3063,50 @@ export async function readActivityEvents(sessionId: string, since: number, limit
       // the byte budget. Only the retained journal suffix establishes cursor coverage.
       entry.tailFrom = entry.tail.reduce((first, event) => Math.min(first, event.seq), entry.nextSeq);
       entry.activityHydrated = true;
+      entry.activityAnchors = undefined;
     }
     const cap = Math.max(1, Math.min(MAX_EVENT_TAIL, Math.floor(limit)));
     const cursor = Number.isFinite(since) ? Math.max(0, since) : 0;
-    const candidates = [...entry.tail, ...entry.messages.values()].sort((a, b) => a.seq - b.seq);
     const reset = cursor < entry.tailFrom && !(cursor === 0 && entry.tailFrom === 1);
-    const selected = reset || cursor === 0
-      ? candidates.filter((event) => !(event.kind === 'assistant_message' && event.retracted === true)).slice(-cap)
-      : candidates.filter((event) => event.seq >= cursor).slice(0, cap);
-    // All canonical messages remain authoritative after tail eviction and message revision.
-    let openingUserMessage: Extract<SessionEvent, { kind: 'user_message' }> | null = null;
-    let resumeUserMessage: Extract<SessionEvent, { kind: 'user_message' }> | null = null;
-    for (const event of candidates) {
-      if (event.kind !== 'user_message') continue;
+    const initial = reset || cursor === 0;
+    const indexed = initial ? undefined : activityDelta(entry, cursor, cap);
+    const candidates: SessionEvent[] = [];
+    // The anchors do not change when a tool, progress or assistant row is appended. At
+    // equal authored positions the earliest sequence wins, as in the former sorted walk.
+    const buildAnchors = !entry.activityAnchors;
+    const anchors = entry.activityAnchors ?? { opening: null, resume: null };
+    const consider = (event: SessionEvent) => {
+      if (indexed === undefined && (initial ? !(event.kind === 'assistant_message' && event.retracted === true) : event.seq >= cursor)) candidates.push(event);
+      if (!buildAnchors || event.kind !== 'user_message') return;
       const position = event.origin ?? event.seq;
-      if (!openingUserMessage || position < (openingUserMessage.origin ?? openingUserMessage.seq)) openingUserMessage = event;
+      const opening = anchors.opening;
+      const resume = anchors.resume;
+      const openingPosition = opening ? opening.origin ?? opening.seq : Infinity;
+      const resumePosition = resume ? resume.origin ?? resume.seq : -Infinity;
+      if (!opening || position < openingPosition ||
+          (position === openingPosition && event.seq < opening.seq)) anchors.opening = event;
       if (continuationMarkerOf(event.message.text)?.kind === 'RESUME' &&
-          (!resumeUserMessage || position > (resumeUserMessage.origin ?? resumeUserMessage.seq))) resumeUserMessage = event;
+          (!resume || position > resumePosition ||
+            (position === resumePosition && event.seq < resume.seq))) anchors.resume = event;
+    };
+    // Committed sequence numbers are below nextSeq. An idle incremental poll with valid
+    // anchors has no candidate rows and must not even visit the retained history.
+    if (initial || (indexed === undefined && cursor < entry.nextSeq) || buildAnchors) {
+      for (const event of entry.tail) consider(event);
+      for (const event of entry.messages.values()) consider(event);
+      if (buildAnchors) entry.activityAnchors = anchors;
     }
+    let selected = indexed ?? [];
+    if (indexed === undefined && candidates.length) {
+      candidates.sort((a, b) => a.seq - b.seq);
+      selected = initial ? candidates.slice(-cap) : candidates.slice(0, cap);
+    }
+    const { opening: openingUserMessage, resume: resumeUserMessage } = anchors;
     const resumeBoundary = resumeUserMessage ? resumeUserMessage.origin ?? resumeUserMessage.seq : 0;
-    return { events: chronological(projectTimeline(selected, entry.summary.timelineTurns, entry.summary.requestTurns, entry.messages.values())), reset: reset || (cursor === 0 && candidates.length > cap), resumeBoundary,
+    // The first projection establishes ownership of future committed changes only. Older
+    // cursors still use the original full view; we never infer coverage from a cold page.
+    entry.activityChanges ??= { from: entry.nextSeq, head: 0, rows: [] };
+    return { events: selected.length ? chronological(projectTimeline(selected, entry.summary.timelineTurns, entry.summary.requestTurns, entry.messages.values())) : [], reset: reset || (cursor === 0 && entry.tail.length + entry.messages.size > cap), resumeBoundary,
       openingUserMessage, resumeUserMessage };
   });
 }
@@ -3009,6 +3263,7 @@ export async function rewriteUnattributedToolCalls(
     const kept: SessionEvent[] = [start, ...retainedCalls.map((event, index) => ({ ...event, seq: index + 2 }))];
 
     const target = path.join(sessionDir(sessionId), 'events.jsonl');
+    entry.activityChanges = undefined;
     const tmp = `${target}.repair-${process.pid}-${Date.now()}.tmp`;
     try {
       await writeFileDurably(tmp, kept.map((event) => `${JSON.stringify(event)}\n`).join(''));
@@ -3049,6 +3304,8 @@ export async function rewriteUnattributedToolCalls(
 
     Object.assign(entry.summary, staged);
     entry.nextSeq = kept.length + 1;
+    entry.questionRevision = Symbol();
+    entry.activityAnchors = undefined;
     entry.historySeq = rewrittenHistorySeq;
     entry.tail = kept.slice(-MAX_EVENT_TAIL);
     entry.tailFrom = entry.tail[0]?.seq ?? entry.nextSeq;
@@ -3169,8 +3426,10 @@ function normalizeSummary(id: string, raw: string): MetaCheckpoint | null {
             : null,
         agents: Array.isArray(publicSummary.agents) ? publicSummary.agents : [],
         origin: publicSummary.origin ?? null,
+        // Lineage entries are conversation ids: a damaged record's number or null is dropped here so no reader
+        // calls a string method on it.
         chatIds: Array.isArray(publicSummary.chatIds)
-          ? publicSummary.chatIds
+          ? publicSummary.chatIds.filter((id): id is string => typeof id === 'string' && id.length > 0)
           : publicSummary.conversationId
             ? [publicSummary.conversationId]
             : [],
@@ -3989,21 +4248,29 @@ export async function readSessionUserRequests(id: string): Promise<UserRequest[]
  */
 const TRACE_TURN_ID = /^[A-Za-z0-9_-]{1,100}$/;
 const MAX_TRACE_FILE_BYTES = 512 * 1024;
-const traceCache = new Map<string, { json: string; trace: TurnTrace } | null>();
+type StoredTrace = { json: string; trace: TurnTrace; observation?: AssistantWatermark };
+const traceCache = new Map<string, StoredTrace | null>();
 function traceCacheKey(id: string, turnId: string): string { return `${id}\u0000${turnId}`; }
-function rememberTrace(key: string, value: { json: string; trace: TurnTrace } | null): void {
+function rememberTrace(key: string, value: StoredTrace | null): void {
   traceCache.delete(key);
   traceCache.set(key, value);
   while (traceCache.size > 512) traceCache.delete(traceCache.keys().next().value!);
 }
-async function readTraceFile(id: string, turnId: string): Promise<{ json: string; trace: TurnTrace } | null> {
+async function readTraceFile(id: string, turnId: string): Promise<StoredTrace | null> {
   const key = traceCacheKey(id, turnId);
   if (traceCache.has(key)) return traceCache.get(key)!;
-  let value: { json: string; trace: TurnTrace } | null = null;
+  let value: StoredTrace | null = null;
   try {
     const json = await fs.readFile(path.join(sessionDir(id), 'traces', `${turnId}.json`), 'utf8');
-    const trace = json.length <= MAX_TRACE_FILE_BYTES ? turnTrace(JSON.parse(json)) : null;
-    value = trace ? { json, trace } : null;
+    const parsed: unknown = json.length <= MAX_TRACE_FILE_BYTES ? JSON.parse(json) : null;
+    // A trailing private watermark keeps the legacy on-disk array readable by
+    // earlier builds (which already ignore unknown trace items).
+    const last = Array.isArray(parsed) ? parsed.at(-1) : null;
+    const observation: AssistantWatermark | undefined = last?.kind === 'trace_observation' &&
+      Number.isFinite(last.time) && typeof last.docId === 'string' && /^[a-z0-9_-]{1,80}$/i.test(last.docId) &&
+      Number.isSafeInteger(last.docSeq) && last.docSeq >= 0 ? { time: last.time, docId: last.docId, docSeq: last.docSeq } : undefined;
+    const trace = turnTrace(observation && Array.isArray(parsed) ? parsed.slice(0, -1) : parsed);
+    value = trace ? { json, trace, observation } : null;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error;
   }
@@ -4012,7 +4279,7 @@ async function readTraceFile(id: string, turnId: string): Promise<{ json: string
 }
 
 /** Replaces one turn's outline. False when it is unchanged, invalid, or the session is gone. */
-export async function writeTurnTrace(id: string, turnId: string, input: unknown, question?: string): Promise<boolean> {
+export async function writeTurnTrace(id: string, turnId: string, input: unknown, question?: string, observation?: AssistantWatermark): Promise<boolean> {
   assertSessionId(id);
   const incoming = TRACE_TURN_ID.test(turnId) ? turnTrace(input) : null;
   if (!incoming) return false;
@@ -4023,17 +4290,26 @@ export async function writeTurnTrace(id: string, turnId: string, input: unknown,
     // earlier local turn as the newer answer's owner.
     const asked = entry.summary.timelineTurns?.[turnId]?.questionId;
     if (question && asked && asked !== question) return false;
+    const prior = await readTraceFile(id, turnId);
+    const stamped = observation && typeof observation.docId === 'string' && /^[a-z0-9_-]{1,80}$/i.test(observation.docId) &&
+      Number.isSafeInteger(observation.docSeq) && observation.docSeq! >= 0 && Number.isFinite(observation.time) ? observation : undefined;
+    // A known-empty current outline is a status-only update. It requires the
+    // exact question and a document revision; it cannot erase recorded rounds.
+    if (!incoming.length && (!stamped || !question || asked !== question)) return false;
+    if (prior?.observation && (!stamped || staleObservationReason(stamped, prior.observation, true) ||
+        (stamped.docId !== prior.observation.docId && stamped.time === prior.observation.time))) return false;
     // When a call first showed is known only to the page that ran the turn live; a page reloaded
     // since reads the same calls without it. The earliest time recorded for a call id is kept.
-    const seen = new Map((await readTraceFile(id, turnId))?.trace.flatMap(item => item.kind === 'call' && item.at ? [[item.id, item.at] as const] : []) ?? []);
-    const trace = incoming.map(item => {
+    const seen = new Map(prior?.trace.flatMap(item => item.kind === 'call' && item.at ? [[item.id, item.at] as const] : []) ?? []);
+    const trace = (incoming.length ? incoming : (prior?.trace ?? []).filter(item => item.kind !== 'now')).map(item => {
       if (item.kind !== 'call' || !seen.has(item.id)) return item;
       const at = Math.min(seen.get(item.id)!, item.at ?? Infinity);
       return { ...item, at };
     });
-    const json = JSON.stringify(trace);
+    const json = JSON.stringify(stamped ? [...trace, { kind: 'trace_observation', time: stamped.time, docId: stamped.docId, docSeq: stamped.docSeq }] : trace);
     if (Buffer.byteLength(json) > MAX_TRACE_FILE_BYTES) return false;
-    if ((await readTraceFile(id, turnId))?.json === json) return false;
+    if (prior?.json === json) return false;
+    const changed = JSON.stringify(prior?.trace ?? []) !== JSON.stringify(trace);
     const folder = path.join(sessionDir(id), 'traces');
     const target = path.join(folder, `${turnId}.json`);
     const temporary = `${target}.${randomUUID()}.tmp`;
@@ -4044,8 +4320,8 @@ export async function writeTurnTrace(id: string, turnId: string, input: unknown,
     } finally {
       await fs.rm(temporary, { force: true }).catch(() => undefined);
     }
-    rememberTrace(traceCacheKey(id, turnId), { json, trace });
-    return true;
+    rememberTrace(traceCacheKey(id, turnId), { json, trace, observation: stamped });
+    return changed;
   });
 }
 
@@ -4057,7 +4333,7 @@ export async function readTurnTraces(id: string, turnIds: Iterable<string>): Pro
   for (const turnId of new Set(turnIds)) {
     if (!TRACE_TURN_ID.test(turnId)) continue;
     const found = await readTraceFile(id, turnId);
-    if (found) out[turnId] = found.trace;
+    if (found?.trace.length) out[turnId] = found.trace;
   }
   return out;
 }
@@ -4865,7 +5141,11 @@ async function retireSessionAssets(sessionId: string, images: ReadonlySet<string
     for (const [key, retired] of rewritten) {
       const full = { ...retired, origin: retired.origin ?? retired.seq, seq: entry.nextSeq } as CanonicalEvent;
       await writeCanonicalMessage(sessionId, key, full);
-      entry.messages.set(key, full);
+      setCanonicalActivityMessage(entry, key, full);
+      if (full.kind === 'user_message') {
+        entry.questionRevision = Symbol();
+        entry.activityAnchors = undefined;
+      }
       entry.nextSeq += 1;
       entry.historySeq = full.seq;
     }

@@ -70,6 +70,9 @@ let companionDiagnosticsFlight = null;
 const MAX_JOURNAL = 4000;
 const MAX_JOURNAL_BYTES = 4 * 1024 * 1024;
 const BATCH = 100;
+// Keep the normal /events request below bridge.ts MAX_BODY_BYTES. The cached
+// journal-row size also includes its routing metadata, so this is conservative.
+const JOURNAL_BATCH_BYTES = 2 * 1024 * 1024 - 4096;
 const RETRY_ALARM = 'clf-bridge-drain';
 /**
  * How long the worker sleeps between maintenance passes, in minutes.
@@ -644,6 +647,8 @@ function persistJournal() {
 // determine ownership or recovery; only presentation/diagnostic rows go first.
 const DISPOSABLE = new Set(['progress', 'turn_trace', 'request_trace']);
 
+const optionalPresentation = entry => !entry.gap && entry.event.kind === 'assistant_presentation';
+
 /**
  * Cached per-entry serialised size, kept out-of-band so measuring an entry does not
  * mutate the thing we later write to chrome.storage.session.
@@ -758,6 +763,27 @@ function compactAssistantSnapshots() {
   if (remove.size) journal = journal.filter(entry => !remove.has(entry));
 }
 
+/** Optional HTML revisions have no origin or lifecycle information to retain. */
+function compactPresentationSnapshots() {
+  const previous = new Map();
+  const remove = new Set();
+  for (const entry of journal) {
+    const key = entry.conversationId;
+    if (!key) continue;
+    const older = previous.get(key);
+    if (older && optionalPresentation(older) && optionalPresentation(entry) &&
+        !journalSending.has(older) && !journalSending.has(entry) && routeKey(older) === routeKey(entry)) {
+      const a = older.event, b = entry.event;
+      if (['messageId', 'providerMessageId', 'docId', 'text'].every(name =>
+          typeof a[name] === 'string' && a[name].length > 0 && a[name] === b[name]) &&
+          Number.isSafeInteger(a.docSeq) && a.docSeq >= 0 && Number.isSafeInteger(b.docSeq) && b.docSeq > a.docSeq &&
+          typeof b.renderedHtml === 'string' && b.renderedHtml.length > 0) remove.add(older);
+    }
+    previous.set(key, entry);
+  }
+  if (remove.size) journal = journal.filter(entry => !remove.has(entry));
+}
+
 /**
  * Brings the journal back inside both budgets — count *and* bytes.
  *
@@ -805,6 +831,14 @@ function makeRoom(tighten = false) {
     sizeCache.delete(gap);
     bytes += sizeOf(gap) - before;
   };
+
+  // A presentation revision decorates an existing canonical message. Losing it is
+  // neither missing history nor lost execution evidence; spend it before progress.
+  for (let index = 0; !fits() && index < journal.length;) {
+    if (optionalPresentation(journal[index]) && !journalSending.has(journal[index])) removeAt(index);
+    else index++;
+  }
+  if (fits()) return true;
 
   // Pass one: progress and other non-essential lines, oldest first. The gap marker is
   // inserted on the first removal and counts against the limits while we keep trimming,
@@ -915,6 +949,7 @@ function enqueue(entries) {
     if (id && !existing) seen.set(id, row);
     journal.push(row);
   }
+  if (entries.some(entry => entry?.event?.kind === 'assistant_presentation')) compactPresentationSnapshots();
   if (makeRoom()) return true;
   // All remaining space is owned by in-flight rows or loss evidence. Refuse
   // custody instead of acknowledging a batch that cannot fit; the page retains
@@ -1005,6 +1040,7 @@ function nextJournalBatch(preferredConversationId = null, excluded = []) {
   let agentCommandId;
   let chatgptProject;
   const mine = [];
+  let bytes = 0;
   for (const entry of journal) {
     if (!conversationId) {
       if (!entry.conversationId || blocked.has(entry.conversationId)) continue;
@@ -1015,7 +1051,10 @@ function nextJournalBatch(preferredConversationId = null, excluded = []) {
     // within the conversation and stop at the first different provenance.
     // Otherwise a later worker or Project observation labels unrelated rows.
     if (mine.length && routeKey(entry) !== routeKey(mine[0])) break;
+    const entryBytes = sizeOf(entry) + 1;
+    if (mine.length && bytes + entryBytes > JOURNAL_BATCH_BYTES) break;
     mine.push(entry);
+    bytes += entryBytes;
     // Recovery provenance must come from the same journal entry. Older entries can have an
     // agent label but no command id; keep delivering them, but never upgrade that label into
     // worker-binding authority by combining it with another row's command id.
@@ -1030,37 +1069,25 @@ function nextJournalBatch(preferredConversationId = null, excluded = []) {
 }
 
 async function deliverJournalBatch(batch) {
-  const { conversationId, mine, agent, agentCommandId, chatgptProject } = batch;
-  const result = await call('/events', {
-    method: 'POST',
-    timeoutMs: EVENTS_REQUEST_TIMEOUT_MS,
-    body: JSON.stringify({
-      conversationId,
-      agent,
-      agentCommandId,
-      chatgptProject,
-      events: mine.map((entry) => entry.event)
-    })
-  });
-  noteDelivery(result, mine.length, conversationId);
-  if (result.status === 413 && mine.length > 1) {
-    // Too big for the app to accept. Send half; the remainder stays queued.
-    const half = mine.slice(0, Math.floor(mine.length / 2));
-    const retry = await call('/events', {
+  const { conversationId, agent, agentCommandId, chatgptProject } = batch;
+  let mine = batch.mine;
+  let result;
+  for (;;) {
+    result = await call('/events', {
       method: 'POST',
       timeoutMs: EVENTS_REQUEST_TIMEOUT_MS,
-      body: JSON.stringify({ conversationId, agent, agentCommandId, chatgptProject, events: half.map((entry) => entry.event) })
+      body: JSON.stringify({ conversationId, agent, agentCommandId, chatgptProject, events: mine.map((entry) => entry.event) })
     });
-    noteDelivery(retry, half.length, conversationId);
-    if (!retry.ok) return false;
-    const sent = new Set(half);
-    journal = journal.filter((entry) => !sent.has(entry));
-    return true;
+    noteDelivery(result, mine.length, conversationId);
+    if (result.status !== 413 || mine.length <= 1) break;
+    // A smaller bridge limit or an unevenly sized batch can reject the first
+    // half as well. Reduce the same FIFO prefix until it fits or is indivisible.
+    mine = mine.slice(0, Math.floor(mine.length / 2));
   }
   if (result.status === 413 && mine.length === 1) {
     const rejected = mine[0];
     journal = journal.filter((entry) => entry !== rejected);
-    journal.unshift(
+    if (!optionalPresentation(rejected)) journal.unshift(
       gapEntry(
         rejected,
         'chat_error',
@@ -1076,7 +1103,7 @@ async function deliverJournalBatch(batch) {
     if (result.status >= 400 && result.status < 500 && ![401, 408, 409, 426, 429].includes(result.status)) {
       const rejected = mine[0];
       journal = journal.filter((entry) => entry !== rejected);
-      if (!rejected.gap) {
+      if (!rejected.gap && !optionalPresentation(rejected)) {
         journal.unshift(
           gapEntry(
             rejected,
@@ -1332,6 +1359,27 @@ const workerStampReady = (async () => {
   }
 })();
 
+/**
+ * The proof the app minted for this worker, when it runs in the app's own browser (#2356). The app hands it over the
+ * worker's own channel, so no other process or page can present it. Empty until the app has answered; polls without it
+ * are simply not verified. It travels only on authenticated browser-control requests, never on discovery probes or
+ * pairing, so a listener that merely answers `/hello` never sees it.
+ */
+let workerInstance = '';
+let workerInstanceFlight = null;
+function loadWorkerInstance() {
+  if (!globalThis.__cosBrowserWorker || workerInstance || workerInstanceFlight) return;
+  workerInstanceFlight = globalThis.__cosBrowserWorker.call('cos.workerInstance', [])
+    .then(value => { if (typeof value === 'string') workerInstance = value; })
+    .catch(() => {})
+    .finally(() => { workerInstanceFlight = null; });
+}
+
+function workerInstanceHeaders(path) {
+  loadWorkerInstance();
+  return workerInstance && path === '/browser-control' ? { 'x-extension-instance': workerInstance } : {};
+}
+
 /** Lets the app say plainly when the two halves are out of step. */
 function versionHeaders() {
   let version = '0';
@@ -1494,6 +1542,7 @@ async function call(path, init = {}, retried = false) {
         headers: {
           ...(init.body ? { 'content-type': 'application/json' } : {}),
           ...versionHeaders(),
+          ...workerInstanceHeaders(path),
           authorization: `Bearer ${credential}`
         }
       },
@@ -4495,6 +4544,7 @@ async function maintainOnce() {
       continueFollows: entry?.continueFollows === true,
       suspended: entry?.reason === 'stalled',
       focus: Boolean(entry && entry.focus === true),
+      staleNativeCall: entry?.staleNativeCall === true,
       // The app's own automatic sends in this chat, with their message ids (#2074): bounded, well-formed only.
       ...(Array.isArray(entry?.ownSent) ? { ownSent: entry.ownSent
         .filter((sent) => sent && typeof sent.text === 'string' && sent.text.length <= 100_000 &&
@@ -4660,13 +4710,10 @@ async function performBrowserRepairs(repairs, policy, current = () => true) {
     // Re-scanned per repair rather than reused from above. Earlier entries in this same batch
     // may have created a tab, and the scan has to be the state immediately before the action or
     // the duplicate rule below is deciding on a tab list that no longer exists.
-    let live = [];
-    try {
-      live = await chrome.tabs.query({ url: CHATGPT_TAB_URLS });
-    } catch {
-      return;
-    }
-    if (!current()) return;
+    const live = await browserReply(() => chrome.tabs.query({ url: CHATGPT_TAB_URLS }));
+    // A hung inventory must release the flight for the next offer. Unknown
+    // inventory is not an empty browser and cannot authorize a new tab.
+    if (!Array.isArray(live) || !current()) return;
     const candidates = live.filter((tab) => conversationForTab(tab) === conversationId &&
       (!suspended || tab.discarded === true || tab.frozen === true));
     // One chat is one tab. Bailing out on two copies left the chat broken *and* left the
@@ -4682,7 +4729,8 @@ async function performBrowserRepairs(repairs, policy, current = () => true) {
       if (suspended) {
         if (!target) continue;
         const documentId = tabDocuments[String(target.id)];
-        const current = await chrome.tabs.get(target.id);
+        const current = await browserReply(() => chrome.tabs.get(target.id));
+        if (!current) continue;
         if (current.pendingUrl || conversationForTab(current) !== conversationId ||
             (current.discarded !== true && current.frozen !== true) ||
             tabDocuments[String(target.id)] !== documentId) continue;
@@ -4693,9 +4741,10 @@ async function performBrowserRepairs(repairs, policy, current = () => true) {
       // In tab-group mode the tab sits in the user's own window, where selecting it would switch
       // what they are looking at (#128); only the app's background window is ours to select in.
       if (target && focus && (backgroundPlacement !== 'group' ||
-          target.windowId === (await storedBackgroundWindow().catch(() => null))?.id)) {
+          target.windowId === (await browserReply(() => storedBackgroundWindow()))?.id)) {
         if (!current()) return;
-        await chrome.tabs.update(target.id, { active: true });
+        // Focus is presentation, not a prerequisite for claiming a repair.
+        await browserReply(() => chrome.tabs.update(target.id, { active: true }));
       }
       // The tab scan can yield while attribution recovers or a final/new question
       // retires an interrupted-response repair. Claim only at the action boundary.
@@ -4723,13 +4772,21 @@ async function performBrowserRepairs(repairs, policy, current = () => true) {
         const claim = await call('/repairs/claim', { method: 'POST', body: JSON.stringify({ token }) });
         if (!claim.ok || claim.data?.allowed !== true) continue;
         if (target && !suspended) {
+          // A no-tab repair is already satisfied by an exact incoming navigation.
+          // Check before the reload fence, which correctly refuses any pending URL.
+          const arriving = reason === 'no-tab' ? await browserReply(() => chrome.tabs.get(target.id)) : null;
+          if (arriving && current() && arriving.pendingUrl && conversationFromUrl(arriving.pendingUrl) === conversationId &&
+              (!conversationFromUrl(arriving.url) || conversationFromUrl(arriving.url) === conversationId)) {
+            await call(`/status?repaired=${encodeURIComponent(token)}&repairAction=present`);
+            continue;
+          }
           const latest = inspectTurn ? await tabReply(target.id, { type: 'clf-repair-check', conversationId, draftOnly, preserveLive, ...own,
             ...(check?.safe === true ? { expected: { revision: check.revision, turnId: check.turnId, questionId: check.questionId } } : {}) },
             documentId ? { documentId } : undefined) : null;
-          const tab = await chrome.tabs.get(target.id);
+          const tab = await browserReply(() => chrome.tabs.get(target.id));
           // What exactly stopped the action, so the app's log can say it (#1086): the second
           // check's own reason, a first check the page never answered, or the tab itself.
-          const changed = tab.pendingUrl ? 'navigating'
+          const changed = !tab ? 'page-unreadable' : tab.pendingUrl ? 'navigating'
             : conversationForTab(tab) !== conversationId ? 'other-chat'
             : tabDocuments[String(target.id)] !== documentId ? 'new-document'
             : !inspectTurn ? null
@@ -4745,8 +4802,8 @@ async function performBrowserRepairs(repairs, policy, current = () => true) {
         }
       }
       if (target && suspended && requiresClaim) {
-        const tab = await chrome.tabs.get(target.id);
-        const changed = tab.pendingUrl ? 'navigating' : conversationForTab(tab) !== conversationId ? 'other-chat'
+        const tab = await browserReply(() => chrome.tabs.get(target.id));
+        const changed = !tab ? 'page-unreadable' : tab.pendingUrl ? 'navigating' : conversationForTab(tab) !== conversationId ? 'other-chat'
           : tab.discarded !== true && tab.frozen !== true ? 'woke-up'
           : tabDocuments[String(target.id)] !== documentId ? 'new-document' : null;
         if (changed) {
@@ -4769,8 +4826,8 @@ async function performBrowserRepairs(repairs, policy, current = () => true) {
         }
         // That wait can be seconds long: the person may have moved this tab since the check above, and
         // the reload below must not land on another chat.
-        const afterAsk = await chrome.tabs.get(target.id);
-        const movedOn = afterAsk.pendingUrl ? 'navigating' : conversationForTab(afterAsk) !== conversationId ? 'other-chat'
+        const afterAsk = await browserReply(() => chrome.tabs.get(target.id));
+        const movedOn = !afterAsk ? 'page-unreadable' : afterAsk.pendingUrl ? 'navigating' : conversationForTab(afterAsk) !== conversationId ? 'other-chat'
           : tabDocuments[String(target.id)] !== documentId ? 'new-document' : null;
         if (movedOn) {
           await call(`/status?repairFailed=${encodeURIComponent(token)}&repairAction=${repairAction}&why=changed&detail=${encodeURIComponent(movedOn)}`);
@@ -4823,7 +4880,11 @@ async function performBrowserRepairs(repairs, policy, current = () => true) {
         // usually the tab a worker wake or another command just opened for it, and reloading that
         // tab cut its page off in the middle of the send (#864, #882). A tab that is still loading
         // or answers is the repair; only a silent one is reloaded.
-        const tab = await chrome.tabs.get(target.id);
+        const tab = await browserReply(() => chrome.tabs.get(target.id));
+        if (!tab) {
+          await call(`/status?repairFailed=${encodeURIComponent(token)}&repairAction=${repairAction}&why=changed&detail=page-unreadable`);
+          continue;
+        }
         const loading = tab.status === 'loading' || Boolean(tab.pendingUrl);
         const status = loading ? null : await tabReply(target.id, { type: 'clf-page-status' },
           documentId ? { documentId } : undefined);
@@ -4834,9 +4895,13 @@ async function performBrowserRepairs(repairs, policy, current = () => true) {
       }
       // The scan is older than the page replies above, which can take seconds each: read the tab again
       // for the reload and for the temporary-chat rule, so neither acts on where the tab used to be.
-      // A tab that cannot be read now is gone or unreadable: the scan's view stands, as the reload will say.
-      const fresh = target ? await chrome.tabs.get(target.id).catch(() => null) : null;
-      const seen = fresh ?? target;
+      // Unknown current identity cannot authorize navigation of a previously observed tab.
+      const fresh = target ? await browserReply(() => chrome.tabs.get(target.id)) : null;
+      if (target && !fresh) {
+        await call(`/status?repairFailed=${encodeURIComponent(token)}&repairAction=${repairAction}&why=changed&detail=page-unreadable`);
+        continue;
+      }
+      const seen = fresh;
       if (seen && [seen.pendingUrl, seen.url].some(url => /[?&]temporary-chat=true(?:[&#]|$)/.test(url || ''))) {
         await call(`/status?repaired=${encodeURIComponent(token)}&repairAction=preserved&preservedFor=temporary-chat`);
         continue;
@@ -5330,7 +5395,8 @@ const HANDLERS = {
     // `tunnelId` is the connector's own tunnel from ChatGPT's plugin page; the app accepts it as
     // enrollment proof only when it equals the tunnel it serves for that surface.
     const tunnelId = typeof message.tunnelId === 'string' && /^tunnel_[a-zA-Z0-9]{8,80}$/.test(message.tunnelId) ? message.tunnelId : undefined;
-    const body = JSON.stringify({ action: message.action, id: message.id, appId: message.appId, connectorName: message.connectorName, tools: message.tools, versionId: message.versionId, error: message.error, tunnelId });
+    const diagnostic = message.action === 'fail' && ['schema_bound', 'schema_shape', 'schema_accessor'].includes(message.diagnostic) ? message.diagnostic : undefined;
+    const body = JSON.stringify({ action: message.action, id: message.id, appId: message.appId, connectorName: message.connectorName, tools: message.tools, versionId: message.versionId, error: message.error, tunnelId, diagnostic });
     if (body.length > 310000) return { ok: false };
     const result = await call('/plugin-refresh', { method: 'POST', body });
     if (!ownsDocument(source) || pluginRefreshMarker(await chrome.tabs.get(source.tab)) !== message.id) return { ok: false };
@@ -6328,10 +6394,13 @@ async function environmentDiagnostics() {
   let page = null;
   if (awake.length) {
     try {
-      const reply = await tabReply(awake[0].id, { type: 'clf-page-checks' });
+      // A structural picker miss is read again after five seconds, so this answer may take a little longer.
+      const reply = await tabReply(awake[0].id, { type: 'clf-page-checks' }, undefined, 9000);
       if (reply && typeof reply === 'object') {
         page = {
           composer: reply.composer === true, sendArea: reply.sendArea === true, modelMenu: reply.modelMenu === true, plusMenu: reply.plusMenu === true,
+          ...(typeof reply.modelPicker === 'string' && /^(?:ok|not-shown|hydrating|unknown|drift:(?:no-owner|no-models-data|over-bounds|no-version|no-choice|selection-mismatch|invalid-reply))$/.test(reply.modelPicker) ? { modelPicker: reply.modelPicker } : {}),
+          ...(typeof reply.modelPickerEpisode === 'string' && /^[0-9a-f]{8}\.[1-9][0-9]{0,5}$/.test(reply.modelPickerEpisode) ? { modelPickerEpisode: reply.modelPickerEpisode } : {}),
           ...(typeof reply.renameControl === 'boolean' ? { renameControl: reply.renameControl } : {}),
           language: typeof reply.language === 'string' && /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/.test(reply.language) ? reply.language : null
         };
@@ -7036,7 +7105,12 @@ function recoverDeferredRevivals() {
         // A worker revival is background work; do not select its tab in the user's window. In
         // tab-group mode it joins the app's group like every other background tab (#128).
         const created = groupsAvailable() ? await createChatTab(url, true, false, currentMarker) : await createUserWindowTab(url, false, currentMarker);
-        if (created && typeof created.id === 'number') tabs.push({ ...created, url });
+        if (created && typeof created.id === 'number') {
+          tabs.push({ ...created, url });
+          // A wake tab is also an opening command. Protect it immediately,
+          // before the next maintenance pass can classify its conversation.
+          await protectCreatedTab(created, entry.id);
+        }
       } catch {
         // Opening authority stays spent even if Chrome rejects creation. The app's command
         // deadline reports failure; a browser/service-worker restart cannot mint another tab.

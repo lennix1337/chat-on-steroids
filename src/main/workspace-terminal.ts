@@ -28,6 +28,7 @@ export class WorkspaceTerminals {
   private entries = new Map<string, Entry>();
   private pending = new Map<string, symbol>();
   constructor(private readonly emit: (event: WorkspaceTerminalEvent) => void, private readonly homeCwd: string) {}
+  activeCount(): number { return this.entries.size + this.pending.size; }
 
   private allowed(): void {
     if (!effectiveCapabilities(getConfig()).command) throw new Error('Command execution is disabled in Settings');

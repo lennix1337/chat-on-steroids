@@ -1119,6 +1119,14 @@ function journalOf(session: FakeStorageArea): any[] {
   return Array.isArray(value) ? value : [];
 }
 
+function loadRepairFunction(context: Record<string, unknown>) {
+  const read = backgroundSource.slice(backgroundSource.indexOf('async function browserReply('),
+    backgroundSource.indexOf('\nfunction tabReply('));
+  const repair = backgroundSource.slice(backgroundSource.indexOf('async function performBrowserRepairs('),
+    backgroundSource.indexOf('\nfunction conversationStillOpen('));
+  return vm.runInNewContext(`${read}\n${repair}\nperformBrowserRepairs`, { setTimeout, clearTimeout, ...context });
+}
+
 it.each(['discarded', 'frozen', 'woke', 'navigated', 'loading', 'closed', 'missing'])(
   'rechecks suspended-tab recovery at the browser action (%s)', async state => {
     const conversationId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
@@ -1126,9 +1134,7 @@ it.each(['discarded', 'frozen', 'woke', 'navigated', 'loading', 'closed', 'missi
     const reload = vi.fn();
     const create = vi.fn();
     const call = vi.fn(async () => ({ ok: true }));
-    const source = backgroundSource.slice(backgroundSource.indexOf('async function performBrowserRepairs('),
-      backgroundSource.indexOf('\nfunction conversationStillOpen('));
-    const repair = vm.runInNewContext(`${source}\nperformBrowserRepairs`, {
+    const repair = loadRepairFunction({
       tabConversations: { '71': conversationId }, tabDocuments: { '71': 'suspended-document' },
       conversationFromUrl, conversationForTab: (value: { url?: string }) => value.url?.split('/c/')[1] ?? null,
       createChatTab: create, call,
@@ -1148,7 +1154,7 @@ it.each(['discarded', 'frozen', 'woke', 'navigated', 'loading', 'closed', 'missi
   }
 );
 
-it.each(['still-frozen', 'woke', 'navigated', 'new-document'] as const)(
+it.each(['still-frozen', 'woke', 'navigated', 'new-document', 'unreadable'] as const)(
   'rechecks suspension after the app grants the reload (%s)', async state => {
     const conversationId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
     const tab = { id: 71, url: `https://chatgpt.com/c/${conversationId}`, frozen: true };
@@ -1162,13 +1168,11 @@ it.each(['still-frozen', 'woke', 'navigated', 'new-document'] as const)(
       }
       return { ok: true, data: { allowed: true } };
     });
-    const source = backgroundSource.slice(backgroundSource.indexOf('async function performBrowserRepairs('),
-      backgroundSource.indexOf('\nfunction conversationStillOpen('));
-    const repair = vm.runInNewContext(`${source}\nperformBrowserRepairs`, {
+    const repair = loadRepairFunction({
       tabConversations: { '71': conversationId }, tabDocuments: documents,
       conversationFromUrl, conversationForTab: (value: { url?: string }) => value.url?.split('/c/')[1] ?? null,
       createChatTab: vi.fn(), call,
-      chrome: { tabs: { query: async () => [tab], reload, get: async () => ({ ...tab,
+      chrome: { tabs: { query: async () => [tab], reload, get: async () => claimed && state === 'unreadable' ? null : ({ ...tab,
         frozen: !(claimed && state === 'woke'),
         ...(claimed && state === 'navigated' ? { url: 'https://example.com/' } : {})
       }) } }, CHATGPT_TAB_URLS: ['https://chatgpt.com/*']
@@ -1675,7 +1679,8 @@ describe('exact chat recovery from a fresh Chrome tab scan', () => {
 
   it('browser-only recovery waits for the missing chat and then reloads its exact existing tab', async () => {
     const { fetch, asked } = appWith(OTHER, true);
-    const worker = loadWorker({ local: new FakeStorageArea(paired), session: new FakeStorageArea(), fetch });
+    const worker = loadWorker({ local: new FakeStorageArea(paired), session: new FakeStorageArea(), fetch,
+      tabsGet: async id => ({ id, url: `https://chatgpt.com/c/${id === 41 ? CHAT : OTHER}` }) });
     await worker.registerTab(41);
     await worker.send({ type: 'bind', conversationId: CHAT }, 41);
     await worker.fireAlarm(); await worker.fireAlarm();
@@ -1691,7 +1696,8 @@ describe('exact chat recovery from a fresh Chrome tab scan', () => {
   });
   it('reloads the exact tab holding the chat the app named, and reports it once', async () => {
     const { fetch, asked, actions } = appWith(CHAT);
-    const worker = loadWorker({ local: new FakeStorageArea(paired), session: new FakeStorageArea(), fetch });
+    const worker = loadWorker({ local: new FakeStorageArea(paired), session: new FakeStorageArea(), fetch,
+      tabsGet: async id => ({ id, url: `https://chatgpt.com/c/${id === 21 ? CHAT : OTHER}` }) });
     await worker.registerTab(21);
     await worker.send({ type: 'bind', conversationId: CHAT }, 21);
     await worker.registerTab(22);
@@ -1733,7 +1739,8 @@ describe('exact chat recovery from a fresh Chrome tab scan', () => {
           if (armed && !handed) {
             handed = true;
             trace.push('handout');
-            return response(200, { repairs: [{ conversationId: CHAT, token: 'attribution-attempt', reason, requiresClaim: true }] });
+            return response(200, { repairs: [{ conversationId: CHAT, token: 'attribution-attempt', reason, requiresClaim: true,
+              ...(reason === 'silence' ? { staleNativeCall: true } : {}) }] });
           }
           return response(200, { repairs: [] });
         }
@@ -1759,6 +1766,9 @@ describe('exact chat recovery from a fresh Chrome tab scan', () => {
       await worker.fireAlarm();
       expect(trace.indexOf('scan')).toBeGreaterThan(trace.indexOf('handout'));
       expect(trace.indexOf('claim')).toBeGreaterThan(trace.indexOf('scan'));
+      if (reason === 'silence') {
+        expect(worker.tabsSendMessage).toHaveBeenCalledWith(21, expect.objectContaining({ type: 'clf-repair-check', staleNativeCall: true }), expect.anything());
+      }
       if (mode === 'unresolved') {
         // A no-tab repair whose chat has a live tab again keeps that tab (#864).
         if (reason === 'compaction' || reason === 'no-tab') expect(worker.tabsReload).not.toHaveBeenCalled();
@@ -1771,6 +1781,49 @@ describe('exact chat recovery from a fresh Chrome tab scan', () => {
       expect(worker.tabsCreate).not.toHaveBeenCalled();
     }
   );
+
+  it('retries a writing pickup when its first repair inventory never answers', async () => {
+    let armed = false, handed = false, blockedScan = false, repaired = false;
+    const claims: string[] = [];
+    const page = { id: 21, url: `https://chatgpt.com/c/${CHAT}` };
+    const fetch = vi.fn(async (input: string) => {
+      const url = new URL(input);
+      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/repairs/claim') {
+        claims.push('claim');
+        return response(200, { allowed: true });
+      }
+      if (url.pathname === '/status') {
+        if (url.searchParams.has('repaired')) repaired = true;
+        if (!armed || repaired) return response(200, { repairs: [] });
+        handed = true;
+        return response(200, { repairs: [{ conversationId: CHAT, token: 'writing-pickup', reason: 'compaction', requiresClaim: true }] });
+      }
+      return response(200, {});
+    });
+    const worker = loadWorker({ local: new FakeStorageArea(paired), session: new FakeStorageArea(), fetch,
+      tabsQuery: async () => {
+        if (handed && !blockedScan) { blockedScan = true; return new Promise(() => undefined); }
+        return [page];
+      },
+      tabsGet: async () => page,
+      tabsSendMessage: async (_id, message) => message.type === 'clf-repair-check'
+        ? { safe: true, revision: 1, turnId: 'source', questionId: 'handoff' }
+        : message.type === 'clf-resume-compaction' ? { accepted: true } : { ok: true },
+      clock: { setTimeout: ((fn: (...args: any[]) => void, ms?: number, ...args: any[]) =>
+        setTimeout(fn, ms === 3000 ? 40 : ms, ...args)) as typeof setTimeout }
+    });
+    await worker.registerTab(21);
+    await worker.send({ type: 'bind', conversationId: CHAT }, 21);
+    await worker.fireAlarm();
+    armed = true;
+    await worker.fireAlarm();
+    expect(blockedScan).toBe(true);
+    await vi.waitFor(async () => { await worker.fireAlarm(); expect(repaired).toBe(true); }, { timeout: 2000 });
+    expect(claims).toEqual(['claim']);
+    expect(worker.tabsCreate).not.toHaveBeenCalled();
+    expect(worker.tabsReload).not.toHaveBeenCalled();
+  });
 
   // 2026-11-01, the maintainer's Mac: a Loop chat's repairs were handed out ten times and never claimed, twice,
   // and the app stopped recovering it. Each status pass waited for the rendering leases (a debugger command to
@@ -1852,6 +1905,31 @@ describe('exact chat recovery from a fresh Chrome tab scan', () => {
     else expect(worker.tabsReload).not.toHaveBeenCalled();
     expect(worker.tabsCreate).not.toHaveBeenCalled();
     expect(actions).toEqual([reload ? 'reloaded' : 'present']);
+  });
+
+  it('confirms a claimed no-tab repair when the exact wake navigation is already arriving', async () => {
+    let handed = false;
+    const reports: string[] = [];
+    const fetch = vi.fn(async (input: string) => {
+      const url = new URL(input);
+      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/repairs/claim') return response(200, { allowed: true });
+      if (url.pathname === '/status') {
+        if (url.searchParams.has('repaired')) reports.push(url.searchParams.get('repairAction')!);
+        if (url.searchParams.has('repairFailed')) reports.push('failed');
+        if (handed) return response(200, { repairs: [] });
+        handed = true;
+        return response(200, { repairs: [{ conversationId: CHAT, token: 'arriving-wake', reason: 'no-tab', requiresClaim: true }] });
+      }
+      return response(200, {});
+    });
+    const tab = { id: 21, url: 'https://chatgpt.com/', pendingUrl: `https://chatgpt.com/c/${CHAT}`, status: 'loading' };
+    const worker = loadWorker({ local: new FakeStorageArea(paired), session: new FakeStorageArea(), fetch,
+      tabsGet: async () => tab, tabsQuery: async () => [tab], tabsSendMessage: async () => undefined });
+    await worker.fireAlarm();
+    expect(reports).toEqual(['present']);
+    expect(worker.tabsReload).not.toHaveBeenCalled();
+    expect(worker.tabsCreate).not.toHaveBeenCalled();
   });
 
   it.each(['sending', 'tool-running', 'truncated tool-running', 'legacy tool-running'] as const)(
@@ -2087,7 +2165,8 @@ describe('exact chat recovery from a fresh Chrome tab scan', () => {
   });
   it('reloads the registry-bound copy when one chat has two tabs', async () => {
     const { fetch, asked } = appWith(CHAT);
-    const worker = loadWorker({ local: new FakeStorageArea(paired), session: new FakeStorageArea(), fetch });
+    const worker = loadWorker({ local: new FakeStorageArea(paired), session: new FakeStorageArea(), fetch,
+      tabsGet: async id => ({ id, url: `https://chatgpt.com/c/${CHAT}` }) });
     await worker.registerTab(31);
     await worker.send({ type: 'bind', conversationId: CHAT }, 31);
     await worker.registerTab(32);
@@ -2145,7 +2224,8 @@ describe('exact chat recovery from a fresh Chrome tab scan', () => {
   /** A reload that throws reports that attempt as failed, then the next pass retries it. */
   it('retries a repair whose reload failed', async () => {
     const { fetch, asked, failedActions, arm } = appWith(null);
-    const worker = loadWorker({ local: new FakeStorageArea(paired), session: new FakeStorageArea(), fetch });
+    const worker = loadWorker({ local: new FakeStorageArea(paired), session: new FakeStorageArea(), fetch,
+      tabsGet: async id => ({ id, url: `https://chatgpt.com/c/${CHAT}` }) });
     await worker.registerTab(51);
     await worker.send({ type: 'bind', conversationId: CHAT }, 51);
     await worker.fireAlarm();
@@ -2201,7 +2281,8 @@ describe('exact chat recovery from a fresh Chrome tab scan', () => {
       }
       return response(404, {});
     });
-    const worker = loadWorker({ local: new FakeStorageArea(paired), session: new FakeStorageArea(), fetch });
+    const worker = loadWorker({ local: new FakeStorageArea(paired), session: new FakeStorageArea(), fetch,
+      tabsGet: async id => ({ id, url: `https://chatgpt.com/c/${CHAT}` }) });
     await worker.registerTab(51);
     await worker.send({ type: 'bind', conversationId: CHAT }, 51);
 
@@ -2241,6 +2322,7 @@ describe('exact chat recovery from a fresh Chrome tab scan', () => {
       local: new FakeStorageArea(paired),
       session: new FakeStorageArea({ chatBackgroundWindow: backgroundWindow }),
       fetch,
+      tabsGet: async id => ({ id, url: `https://chatgpt.com/c/${CHAT}` }),
       windowsGet: async (windowId: number) => ({ id: windowId, type: 'normal', focused: false } as { focused?: boolean })
     });
     await worker.registerTab(51);
@@ -2336,7 +2418,8 @@ describe('exact chat recovery from a fresh Chrome tab scan', () => {
    */
   it('comes round at Chrome’s alarm floor while it holds a chat, so a repair waits at most one pass', async () => {
     const { fetch, asked, arm } = appWith(null);
-    const worker = loadWorker({ local: new FakeStorageArea(paired), session: new FakeStorageArea(), fetch });
+    const worker = loadWorker({ local: new FakeStorageArea(paired), session: new FakeStorageArea(), fetch,
+      tabsGet: async id => ({ id, url: `https://chatgpt.com/c/${CHAT}` }) });
     await worker.registerTab(61);
     await worker.send({ type: 'bind', conversationId: CHAT }, 61);
 
@@ -2773,6 +2856,7 @@ describe('active agent tab discard protection', () => {
       await vi.waitFor(() => expect(worker.tabsCreate).toHaveBeenCalledTimes(1));
       expect(worker.tabsCreate).toHaveBeenCalledWith(expect.objectContaining({ windowId: 7, active: false }));
       await vi.waitFor(() => expect(worker.tabsGroup).toHaveBeenCalledWith({ groupId: 50, tabIds: [99] }));
+      await vi.waitFor(() => expect(worker.tabsUpdate).toHaveBeenCalledWith(99, { autoDiscardable: false }));
     });
 
     it('never touches a group the user collapsed or expanded when no app page is frozen', async () => {
@@ -6675,6 +6759,41 @@ describe('extension observation journal', () => {
     expect(received[1]).toMatchObject({ final: true, goalEligible: true, text: entries[11]!.event.text });
   });
 
+  it('coalesces only matching optional presentation revisions without removing canonical history', async () => {
+    const session = new FakeStorageArea();
+    const worker = loadWorker({ local: new FakeStorageArea(), session });
+    const conversationId = '11111111-2222-3333-4444-555555555555';
+    const now = Date.now();
+    const presentation = (docSeq: number, extra: Record<string, unknown> = {}) => ({ conversationId,
+      event: { kind: 'assistant_presentation', messageId: 'message', providerMessageId: 'native-message', docId: 'document',
+        docSeq, time: now + docSeq, text: 'Status', renderedHtml: `<p>${docSeq}</p>`, ...extra } });
+    const canonical = { conversationId, event: { kind: 'assistant_message', messageId: 'message', text: 'Status', final: true, time: now } };
+    await worker.send({ type: 'events', entries: [canonical, presentation(1), presentation(2),
+      presentation(3, { docId: 'other-document' }), presentation(4), presentation(5, { text: 'Changed text' }),
+      presentation(6, { text: 'Changed text' }), canonical, presentation(7, { text: 'Changed text' })] });
+    const rows = journalOf(session);
+    expect(rows.filter(row => row.event.kind === 'assistant_message')).toEqual([expect.objectContaining({ event: canonical.event }), expect.objectContaining({ event: canonical.event })]);
+    expect(rows.filter(row => row.event.kind === 'assistant_presentation').map(row => row.event.docSeq)).toEqual([2, 3, 4, 6, 7]);
+    expect(rows.some(row => row.gap)).toBe(false);
+  });
+
+  it('evicts optional presentation before progress and canonical history without recording a gap', async () => {
+    const session = new FakeStorageArea();
+    const worker = loadWorker({ local: new FakeStorageArea(), session });
+    const conversationId = '11111111-2222-3333-4444-555555555555';
+    const now = Date.now();
+    const essential = Array.from({ length: 3999 }, (_, index) => ({ conversationId,
+      event: { kind: index === 0 ? 'progress' : 'user_message', time: now, text: `keep ${index}` } }));
+    const optional = Array.from({ length: 10 }, (_, index) => ({ conversationId,
+      event: { kind: 'assistant_presentation', messageId: `message-${index}`, providerMessageId: `provider-${index}`,
+        docId: 'document', docSeq: index + 1, time: now, text: 'Status', renderedHtml: '<p>Status</p>' } }));
+    await worker.send({ type: 'events', entries: [...essential, ...optional] });
+    const rows = journalOf(session);
+    expect(rows.filter(row => row.event.kind !== 'assistant_presentation').map(row => row.event.text)).toEqual(essential.map(row => row.event.text));
+    expect(rows.filter(row => row.event.kind === 'assistant_presentation')).toHaveLength(1);
+    expect(rows.some(row => row.gap)).toBe(false);
+  });
+
   it.each(['turn', 'document', 'provider', 'command', 'metadata', 'revision', 'membership', 'final', 'provisional'])(
     'does not compact across a %s boundary under pressure', async boundary => {
       const local = new FakeStorageArea();
@@ -6853,6 +6972,34 @@ describe('extension observation journal', () => {
     expect(journal.some((entry) => entry.gap === true)).toBe(true);
   });
 
+  it.each([
+    { chars: 600_000, limit: 2 * 1024 * 1024, expectedFirst: [3, 1] },
+    { chars: 100_000, limit: 150_000, expectedFirst: [4, 2, 1] }
+  ])('delivers a large journal in FIFO order under a $limit-byte bridge limit', async ({ chars, limit, expectedFirst }) => {
+    const local = new FakeStorageArea({ port: 8765, token: 'paired-token' });
+    const session = new FakeStorageArea();
+    const conversationId = '11111111-2222-3333-4444-555555555555';
+    const sizes: number[] = [];
+    const accepted: string[] = [];
+    const worker = loadWorker({ local, session, fetch: async (input, init = {}) => {
+      const path = new URL(input).pathname;
+      if (path === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (path !== '/events') return response(200, {});
+      const raw = String(init.body);
+      const events = JSON.parse(raw).events;
+      sizes.push(events.length);
+      if (Buffer.byteLength(raw, 'utf8') > limit) return response(413, { error: 'body_too_large' });
+      accepted.push(...events.map((event: { text: string }) => event.text[0]));
+      return response(200, { stored: events.length });
+    } });
+    await worker.send({ type: 'events', conversationId, entries: ['a', 'b', 'c', 'd'].map(letter => ({
+      conversationId, event: { kind: 'user_message', time: Date.now(), messageId: letter, text: letter.repeat(chars) }
+    })) });
+    expect(sizes.slice(0, expectedFirst.length)).toEqual(expectedFirst);
+    expect(accepted).toEqual(['a', 'b', 'c', 'd']);
+    expect(journalOf(session)).toEqual([]);
+  });
+
   it('replaces a single unhalvable 413 observation with an explicit durable gap', async () => {
     const local = new FakeStorageArea({ port: 8765, token: 'paired-token' });
     const session = new FakeStorageArea();
@@ -6887,6 +7034,27 @@ describe('extension observation journal', () => {
     expect(received).toHaveLength(1);
     expect(received[0]).toMatchObject({ kind: 'chat_error' });
     expect(received[0].text).toMatch(/too large.*explicit gap/i);
+  });
+
+  it.each([400, 413])('discards a permanently rejected optional presentation without reporting a history gap (%i)', async status => {
+    const local = new FakeStorageArea({ port: 8765, token: 'paired-token' });
+    const session = new FakeStorageArea();
+    const conversationId = '11111111-2222-3333-4444-555555555555';
+    const delivered: any[] = [];
+    const worker = loadWorker({ local, session, fetch: async (input: string, init: Record<string, unknown> = {}) => {
+      if (new URL(input).pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (new URL(input).pathname === '/events') {
+        const events = JSON.parse(String(init.body)).events;
+        delivered.push(...events);
+        return response(events.some((event: any) => event.kind === 'assistant_presentation') ? status : 200, {});
+      }
+      return response(200, {});
+    } });
+    await worker.send({ type: 'events', conversationId, entries: [{ conversationId,
+      event: { kind: 'assistant_presentation', messageId: 'message', providerMessageId: 'native-message', docId: 'document',
+        docSeq: 1, time: Date.now(), text: 'Status', renderedHtml: '<p>Status</p>' } }] });
+    expect(journalOf(session)).toEqual([]);
+    expect(delivered.map(event => event.kind)).toEqual(['assistant_presentation']);
   });
 
   it('tightens and retries when Chrome rejects a session-storage write', async () => {
@@ -7610,9 +7778,7 @@ it.each([
   const tab = { id: 76, url: `https://chatgpt.com/c/${conversationId}`, discarded: false, frozen: false };
   const reload = vi.fn();
   const call = vi.fn(async () => ({ ok: true }));
-  const source = backgroundSource.slice(backgroundSource.indexOf('async function performBrowserRepairs('),
-    backgroundSource.indexOf('\nfunction conversationStillOpen('));
-  const repair = vm.runInNewContext(`${source}\nperformBrowserRepairs`, {
+  const repair = loadRepairFunction({
     tabConversations: { '76': conversationId }, tabDocuments: { '76': 'live-document' },
     conversationFromUrl, conversationForTab: (value: { url?: string }) => value.url?.split('/c/')[1] ?? null,
     createChatTab: vi.fn(), call, tabReply: async () => status && { ...status, conversationId },
@@ -7646,9 +7812,7 @@ it.each([true, false])('rejects another chat from the repair page check (streami
   const tab = { id: 76, url: `https://chatgpt.com/c/${conversationId}` };
   const reload = vi.fn();
   const call = vi.fn(async () => ({ ok: true }));
-  const source = backgroundSource.slice(backgroundSource.indexOf('async function performBrowserRepairs('),
-    backgroundSource.indexOf('\nfunction conversationStillOpen('));
-  const repair = vm.runInNewContext(`${source}\nperformBrowserRepairs`, {
+  const repair = loadRepairFunction({
     tabConversations: { '76': conversationId }, tabDocuments: { '76': 'live-document' },
     conversationFromUrl, conversationForTab: (value: { url?: string }) => value.url?.split('/c/')[1] ?? null,
     createChatTab: vi.fn(), call,
@@ -7670,9 +7834,7 @@ it('leaves a Temporary Chat open when recovery would reload it', async () => {
   const tab = { id: 76, url: `https://chatgpt.com/c/${conversationId}?temporary-chat=true` };
   const reload = vi.fn();
   const call = vi.fn(async () => ({ ok: true }));
-  const source = backgroundSource.slice(backgroundSource.indexOf('async function performBrowserRepairs('),
-    backgroundSource.indexOf('\nfunction conversationStillOpen('));
-  const repair = vm.runInNewContext(`${source}\nperformBrowserRepairs`, {
+  const repair = loadRepairFunction({
     URL,
     tabConversations: { '76': conversationId }, tabDocuments: { '76': 'live-document' },
     conversationFromUrl, conversationForTab: (value: { url?: string }) => new URL(value.url!).pathname.split('/c/')[1] ?? null,
@@ -7693,9 +7855,7 @@ it('keeps the temporary destination URL when a normal tab starts navigating ther
     pendingUrl: `https://chatgpt.com/c/${conversationId}?temporary-chat=true` };
   const reload = vi.fn();
   const call = vi.fn(async () => ({ ok: true }));
-  const source = backgroundSource.slice(backgroundSource.indexOf('async function performBrowserRepairs('),
-    backgroundSource.indexOf('\nfunction conversationStillOpen('));
-  const repair = vm.runInNewContext(`${source}\nperformBrowserRepairs`, {
+  const repair = loadRepairFunction({
     tabConversations: { '76': conversationId }, tabDocuments: { '76': 'live-document' },
     conversationFromUrl, conversationForTab: (value: { url?: string }) => value.url?.split('/c/')[1]?.split(/[?#]/)[0] ?? null,
     createChatTab: vi.fn(), call,
@@ -7717,9 +7877,7 @@ it('keeps a Temporary Chat open when its pending destination is a regular chat',
     pendingUrl: `https://chatgpt.com/c/${conversationId}` };
   const reload = vi.fn();
   const call = vi.fn(async () => ({ ok: true }));
-  const source = backgroundSource.slice(backgroundSource.indexOf('async function performBrowserRepairs('),
-    backgroundSource.indexOf('\nfunction conversationStillOpen('));
-  const repair = vm.runInNewContext(`${source}\nperformBrowserRepairs`, {
+  const repair = loadRepairFunction({
     tabConversations: { '76': conversationId }, tabDocuments: { '76': 'live-document' },
     conversationFromUrl, conversationForTab: (value: { url?: string }) => value.url?.split('/c/')[1]?.split(/[?#]/)[0] ?? null,
     createChatTab: vi.fn(), call,
